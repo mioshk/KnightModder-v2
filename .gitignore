@@ -1,0 +1,45 @@
+# Rust 构建产物
+/target/
+/target.corrupt/
+**/*.rs.bk
+*.pdb
+
+# 用户本机配置与隐私数据（Cookie、游戏路径等）
+/config.json
+/config.*.json
+*.cookie
+*.cookies
+.cookie*
+
+# 运行时下载、缓存、清单缓存
+/downloads/
+/cache/
+refs.cache.json
+ModLinksCN.cache.xml
+ModLinksCN.activity.json
+ModLinksCN.etag.json
+translations.cache.json
+*.part
+*.tmp
+
+# 分发产物（assets/builtin/ 下的内置资源仍会保留）
+/dist/
+/*.exe
+/*.msi
+
+# 日志与调试临时文件
+*.log
+/logs/
+/_debug/
+/_debug_images/
+/_debug_scripts/
+/screenshots/
+
+# IDE / 编辑器 / 系统文件
+/.vscode/
+/.idea/
+/.codebuddy/
+*.code-workspace
+.DS_Store
+Thumbs.db
+desktop.ini

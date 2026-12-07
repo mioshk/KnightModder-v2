@@ -1,0 +1,382 @@
+//! 云端引用清单。
+//!
+//! 所有可变外部地址集中放在仓库根目录的 `refs.json`：
+//! API release 源、在线模组目录、教程/关于文档、更新检查文件。
+//! 程序启动时后台刷新并写入本地缓存；断网或刷新失败时用缓存，缓存也没有时用内置默认值。
+
+use std::path::PathBuf;
+
+use serde::Deserialize;
+
+use crate::backend::{config, net};
+
+const DEFAULT_REPO: &str = "https://github.com/mioshk/KnightModder";
+const DEFAULT_ONLINE_REPO: &str = "https://github.com/hk-modding/modlinks";
+const DEFAULT_TRANSLATIONS_REPO: &str =
+    "https://github.com/mioshk/ModLinks-CN-Translations";
+const DEFAULT_API_RELEASES: &str =
+    "https://api.github.com/repos/hk-modding/api/releases/latest";
+const DEFAULT_API_DOWNLOAD_BASE: &str =
+    "https://github.com/hk-modding/api/releases/latest/download";
+const DEFAULT_API_RELEASE_PAGE: &str = "https://github.com/hk-modding/api/releases";
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ApiRefs {
+    #[serde(default = "default_api_releases")]
+    pub releases_api: String,
+    #[serde(default = "default_api_download_base")]
+    pub download_base: String,
+    #[serde(default = "default_api_release_page")]
+    pub release_page: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct TranslationsRef {
+    #[serde(default = "default_translations_repo")]
+    pub repo: String,
+    #[serde(default = "default_translations_path")]
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct OnlineRefs {
+    #[serde(default = "default_online_repo")]
+    pub repo: String,
+    #[serde(default = "default_modlinks_path")]
+    pub modlinks_path: String,
+    /// 在线模组页原地址，供外部引用；程序内部用 repo + path 拉取数据。
+    #[allow(dead_code)]
+    #[serde(default = "default_online_page")]
+    pub page_url: String,
+    /// 中文翻译表；旧版缓存没有这个字段时用默认值兜底。
+    #[serde(default)]
+    pub translations: TranslationsRef,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct DocRef {
+    #[serde(default = "default_repo")]
+    pub repo: String,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct DocsRefs {
+    #[serde(default = "default_usage_doc")]
+    pub usage: DocRef,
+    #[serde(default = "default_about_doc")]
+    pub about: DocRef,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct UpdateRefs {
+    /// 更新检查继续读本程序仓库，不跟随 online_mods 换源。
+    #[serde(default = "default_repo")]
+    pub repo: String,
+    #[serde(default = "default_version_path")]
+    pub version_path: String,
+}
+
+/// 云端引用清单。`schema` 不同或字段缺失时按默认值兜底。
+#[derive(Clone, Debug, Deserialize)]
+pub struct Refs {
+    #[serde(default = "default_schema")]
+    pub schema: u32,
+    #[serde(default)]
+    pub api: ApiRefs,
+    #[serde(default)]
+    pub online_mods: OnlineRefs,
+    #[serde(default)]
+    pub docs: DocsRefs,
+    #[serde(default)]
+    pub update: UpdateRefs,
+}
+
+fn default_schema() -> u32 {
+    1
+}
+fn default_repo() -> String {
+    DEFAULT_REPO.to_string()
+}
+fn default_online_repo() -> String {
+    DEFAULT_ONLINE_REPO.to_string()
+}
+fn default_modlinks_path() -> String {
+    "ModLinks.xml".to_string()
+}
+fn default_online_page() -> String {
+    format!("{DEFAULT_ONLINE_REPO}/blob/main/ModLinks.xml")
+}
+fn default_translations_repo() -> String {
+    DEFAULT_TRANSLATIONS_REPO.to_string()
+}
+fn default_translations_path() -> String {
+    "translations.json".to_string()
+}
+fn default_api_releases() -> String {
+    DEFAULT_API_RELEASES.to_string()
+}
+fn default_api_download_base() -> String {
+    DEFAULT_API_DOWNLOAD_BASE.to_string()
+}
+fn default_api_release_page() -> String {
+    DEFAULT_API_RELEASE_PAGE.to_string()
+}
+fn default_version_path() -> String {
+    "version.json".to_string()
+}
+fn default_usage_doc() -> DocRef {
+    DocRef { repo: default_repo(), path: "USAGE.md".to_string() }
+}
+fn default_about_doc() -> DocRef {
+    DocRef { repo: default_repo(), path: "README.md".to_string() }
+}
+
+impl Default for ApiRefs {
+    fn default() -> Self {
+        Self {
+            releases_api: default_api_releases(),
+            download_base: default_api_download_base(),
+            release_page: default_api_release_page(),
+        }
+    }
+}
+
+impl Default for TranslationsRef {
+    fn default() -> Self {
+        Self {
+            repo: default_translations_repo(),
+            path: default_translations_path(),
+        }
+    }
+}
+
+impl Default for OnlineRefs {
+    fn default() -> Self {
+        Self {
+            repo: default_online_repo(),
+            modlinks_path: default_modlinks_path(),
+            page_url: default_online_page(),
+            translations: TranslationsRef::default(),
+        }
+    }
+}
+
+impl Default for DocsRefs {
+    fn default() -> Self {
+        Self { usage: default_usage_doc(), about: default_about_doc() }
+    }
+}
+
+impl Default for UpdateRefs {
+    fn default() -> Self {
+        Self {
+            repo: default_repo(),
+            version_path: default_version_path(),
+        }
+    }
+}
+
+impl Default for Refs {
+    fn default() -> Self {
+        Self {
+            schema: 1,
+            api: ApiRefs::default(),
+            online_mods: OnlineRefs::default(),
+            docs: DocsRefs::default(),
+            update: UpdateRefs::default(),
+        }
+    }
+}
+
+/// 读当前引用清单（缓存或默认值）。
+pub fn load() -> Refs {
+    Refs::load()
+}
+
+/// 刷新云端引用清单并写入缓存。
+pub fn refresh() -> Result<Refs, String> {
+    Refs::refresh()
+}
+
+impl Refs {
+    /// 本地缓存路径：`refs.json` 放在下载目录，用户换程序位置也不会丢。
+    pub fn cache_path() -> PathBuf {
+        config::download_dir().join("refs.cache.json")
+    }
+
+    /// 读缓存；不存在、解析失败或 schema 不认识时用默认值。
+    pub fn load() -> Self {
+        let Ok(text) = std::fs::read_to_string(Self::cache_path()) else {
+            return Self::default();
+        };
+        serde_json::from_str::<Self>(&text)
+            .ok()
+            .filter(|refs| refs.is_valid())
+            .unwrap_or_default()
+    }
+
+    /// 从固定 bootstrap 源拉取云端清单并写缓存。
+    pub fn refresh() -> Result<Self, String> {
+        let (text, _) = net::fetch_bootstrap_repo("refs.json")?;
+        let refs: Self = serde_json::from_str(&text)
+            .map_err(|e| format!("refs.json 解析失败：{e}"))?;
+        if !refs.is_valid() {
+            return Err("refs.json 结构不完整或 schema 不受支持".to_string());
+        }
+        let path = Self::cache_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let part = path.with_extension("json.part");
+        std::fs::write(&part, &text)
+            .map_err(|e| format!("写入 refs 缓存失败：{e}"))?;
+        std::fs::rename(&part, &path)
+            .map_err(|e| format!("保存 refs 缓存失败：{e}"))?;
+        Ok(refs)
+    }
+
+    fn is_valid(&self) -> bool {
+        self.schema == 1
+            && !self.api.releases_api.trim().is_empty()
+            && !self.api.download_base.trim().is_empty()
+            && !self.online_mods.repo.trim().is_empty()
+            && !self.online_mods.modlinks_path.trim().is_empty()
+            && !self.online_mods.translations.repo.trim().is_empty()
+            && !self.online_mods.translations.path.trim().is_empty()
+            && !self.docs.usage.repo.trim().is_empty()
+            && !self.docs.usage.path.trim().is_empty()
+            && !self.docs.about.repo.trim().is_empty()
+            && !self.docs.about.path.trim().is_empty()
+            && !self.update.repo.trim().is_empty()
+            && !self.update.version_path.trim().is_empty()
+    }
+
+    /// 在线目录仓库的 owner/repo，用于拼 ghproxy / raw / jsDelivr 多源。
+    pub fn owner_repo(&self) -> (String, String) {
+        parse_owner_repo(&self.online_mods.repo).unwrap_or_else(|| {
+            parse_owner_repo(DEFAULT_ONLINE_REPO)
+                .unwrap_or_else(|| ("hk-modding".into(), "modlinks".into()))
+        })
+    }
+
+    /// 中文翻译仓库的 owner/repo。
+    pub fn translations_owner_repo(&self) -> (String, String) {
+        parse_owner_repo(&self.online_mods.translations.repo).unwrap_or_else(|| {
+            parse_owner_repo(DEFAULT_TRANSLATIONS_REPO).unwrap_or_else(|| {
+                ("mioshk".into(), "ModLinks-CN-Translations".into())
+            })
+        })
+    }
+
+    /// 更新检查仓库的 owner/repo，和在线 Mod 目录分开。
+    pub fn update_owner_repo(&self) -> (String, String) {
+        parse_owner_repo(&self.update.repo).unwrap_or_else(|| {
+            parse_owner_repo(DEFAULT_REPO).unwrap_or_else(|| ("mioshk".into(), "KnightModder".into()))
+        })
+    }
+
+    pub fn doc(&self, key: &str) -> DocRef {
+        if key == "usage" {
+            self.docs.usage.clone()
+        } else {
+            self.docs.about.clone()
+        }
+    }
+
+    pub fn modlinks_path(&self) -> String {
+        let path = self.online_mods.modlinks_path.trim();
+        if path.is_empty() {
+            default_modlinks_path()
+        } else {
+            path.to_string()
+        }
+    }
+
+    pub fn translations_path(&self) -> String {
+        let path = self.online_mods.translations.path.trim();
+        if path.is_empty() {
+            default_translations_path()
+        } else {
+            path.to_string()
+        }
+    }
+}
+
+fn parse_owner_repo(repo: &str) -> Option<(String, String)> {
+    let trimmed = repo.trim().trim_end_matches('/');
+    let rest = trimmed
+        .strip_prefix("https://github.com/")
+        .or_else(|| trimmed.strip_prefix("http://github.com/"))
+        .or_else(|| trimmed.strip_prefix("github.com/"))
+        .unwrap_or(trimmed);
+    let mut parts = rest.split('/');
+    let owner = parts.next()?.trim().to_string();
+    let repo = parts
+        .next()?
+        .trim()
+        .trim_end_matches(".git")
+        .to_string();
+    if owner.is_empty() || repo.is_empty() {
+        None
+    } else {
+        Some((owner, repo))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_refs_are_valid() {
+        let refs = Refs::default();
+        assert!(refs.is_valid());
+        assert_eq!(refs.owner_repo(), ("hk-modding".to_string(), "modlinks".to_string()));
+        assert_eq!(refs.modlinks_path(), "ModLinks.xml");
+        assert_eq!(refs.translations_path(), "translations.json");
+    }
+
+    #[test]
+    fn parses_cloud_refs() {
+        let body = r#"{
+            "schema": 1,
+            "api": {
+                "releases_api": "https://api.example.com/latest",
+                "download_base": "https://example.com/download"
+            },
+            "online_mods": {
+                "repo": "https://github.com/acme/Mods",
+                "modlinks_path": "Links.xml"
+            },
+            "docs": {
+                "usage": { "repo": "https://github.com/acme/Docs", "path": "Guide.md" },
+                "about": { "repo": "https://github.com/acme/Docs", "path": "Info.md" }
+            },
+            "update": { "version_path": "ver.json" }
+        }"#;
+        let refs: Refs = serde_json::from_str(body).unwrap();
+        assert!(refs.is_valid());
+        assert_eq!(refs.owner_repo(), ("acme".to_string(), "Mods".to_string()));
+        assert_eq!(refs.doc("usage").path, "Guide.md");
+        assert_eq!(refs.modlinks_path(), "Links.xml");
+        assert_eq!(refs.update.version_path, "ver.json");
+        assert_eq!(
+            refs.update_owner_repo(),
+            ("mioshk".to_string(), "KnightModder".to_string())
+        );
+        assert_eq!(refs.api.release_page, default_api_release_page());
+        assert_eq!(refs.translations_path(), "translations.json");
+        assert_eq!(
+            refs.translations_owner_repo(),
+            ("mioshk".to_string(), "ModLinks-CN-Translations".to_string())
+        );
+    }
+
+    #[test]
+    fn bad_schema_is_rejected() {
+        let body = r#"{"schema": 99}"#;
+        let refs: Refs = serde_json::from_str(body).unwrap();
+        assert!(!refs.is_valid());
+    }
+}

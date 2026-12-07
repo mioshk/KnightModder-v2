@@ -1,0 +1,427 @@
+//! 在线 Mod 的下载与安装。
+//!
+//! 流程：
+//! 1. 先算安装计划：目标 Mod + 它缺的在线依赖，依赖排在前面；
+//! 2. 每个包先看本地 downloads/ 有没有可复用的缓存（sha 或文件名匹配），命中就不联网；
+//! 3. 没缓存就直接下载目录里的 Link 原地址（GitHub release / raw 等），不再走夸克；
+//! 4. 下载完做 sha 校验（XML 里有 `<Sha256>` 时），再解压进 Mods 并写元数据。
+
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+
+use crate::backend::config;
+use crate::backend::mods::{self, LocalMod};
+use crate::backend::net::{self, OnlineMod};
+use crate::backend::{Msg, Reporter};
+
+pub struct Installed {
+    pub name: String,
+    pub version: String,
+}
+
+/// 安装计划：依赖在前，目标 Mod 在最后。
+pub fn plan(
+    all: &[OnlineMod],
+    target: &OnlineMod,
+    installed: &[LocalMod],
+    force_target: bool,
+) -> Vec<OnlineMod> {
+    let mut tasks: Vec<OnlineMod> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+
+    fn find<'a>(all: &'a [OnlineMod], name: &str) -> Option<&'a OnlineMod> {
+        let key = key_of(name);
+        all.iter().find(|m| key_of(&m.name) == key)
+    }
+
+    fn already(installed: &[LocalMod], name: &str) -> bool {
+        let key = key_of(name);
+        installed.iter().any(|m| key_of(&m.name) == key)
+    }
+
+    fn dfs(
+        all: &[OnlineMod],
+        name: &str,
+        installed: &[LocalMod],
+        force: bool,
+        is_target: bool,
+        tasks: &mut Vec<OnlineMod>,
+        seen: &mut Vec<String>,
+    ) {
+        let key = key_of(name);
+        if seen.iter().any(|s| s == &key) {
+            return;
+        }
+        // 已安装的依赖不再重装；目标 Mod 由调用方决定是否强制
+        if already(installed, name) && !(is_target && force) {
+            return;
+        }
+        seen.push(key);
+        let Some(info) = find(all, name) else {
+            return; // 不在在线目录里（离线依赖），跳过
+        };
+        for dep in info.dependencies.clone() {
+            dfs(all, &dep, installed, false, false, tasks, seen);
+        }
+        tasks.push(info.clone());
+    }
+
+    dfs(all, &target.name, installed, force_target, true, &mut tasks, &mut seen);
+    if tasks.is_empty() {
+        tasks.push(target.clone());
+    }
+    tasks
+}
+
+pub fn install(
+    game_path: &str,
+    all: &[OnlineMod],
+    target: &OnlineMod,
+    force: bool,
+    report: Reporter<'_>,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<Installed, String> {
+    if game_path.trim().is_empty() {
+        return Err("还没有选择游戏目录".to_string());
+    }
+    // 安装 Mod 不依赖 Modding API 是否已装；目录不存在就按约定建好。
+    let mods_dir = ensure_mods_dir(game_path)?;
+    let installed_now = mods::scan(game_path);
+    if !force {
+        if let Some(local) = installed_now
+            .iter()
+            .find(|m| key_of(&m.name) == key_of(&target.name))
+        {
+            if !target.version.is_empty() && versions_equal(&local.version, &target.version) {
+                return Ok(Installed {
+                    name: local.name.clone(),
+                    version: local.version.clone(),
+                });
+            }
+        }
+    }
+
+    let tasks = plan(all, target, &installed_now, force);
+    report(Msg::info(format!(
+        "安装计划：{}",
+        tasks
+            .iter()
+            .map(|t| t.display_name().to_string())
+            .collect::<Vec<_>>()
+            .join(" → ")
+    )));
+
+    let mut last = Installed { name: target.name.clone(), version: target.version.clone() };
+
+    for (index, task) in tasks.iter().enumerate() {
+        if index > 0 {
+            report(Msg::info(format!("接着安装依赖：{}", task.display_name())));
+        }
+        let package = match find_cached(task)? {
+            Some(path) => {
+                report(Msg::success(format!("命中本地下载缓存：{}", file_name(&path))));
+                path
+            }
+            None => download_package(task, &mut *report, &mut *progress)?,
+        };
+
+        let package_sha = sha256_of(&package)?;
+        if !sha256_matches(task, &package_sha) {
+            report(Msg::warning(format!(
+                "{} 的安装包 sha256 与目录里的记录不一致，仍继续安装；本地会标记为待更新",
+                task.display_name()
+            )));
+        }
+
+        let target_dir = mods_dir.join(package.file_stem().unwrap_or_default());
+        if target_dir.is_dir() {
+            // 在线安装的 Mod 每次都整目录替换，避免旧版本残留 dll 混在里面
+            let _ = crate::backend::fsutil::remove_path(&target_dir);
+        }
+        mods::install_files(game_path, std::slice::from_ref(&package), report)?;
+        mods::record_install(
+            game_path,
+            &task.name,
+            &task.version,
+            &package_sha,
+            &task.repository,
+        );
+        last = Installed { name: task.name.clone(), version: task.version.clone() };
+    }
+
+    Ok(last)
+}
+
+/// Mod 目录随第一次安装自动创建，不再拿它当 Modding API 的安装判据。
+fn ensure_mods_dir(game_path: &str) -> Result<PathBuf, String> {
+    let dir = crate::backend::paths::mods_dir(Path::new(game_path));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建 Mods 目录失败：{e}"))?;
+    Ok(dir)
+}
+
+/// 从目录登记的 Link 原地址直接下载，带进度回调，落盘前用 `.part` 避免半包。
+fn download_package(
+    online: &OnlineMod,
+    report: Reporter<'_>,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<PathBuf, String> {
+    let link = online.link.trim();
+    if link.is_empty() {
+        return Err(format!("{} 没有配置下载链接", online.display_name()));
+    }
+    let name = download_file_name(link, online);
+    let dir = config::download_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建下载目录失败：{e}"))?;
+    let dest = dir.join(&name);
+    let part = dir.join(format!("{name}.part"));
+
+    report(Msg::info(format!(
+        "正在下载 {} v{}…",
+        online.display_name(),
+        online.version
+    )));
+    let bytes = net::fetch_bytes_with_progress(link, progress)
+        .map_err(|e| format!("下载 {} 失败：{e}", online.display_name()))?;
+    std::fs::write(&part, &bytes).map_err(|e| format!("写入下载文件失败：{e}"))?;
+    std::fs::rename(&part, &dest).map_err(|e| format!("保存下载文件失败：{e}"))?;
+    Ok(dest)
+}
+
+/// URL 末段作为缓存文件名；清洗掉路径分隔和奇怪字符，保住 `.zip` / `.dll` 后缀。
+fn download_file_name(link: &str, online: &OnlineMod) -> String {
+    let without_query = link.split(['?', '#']).next().unwrap_or(link);
+    let raw = if without_query.ends_with('/') {
+        String::new()
+    } else {
+        Path::new(without_query)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default()
+    };
+    let safe: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe.is_empty() || safe == "." || safe == ".." {
+        let stem: String = online
+            .name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        format!("{stem}.zip")
+    } else {
+        safe
+    }
+}
+
+fn sha256_matches(online: &OnlineMod, actual: &str) -> bool {
+    let expected = online.sha256.trim();
+    expected.is_empty() || actual.eq_ignore_ascii_case(expected)
+}
+
+/// 在 downloads/ 里找可复用的安装包：sha 对得上最稳，没有 sha 就按文件名匹配。
+fn find_cached(online: &OnlineMod) -> Result<Option<PathBuf>, String> {
+    let dir = config::download_dir();
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    collect_packages(&dir, 0, &mut candidates);
+    let want = key_of(&online.name);
+    let mut name_hit: Option<PathBuf> = None;
+    for path in candidates {
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if !online.sha256.trim().is_empty() {
+            if let Ok(actual) = sha256_of(&path) {
+                if actual.eq_ignore_ascii_case(online.sha256.trim()) {
+                    return Ok(Some(path));
+                }
+            }
+            continue;
+        }
+        let key = key_of(&stem);
+        if !want.is_empty() && (key == want || key.starts_with(&want) || key.contains(&want)) {
+            name_hit = Some(path);
+        }
+    }
+    Ok(name_hit)
+}
+
+fn collect_packages(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 2 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_packages(&path, depth + 1, out);
+            continue;
+        }
+        let lower = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+        if lower.ends_with(".zip") || lower.ends_with(".dll") {
+            out.push(path);
+        }
+    }
+}
+
+fn sha256_of(path: &Path) -> Result<String, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("读取文件失败：{e}"))?;
+    let digest = Sha256::digest(&bytes);
+    Ok(digest.iter().map(|b| format!("{b:02X}")).collect())
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+/// 比较两边的“名字键”：忽略大小写、空格、连字符、下划线。
+fn key_of(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn versions_equal(a: &str, b: &str) -> bool {
+    let norm = |v: &str| v.trim().trim_start_matches(['v', 'V']).to_string();
+    norm(a) == norm(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{download_file_name, ensure_mods_dir, plan, sha256_matches};
+    use crate::backend::mods::LocalMod;
+    use crate::backend::net::OnlineMod;
+
+    fn online(name: &str, version: &str, deps: &[&str]) -> OnlineMod {
+        OnlineMod {
+            name: name.to_string(),
+            name_cn: String::new(),
+            version: version.to_string(),
+            desc_cn: String::new(),
+            desc_en: String::new(),
+            tags: String::new(),
+            link: String::new(),
+            repository: String::new(),
+            dependencies: deps.iter().map(|d| d.to_string()).collect(),
+            integrations: Vec::new(),
+            sha256: String::new(),
+            download_name: String::new(),
+        }
+    }
+
+    fn local(name: &str, version: &str) -> LocalMod {
+        LocalMod {
+            name: name.to_string(),
+            enabled: true,
+            is_dir: true,
+            version: version.to_string(),
+        }
+    }
+
+    #[test]
+    fn deps_come_first_and_target_last() {
+        let all = vec![
+            online("Target", "1.0.0.0", &["DepA"]),
+            online("DepA", "1.0.0.0", &["DepB"]),
+            online("DepB", "1.0.0.0", &[]),
+        ];
+        let tasks = plan(&all, &all[0], &[], false);
+        let names: Vec<&str> = tasks.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["DepB", "DepA", "Target"]);
+    }
+
+    #[test]
+    fn installed_deps_are_skipped() {
+        let all = vec![
+            online("Target", "1.0.0.0", &["DepA"]),
+            online("DepA", "1.0.0.0", &[]),
+        ];
+        let installed = vec![local("DepA", "1.0.0.0")];
+        let tasks = plan(&all, &all[0], &installed, false);
+        let names: Vec<&str> = tasks.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["Target"]);
+    }
+
+    /// 目标已装、且调用方没要求强制时，连它的依赖一起跳过（只留目标占位，
+    /// 是否真的重装由 `install` 里「版本相同就直接返回」决定）。
+    #[test]
+    fn unforced_installed_target_skips_deps() {
+        let all = vec![
+            online("Target", "2.0.0.0", &["DepA"]),
+            online("DepA", "1.0.0.0", &[]),
+        ];
+        let installed = vec![local("Target", "1.0.0.0")];
+        let planned = plan(&all, &all[0], &installed, false);
+        let names: Vec<&str> = planned.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["Target"]);
+
+        // 强制重装（界面上「更新 / 重新安装」走这条）：缺的依赖要补回来
+        let planned = plan(&all, &all[0], &installed, true);
+        let names: Vec<&str> = planned.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["DepA", "Target"]);
+    }
+
+    #[test]
+    fn sha256_check_handles_missing_and_mismatched_hashes() {
+        let mut mod_info = online("Target", "1.0.0.0", &[]);
+        assert!(sha256_matches(&mod_info, "anything"));
+        mod_info.sha256 = "ABC123".to_string();
+        assert!(sha256_matches(&mod_info, "abc123"));
+        assert!(!sha256_matches(&mod_info, "different"));
+    }
+
+    #[test]
+    fn mods_dir_is_created_on_demand() {
+        let game = std::env::temp_dir().join(format!(
+            "km-mods-dir-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let expected = game.join("hollow_knight_Data").join("Managed").join("Mods");
+        let actual = ensure_mods_dir(game.to_string_lossy().as_ref()).unwrap();
+        assert_eq!(actual, expected);
+        assert!(expected.is_dir());
+        let _ = std::fs::remove_dir_all(&game);
+    }
+
+    #[test]
+    fn download_name_comes_from_url_and_is_sanitized() {
+        let mod_info = online("My Mod", "1.0.0.0", &[]);
+        assert_eq!(
+            download_file_name(
+                "https://github.com/o/r/releases/download/v1/My_Mod.zip?x=1",
+                &mod_info
+            ),
+            "My_Mod.zip"
+        );
+        assert_eq!(
+            download_file_name("https://example.com/a/b/", &mod_info),
+            "My_Mod.zip"
+        );
+    }
+}

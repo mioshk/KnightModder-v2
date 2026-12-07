@@ -1,0 +1,821 @@
+//! 界面状态：把 backend 的真实数据整理成界面直接可用的形状。
+//!
+//! 这里不做任何 IO 之外的逻辑判断（版本门禁在 backend::version、安装/还原在
+//! backend::api），只负责持有数据、写日志、弹提示。
+
+use crate::backend::{api, config, mods, net, version};
+use crate::backend::{MsgLevel, Msg};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Game {
+    Hollow,
+    Silksong,
+}
+
+impl Game {
+    pub fn name(self) -> &'static str {
+        match self {
+            Game::Hollow => "空洞骑士",
+            Game::Silksong => "空洞骑士：丝之歌",
+        }
+    }
+
+    pub fn short(self) -> &'static str {
+        match self {
+            Game::Hollow => "HK",
+            Game::Silksong => "SS",
+        }
+    }
+
+    pub fn desc(self) -> &'static str {
+        match self {
+            Game::Hollow => "Hollow Knight · 1.5.78",
+            Game::Silksong => "Hollow Knight: Silksong",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    ModdingApi,
+    /// 界面上标「适配中」，还没有实现，留着占位。
+    #[allow(dead_code)]
+    BepInEx,
+}
+
+impl Mode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::ModdingApi => "Modding API",
+            Mode::BepInEx => "BepInEx",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Page {
+    Home,
+    Local,
+    Online,
+}
+
+impl Page {
+    pub fn all() -> [Page; 3] {
+        [Page::Home, Page::Local, Page::Online]
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Page::Home => "首页",
+            Page::Local => "本地模组",
+            Page::Online => "在线模组",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Page::Home => "游戏路径与 Modding API",
+            Page::Local => "管理已安装到 Managed 目录的 Mod",
+            Page::Online => "从社区目录挑选 Mod",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Filter {
+    All,
+    Enabled,
+    Disabled,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LocalSort {
+    Name,
+    InstalledAt,
+}
+
+impl LocalSort {
+    pub fn label(self) -> &'static str {
+        match self {
+            LocalSort::Name => "名称",
+            LocalSort::InstalledAt => "安装时间",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OnlineFilter {
+    All,
+    Installed,
+    Update,
+}
+
+impl OnlineFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            OnlineFilter::All => "全部",
+            OnlineFilter::Installed => "已安装",
+            OnlineFilter::Update => "待更新",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OnlineSort {
+    Name,
+    Recent,
+}
+
+impl OnlineSort {
+    pub fn label(self) -> &'static str {
+        match self {
+            OnlineSort::Name => "名称",
+            OnlineSort::Recent => "最近更新",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LogLevel {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+pub struct LogLine {
+    pub time: String,
+    pub level: LogLevel,
+    pub text: String,
+}
+
+#[derive(Default)]
+pub struct OnlineState {
+    pub mods: Vec<net::OnlineMod>,
+    pub query: String,
+    pub selected: usize,
+    pub loading: bool,
+    pub source: String,
+    pub error: String,
+    /// 正在安装的 Mod 显示名（非空时禁用安装按钮并显示进度）
+    pub installing: Option<String>,
+    /// 当前阶段：解析链接 / 转存 / 下载
+    pub stage: String,
+    /// 当前文件的下载进度（已下载字节, 总字节）
+    pub progress: Option<(u64, u64)>,
+}
+
+pub struct SettingsState {
+    pub downloads: String,
+    pub quark_logged_in: bool,
+}
+
+/// 弹窗上按钮要做的事。用枚举而不是闭包，状态才好存、好比较。
+pub enum DialogAction {
+    Dismiss,
+    DeleteMod(String),
+    DeleteMods(Vec<String>),
+    Logout,
+    ShowQr(String),
+}
+
+pub struct Dialog {
+    pub title: String,
+    pub body: String,
+    pub danger: bool,
+    /// 有确认按钮时用这个文案；None 表示只有「知道了」。
+    pub confirm_label: Option<String>,
+    pub action: DialogAction,
+}
+
+pub struct DocState {
+    pub title: String,
+    pub body: String,
+    /// 未翻译的原文，切换「显示原文」时用它恢复。
+    pub original_body: String,
+    /// 一键翻译结果缓存（弹窗生命周期内有效）。
+    pub translated: Option<String>,
+    /// 只有模组 README 弹窗显示翻译按钮；使用教程 / 关于等通用文档不显示。
+    pub translatable: bool,
+    pub showing_translated: bool,
+    pub translating: bool,
+    pub source: String,
+    pub base_url: String,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+/// 夸克登录弹窗的状态机。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum LoginStatus {
+    #[default]
+    Idle,
+    /// 正在校验 Cookie（粘贴登录 / 扫码拿到 Cookie 之后）
+    Checking,
+    /// 浏览器已打开，等用户扫码
+    Waiting,
+    Ok(String),
+    Err(String),
+}
+
+pub struct AppState {
+    pub game: Option<Game>,
+    pub mode: Option<Mode>,
+    pub page: Page,
+    pub game_path: String,
+    pub version: version::Check,
+    pub api_enabled: bool,
+    /// 正在做的耗时操作名（按钮据此禁用）
+    pub busy: Option<&'static str>,
+    /// API 安装任务：界面把按钮位置换成进度条
+    pub api_installing: bool,
+    pub api_progress: Option<(u64, u64)>,
+    pub api_stage: String,
+    pub local_mods: Vec<mods::LocalMod>,
+    pub local_query: String,
+    pub local_filter: Filter,
+    pub local_sort: LocalSort,
+    pub local_sort_open: bool,
+    pub online_filter: OnlineFilter,
+    pub online_sort: OnlineSort,
+    pub online_sort_open: bool,
+    pub online_tag: Option<String>,
+    pub online_tag_open: bool,
+    pub account_open: bool,
+    /// 下拉菜单在窗口中的落点（点击触发按钮时记录）
+    pub dropdown_origin: Option<gpui::Point<gpui::Pixels>>,
+    pub online_activity: std::collections::HashMap<String, net::ModActivity>,
+    pub online: OnlineState,
+    pub settings: SettingsState,
+    pub log: Vec<LogLine>,
+    /// 底部日志坞是否展开（所有页面共用）
+    pub log_open: bool,
+    /// 短暂提示（例如日志已复制），2 秒后自动清除
+    pub toast: Option<String>,
+    pub dialog: Option<Dialog>,
+    pub doc: Option<DocState>,
+    /// 夸克账号昵称（验证通过后才有）
+    pub quark_account: Option<String>,
+    /// 登录弹窗是否打开
+    pub login_open: bool,
+    pub login_status: LoginStatus,
+    /// 扫码登录的后台轮询是否还在跑（按钮据此禁用）
+    pub qr_running: bool,
+    /// 本地模组页当前选中的 Mod 名
+    pub selected_local: Option<String>,
+    /// 本地模组多选集合（Ctrl / Shift / 拖拽框选）
+    pub local_selected: Vec<String>,
+    /// Shift 连选的锚点（当前过滤列表下标）
+    pub local_anchor: Option<usize>,
+    /// 是否正在拖拽框选
+    pub local_dragging: bool,
+}
+
+impl AppState {
+    pub fn load() -> Self {
+        let game_path = config::game_path();
+        let version = version::check(&game_path);
+        let api_enabled = api::is_enabled(&game_path);
+        let local_mods = mods::scan(&game_path);
+
+        let mut state = Self {
+            game: None,
+            mode: None,
+            page: Page::Home,
+            game_path,
+            version,
+            api_enabled,
+            busy: None,
+            api_installing: false,
+            api_progress: None,
+            api_stage: String::new(),
+            local_mods,
+            local_query: String::new(),
+            local_filter: Filter::All,
+            local_sort: LocalSort::Name,
+            local_sort_open: false,
+            online_filter: OnlineFilter::All,
+            online_sort: OnlineSort::Name,
+            online_sort_open: false,
+            online_tag: None,
+            online_tag_open: false,
+            account_open: false,
+            dropdown_origin: None,
+            online_activity: net::load_mod_activity(),
+            online: {
+                let mut online = OnlineState::default();
+                if let Some(mods) = net::load_cached_modlinks() {
+                    online.mods = mods;
+                    online.source = "本地缓存".to_string();
+                }
+                online
+            },
+            settings: SettingsState {
+                downloads: config::download_dir().to_string_lossy().to_string(),
+                quark_logged_in: config::quark_logged_in(),
+            },
+            log: Vec::new(),
+            log_open: true,
+            toast: None,
+            dialog: None,
+            doc: None,
+            quark_account: None,
+            login_open: false,
+            login_status: LoginStatus::Idle,
+            qr_running: false,
+            selected_local: None,
+            local_selected: Vec::new(),
+            local_anchor: None,
+            local_dragging: false,
+        };
+
+        // 开发期预览开关：KM_UI_PREVIEW=home|local|online
+        if let Ok(page) = std::env::var("KM_UI_PREVIEW") {
+            state.game = Some(Game::Hollow);
+            state.mode = Some(Mode::ModdingApi);
+            state.page = match page.as_str() {
+                "local" => Page::Local,
+                "online" => Page::Online,
+                _ => Page::Home,
+            };
+        }
+
+        state
+    }
+
+    pub fn log(&mut self, level: LogLevel, text: impl Into<String>) {
+        self.log.push(LogLine {
+            time: crate::backend::now_hms(),
+            level,
+            text: text.into(),
+        });
+        if self.log.len() > 200 {
+            self.log.remove(0);
+        }
+    }
+
+    pub fn log_info(&mut self, text: impl Into<String>) {
+        self.log(LogLevel::Info, text);
+    }
+
+    pub fn log_success(&mut self, text: impl Into<String>) {
+        self.log(LogLevel::Success, text);
+    }
+
+    pub fn log_warning(&mut self, text: impl Into<String>) {
+        self.log(LogLevel::Warning, text);
+    }
+
+    pub fn log_error(&mut self, text: impl Into<String>) {
+        self.log(LogLevel::Error, text);
+    }
+
+    /// 后端 Reporter 的进展消息默认不写日志：Info/Success 太碎，界面会在操作完成时
+    /// 自己写 1 条结果；Warning/Error 保留，避免吞掉真正需要注意的问题。
+    pub fn push_msg(&mut self, msg: Msg) {
+        let level = match msg.level {
+            MsgLevel::Warning => LogLevel::Warning,
+            MsgLevel::Error => LogLevel::Error,
+            MsgLevel::Info | MsgLevel::Success => return,
+        };
+        self.log(level, msg.text);
+    }
+
+    /// 重新读路径 → 校验版本 → 查 API 状态 → 扫 Mod 列表。
+    pub fn refresh(&mut self) {
+        self.game_path = config::game_path();
+        self.version = version::check(&self.game_path);
+        self.api_enabled = api::is_enabled(&self.game_path);
+        self.refresh_mods();
+    }
+
+    pub fn refresh_mods(&mut self) {
+        self.local_mods = mods::scan(&self.game_path);
+        // 列表变了以后保持选中项有效，否则自动落到第一个
+        let keep = self
+            .selected_local
+            .as_ref()
+            .filter(|name| self.local_mods.iter().any(|m| &m.name == *name))
+            .cloned();
+        self.selected_local = keep.or_else(|| self.local_mods.first().map(|m| m.name.clone()));
+        self.local_selected
+            .retain(|name| self.local_mods.iter().any(|m| &m.name == name));
+        if self.local_selected.is_empty() {
+            if let Some(name) = self.selected_local.clone() {
+                self.local_selected.push(name);
+            }
+        }
+    }
+
+    /// 当前选中的本地 Mod（列表刷新后可能已经不存在）。
+    pub fn selected_mod(&self) -> Option<&mods::LocalMod> {
+        let name = self.selected_local.as_ref()?;
+        self.local_mods.iter().find(|m| &m.name == name)
+    }
+
+    /// 设置游戏路径并落盘（空路径只清空，不写盘）。
+    pub fn set_game_path(&mut self, path: &str) {
+        let normalized = crate::backend::paths::normalize(path);
+        if let Err(e) = config::set_game_path(&normalized) {
+            self.log_error(e);
+            return;
+        }
+        self.game_path = normalized.clone();
+        self.version = version::check(&self.game_path);
+        self.api_enabled = api::is_enabled(&self.game_path);
+        self.refresh_mods();
+        if self.version.ok {
+            self.log_success(format!(
+                "游戏路径已更新 · v{} · {} 个 Mod",
+                self.version.version,
+                self.local_mods.len()
+            ));
+        } else {
+            self.log_error(version::FAIL_LOG);
+        }
+    }
+
+    pub fn enter(&mut self, game: Game, mode: Mode) {
+        self.game = Some(game);
+        self.mode = Some(mode);
+        self.page = Page::Home;
+        self.refresh();
+        self.log_info(format!("进入 {} · {}", game.name(), mode.name()));
+        if self.game_path.is_empty() {
+            self.log_warning("尚未选择游戏路径");
+        } else if !self.version.ok {
+            self.log_error(version::FAIL_LOG);
+        }
+    }
+
+    pub fn back_to_select(&mut self) {
+        self.game = None;
+        self.mode = None;
+        self.dialog = None;
+    }
+
+    pub fn close_dropdowns(&mut self) {
+        self.local_sort_open = false;
+        self.online_sort_open = false;
+        self.online_tag_open = false;
+        self.account_open = false;
+        self.dropdown_origin = None;
+    }
+
+    pub fn local_filtered(&self) -> Vec<&mods::LocalMod> {
+        let query = self.local_query.trim().to_lowercase();
+        let mut result: Vec<_> = self
+            .local_mods
+            .iter()
+            .filter(|m| match self.local_filter {
+                Filter::All => true,
+                Filter::Enabled => m.enabled,
+                Filter::Disabled => !m.enabled,
+            })
+            .filter(|m| query.is_empty() || m.name.to_lowercase().contains(&query))
+            .collect();
+        match self.local_sort {
+            LocalSort::Name => result
+                .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+            LocalSort::InstalledAt => {
+                let times: std::collections::HashMap<&str, String> = self
+                    .local_mods
+                    .iter()
+                    .filter_map(|m| {
+                        mods::metadata_for(&self.game_path, &m.name)
+                            .map(|(_, _, at, _)| (m.name.as_str(), at))
+                    })
+                    .collect();
+                result.sort_by(|a, b| {
+                    let ta = times.get(a.name.as_str()).map(String::as_str).unwrap_or("");
+                    let tb = times.get(b.name.as_str()).map(String::as_str).unwrap_or("");
+                    match (ta.is_empty(), tb.is_empty()) {
+                        (true, false) => std::cmp::Ordering::Greater,
+                        (false, true) => std::cmp::Ordering::Less,
+                        _ => tb
+                            .cmp(ta)
+                            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+                    }
+                });
+            }
+        }
+        result
+    }
+
+    /// 在线目录里出现过的全部 tag（去重、排序），用于 tag 筛选下拉菜单。
+    pub fn online_tags(&self) -> Vec<String> {
+        let mut tags = std::collections::BTreeSet::new();
+        for m in &self.online.mods {
+            for tag in m.tags.split(';') {
+                let tag = tag.trim();
+                if !tag.is_empty() {
+                    tags.insert(tag.to_string());
+                }
+            }
+        }
+        tags.into_iter().collect()
+    }
+
+    pub fn online_filtered(&self) -> Vec<&net::OnlineMod> {
+        let query = self.online.query.trim().to_lowercase();
+        let mut result: Vec<_> = self
+            .online
+            .mods
+            .iter()
+            .filter(|m| {
+                query.is_empty()
+                    || m.name.to_lowercase().contains(&query)
+                    || m.name_cn.to_lowercase().contains(&query)
+                    || m.summary().to_lowercase().contains(&query)
+            })
+            .collect();
+        if let Some(tag) = &self.online_tag {
+            result.retain(|m| m.tags.split(';').any(|t| t.trim() == tag));
+        }
+        match self.online_filter {
+            OnlineFilter::All => {}
+            OnlineFilter::Installed => result.retain(|m| self.has_installed(&m.name)),
+            OnlineFilter::Update => {
+                result.retain(|m| self.online_update_for(&m.name).is_some())
+            }
+        }
+        match self.online_sort {
+            OnlineSort::Name => result
+                .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+            OnlineSort::Recent => result.sort_by(|a, b| {
+                let ta = self
+                    .online_activity
+                    .get(&a.name)
+                    .map(|v| v.latest())
+                    .unwrap_or(0);
+                let tb = self
+                    .online_activity
+                    .get(&b.name)
+                    .map(|v| v.latest())
+                    .unwrap_or(0);
+                tb.cmp(&ta)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            }),
+        }
+        result
+    }
+
+    pub fn selected_online(&self) -> Option<&net::OnlineMod> {
+        let filtered = self.online_filtered();
+        filtered
+            .get(self.online.selected.min(filtered.len().saturating_sub(1)))
+            .copied()
+    }
+
+    /// 本地已装的同名 Mod（忽略大小写/空格/连字符），给「已安装 / 重新安装」用。
+    pub fn installed_version(&self, name: &str) -> Option<String> {
+        let key = name_key(name);
+        self.local_mods
+            .iter()
+            .find(|m| name_key(&m.name) == key)
+            .map(|m| m.version.clone())
+    }
+
+    /// 安装时写入 metadata 的安装包哈希。更新判定优先看它：
+    /// `version` 是按目录当时声明的版本写的，遇到分享包过期时会说谎。
+    pub fn installed_package_sha256(&self, name: &str) -> Option<String> {
+        if self.game_path.trim().is_empty() {
+            return None;
+        }
+        mods::metadata_for(&self.game_path, name)
+            .map(|(_, sha, _, _)| sha)
+            .filter(|sha| !sha.trim().is_empty())
+    }
+
+    /// 列表第二行用的中文名；没有中文名时留空。
+    pub fn local_cn_name(&self, name: &str) -> String {
+        let key = name_key(name);
+        self.online
+            .mods
+            .iter()
+            .find(|mod_info| name_key(&mod_info.name) == key)
+            .map(|mod_info| {
+                if mod_info.name_cn.is_empty() || mod_info.name_cn == mod_info.name {
+                    String::new()
+                } else {
+                    mod_info.name_cn.clone()
+                }
+            })
+            .unwrap_or_default()
+    }
+
+    /// 本地 Mod 的简介：从在线目录按名字匹配，没收录时留空。
+    pub fn local_summary(&self, name: &str) -> String {
+        let key = name_key(name);
+        self.online
+            .mods
+            .iter()
+            .find(|mod_info| name_key(&mod_info.name) == key)
+            .map(|mod_info| mod_info.summary().to_string())
+            .unwrap_or_default()
+    }
+
+    pub fn has_installed(&self, name: &str) -> bool {
+        let key = name_key(name);
+        self.local_mods.iter().any(|m| name_key(&m.name) == key)
+    }
+
+    /// 在线目录里同名 Mod 的下标（完整目录，不受搜索词影响）。
+    /// 调用方如果要跳过去，记得先清空 `online.query`，因为 `online.selected` 用的是过滤后的下标。
+    pub fn online_index_of(&self, name: &str) -> Option<usize> {
+        let key = name_key(name);
+        self.online
+            .mods
+            .iter()
+            .position(|m| name_key(&m.name) == key)
+    }
+
+    /// 本地的 `name` 在在线目录里有更新版本时返回在线版本号。
+    /// 包哈希不一致优先于版本号：metadata 里的 version 可能只是安装时的目录声明，
+    /// 实际装进去的却可能是过期分享包。目录没拉 / 名字对不上都返回 `None`。
+    pub fn online_update_for(&self, name: &str) -> Option<String> {
+        let key = name_key(name);
+        let online = self
+            .online
+            .mods
+            .iter()
+            .find(|m| name_key(&m.name) == key)?;
+        let local = self.installed_version(name)?;
+        let local_sha = self.installed_package_sha256(name).unwrap_or_default();
+        update_version_for(&local, &local_sha, &online.version, &online.sha256)
+    }
+
+    pub fn show_error(&mut self, title: impl Into<String>, body: impl Into<String>) {
+        let body = body.into();
+        self.log_error(body.clone());
+        self.dialog = Some(Dialog {
+            title: title.into(),
+            body,
+            danger: true,
+            confirm_label: None,
+            action: DialogAction::Dismiss,
+        });
+    }
+
+    pub fn show_info(&mut self, title: impl Into<String>, body: impl Into<String>) {
+        self.dialog = Some(Dialog {
+            title: title.into(),
+            body: body.into(),
+            danger: false,
+            confirm_label: None,
+            action: DialogAction::Dismiss,
+        });
+    }
+
+    /// 提示框 + 二维码，只有「知道了」关闭按钮（检查更新用）。
+    pub fn show_link(
+        &mut self,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        url: impl Into<String>,
+    ) {
+        self.dialog = Some(Dialog {
+            title: title.into(),
+            body: body.into(),
+            danger: false,
+            confirm_label: None,
+            action: DialogAction::ShowQr(url.into()),
+        });
+    }
+}
+
+/// 名字比较键：忽略大小写、空格、连字符、下划线，中文原样保留。
+pub fn name_key(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// 版本号比较：按 `.` 分段数值比大小，缺的段按 0 算。
+/// `1.1.1.0 > 1.1.0.0`、`1.5.16.2 > 1.5.9.0`（字符串直接比会把后者判反）。
+pub fn version_gt(a: &str, b: &str) -> bool {
+    let parse = |text: &str| -> Vec<u64> {
+        text.trim()
+            .trim_start_matches(['v', 'V'])
+            .split(['.', '-', '_'])
+            .map(|part| {
+                part.chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<String>()
+                    .parse::<u64>()
+                    .unwrap_or(0)
+            })
+            .collect()
+    };
+    let (left, right) = (parse(a), parse(b));
+    for i in 0..left.len().max(right.len()) {
+        let l = left.get(i).copied().unwrap_or(0);
+        let r = right.get(i).copied().unwrap_or(0);
+        if l != r {
+            return l > r;
+        }
+    }
+    false
+}
+
+/// 判断在线是否比本地新。包哈希优先：只要 metadata 里登记的安装包哈希
+/// 与目录里的哈希不同，就认为当前装的不是目录期望的包，应该提示更新。
+/// 没有哈希（老版本 metadata / 目录未登记 sha）时退回版本号比较。
+pub fn update_version_for(
+    local_version: &str,
+    local_sha: &str,
+    online_version: &str,
+    online_sha: &str,
+) -> Option<String> {
+    if online_version.trim().is_empty() {
+        return None;
+    }
+    let local_sha = local_sha.trim();
+    let online_sha = online_sha.trim();
+    if !local_sha.is_empty()
+        && !online_sha.is_empty()
+        && !local_sha.eq_ignore_ascii_case(online_sha)
+    {
+        return Some(online_version.trim().to_string());
+    }
+    if version_gt(online_version, local_version) {
+        Some(online_version.trim().to_string())
+    } else {
+        None
+    }
+}
+
+/// 界面显示用：有更新时写成 `v旧 → v新`，否则只显示本地版本。
+pub fn version_transition(local_version: &str, update: Option<&str>) -> String {
+    let local = local_version.trim();
+    match update.map(str::trim).filter(|v| !v.is_empty()) {
+        // 有更新就写成「旧 → 新」；包哈希不符但版本号相同时也保留箭头，
+        // 让「装错包/过期包」这件事在界面上可见。
+        Some(next) if !local.is_empty() => format!("v{local} → v{next}"),
+        Some(next) => format!("v{next}"),
+        None if local.is_empty() => "未登记".to_string(),
+        None => format!("v{local}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{update_version_for, version_gt, version_transition};
+
+    #[test]
+    fn version_compare_is_numeric_per_segment() {
+        assert!(version_gt("1.1.1.0", "1.1.0.0"));
+        // 字符串比较会把 1.5.16 判成小于 1.5.9
+        assert!(version_gt("1.5.16.2", "1.5.9.0"));
+        assert!(!version_gt("1.5.9.0", "1.5.16.2"));
+        assert!(!version_gt("2.0.0.0", "2.0.0.0"));
+        assert!(version_gt("v2.0.1", "2.0.0"));
+        assert!(version_gt("1.0", ""));
+        assert!(!version_gt("", "1.0"));
+    }
+
+    #[test]
+    fn update_detection_prefers_package_sha256() {
+        // metadata 版本号和目录一样，但实际装进去的包哈希不对：仍要提示更新。
+        assert_eq!(
+            update_version_for(
+                "3.42.0.0",
+                "C948266DCD1621EE6AC01F14AC22F32ACF8E8F92C6744F232514AA111D316547",
+                "3.42.0.0",
+                "ebcc591798d10f9a4de941573b2ccd56d3e53a98ed4a023a2bc6d01c6b914cfd",
+            ),
+            Some("3.42.0.0".to_string())
+        );
+        // 哈希一致且版本不新：不提示。
+        assert_eq!(
+            update_version_for("2.0.1.1", "0C762D92", "2.0.1.1", "0c762d92"),
+            None
+        );
+    }
+
+    #[test]
+    fn update_detection_falls_back_to_version_when_sha_missing() {
+        assert_eq!(
+            update_version_for("2.0.0.0", "", "2.0.1.1", ""),
+            Some("2.0.1.1".to_string())
+        );
+        assert_eq!(update_version_for("2.0.1.1", "", "2.0.1.1", ""), None);
+        assert_eq!(update_version_for("", "", "2.0.1.1", ""), Some("2.0.1.1".to_string()));
+    }
+
+    #[test]
+    fn version_transition_shows_old_and_new() {
+        assert_eq!(
+            version_transition("0.0.0", Some("0.0.1")),
+            "v0.0.0 → v0.0.1"
+        );
+        assert_eq!(version_transition("", Some("0.0.1")), "v0.0.1");
+        assert_eq!(
+            version_transition("3.42.0.0", Some("3.42.0.0")),
+            "v3.42.0.0 → v3.42.0.0"
+        );
+        assert_eq!(version_transition("1.0.0", None), "v1.0.0");
+        assert_eq!(version_transition("", None), "未登记");
+    }
+}

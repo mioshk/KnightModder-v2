@@ -1,0 +1,380 @@
+//! Modding API 的下载 / 安装 / 还原。
+//!
+//! - 安装包来自 GitHub `hk-modding/api` 的最新 release，按运行平台选 zip；
+//! - 下载后缓存在 `<下载目录>/api/`，用户删掉后下次点安装会重新下载；
+//! - 首次安装前把当前原版 `Assembly-CSharp.dll` 备份到游戏目录的 `hollow_knight_Data/Managed/`；
+//! - 还原时优先用这个备份，备份缺失才退回随软件分发的原版 dll。
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde_json::Value;
+
+use crate::backend::config;
+use crate::backend::fsutil;
+use crate::backend::net;
+use crate::backend::paths::{builtin, managed_dir};
+use crate::backend::refs;
+use crate::backend::version;
+use crate::backend::{Msg, MsgLevel, Reporter};
+
+const BUILTIN_VANILLA_DLL: &str = "Assembly-CSharp.1.5.78.vanilla.dll";
+const DLL_NAME: &str = "Assembly-CSharp.dll";
+const BACKUP_DLL: &str = "Assembly-CSharp.vanilla.backup.dll";
+
+/// GitHub API 不可用时的兜底：当前 release 的资产名和官方 sha256。
+const FALLBACK_ASSETS: &[(&str, &str, &str, u64)] = &[
+    (
+        "windows",
+        "moddingapi.v77.windows.zip",
+        "bc9f0db3d0916b05cd5a2420bb602fb1b239ce3ff6c289fd84bffb682fb8f1d6",
+        7_024_251,
+    ),
+    (
+        "linux",
+        "moddingapi.v77.linux.zip",
+        "5d2327d76b2c48e2694e43e90689d867eaa9ac1d9e6fd2998c93087de7b61ddb",
+        7_222_836,
+    ),
+    (
+        "macos",
+        "moddingapi.v77.macos.zip",
+        "6f636af4d831d8892aea984c74d154d558fb23cc0c5b768ab6d7ce4655afac25",
+        8_093_911,
+    ),
+];
+
+/// 安装与还原共用一把锁：两者改的是同一个 dll，并发会把游戏目录改乱。
+static BUSY: AtomicBool = AtomicBool::new(false);
+
+struct BusyGuard;
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        BUSY.store(false, Ordering::SeqCst);
+    }
+}
+
+fn acquire() -> Result<BusyGuard, String> {
+    if BUSY
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("已有 API 安装/还原任务在进行中，请等它结束后再操作".to_string());
+    }
+    Ok(BusyGuard)
+}
+
+fn read_all(path: &Path) -> Option<Vec<u8>> {
+    std::fs::read(path).ok()
+}
+
+/// 判断 dll 是否已被注入 Modding API。
+pub fn is_modded_dll(path: &Path) -> bool {
+    let Some(bytes) = read_all(path) else {
+        return false;
+    };
+    contains(&bytes, b"ModHooks") || contains(&bytes, b"ModLoader")
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+pub fn is_enabled(game_path: &str) -> bool {
+    if game_path.trim().is_empty() {
+        return false;
+    }
+    is_modded_dll(&managed_dir(Path::new(game_path)).join(DLL_NAME))
+}
+
+fn target_platform() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else {
+        "windows"
+    }
+}
+
+fn fallback_asset(
+    platform: &str,
+) -> Option<&'static (&'static str, &'static str, &'static str, u64)> {
+    FALLBACK_ASSETS.iter().find(|(key, _, _, _)| *key == platform)
+}
+
+fn api_cache_dir() -> PathBuf {
+    config::download_dir().join("api")
+}
+
+fn api_zip_path(name: &str) -> PathBuf {
+    api_cache_dir().join(name)
+}
+
+fn api_sha_path(zip: &Path) -> PathBuf {
+    let name = zip
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "api.zip".to_string());
+    zip.with_file_name(format!("{name}.sha256"))
+}
+
+/// 备份直接放在游戏自己的 Managed 目录里，和 Assembly-CSharp.dll 同目录。
+fn backup_dll_path(game_path: &str) -> PathBuf {
+    managed_dir(Path::new(game_path)).join(BACKUP_DLL)
+}
+
+struct ReleaseAsset {
+    name: String,
+    sha256: String,
+    download_url: String,
+    size: u64,
+}
+
+/// 从 GitHub Releases API 取当前平台资产；失败时用已记录的官方资产信息兜底。
+fn release_asset(platform: &str) -> ReleaseAsset {
+    let refs = refs::load();
+    let from_api = net::fetch(&refs.api.releases_api)
+        .ok()
+        .and_then(|body| parse_latest_release(&body, platform));
+    if let Some(asset) = from_api {
+        return asset;
+    }
+    let (_, name, sha256, size) = fallback_asset(platform)
+        .copied()
+        .unwrap_or_else(|| FALLBACK_ASSETS[0]);
+    ReleaseAsset {
+        name: name.to_string(),
+        sha256: sha256.to_string(),
+        download_url: format!("{}/{name}", refs.api.download_base.trim_end_matches('/')),
+        size,
+    }
+}
+
+fn parse_latest_release(body: &str, platform: &str) -> Option<ReleaseAsset> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    let suffix = format!(".{platform}.zip");
+    let asset = value.get("assets")?.as_array()?.iter().find(|asset| {
+        asset
+            .get("name")
+            .and_then(Value::as_str)
+            .map(|name| name.to_ascii_lowercase().ends_with(&suffix))
+            .unwrap_or(false)
+    })?;
+    let name = asset.get("name")?.as_str()?.to_string();
+    let download_url = asset.get("browser_download_url")?.as_str()?.to_string();
+    let digest = asset.get("digest")?.as_str()?;
+    let sha256 = digest.strip_prefix("sha256:").unwrap_or(digest).to_string();
+    if sha256.len() != 64 {
+        return None;
+    }
+    let size = asset.get("size").and_then(Value::as_u64).unwrap_or(0);
+    Some(ReleaseAsset { name, sha256, download_url, size })
+}
+
+fn ensure_api_zip(
+    report: Reporter<'_>,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<PathBuf, String> {
+    let platform = target_platform();
+    let asset = release_asset(platform);
+    let zip_path = api_zip_path(&asset.name);
+    let sha_path = api_sha_path(&zip_path);
+    let _ = std::fs::create_dir_all(api_cache_dir());
+
+    let cached_sha = std::fs::read_to_string(&sha_path)
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase());
+    let cached_ok = zip_path.is_file()
+        && version::sha256_file(&zip_path)
+            .map(|hash| hash.eq_ignore_ascii_case(&asset.sha256))
+            .unwrap_or(false)
+        && cached_sha
+            .as_deref()
+            .map(|hash| hash.eq_ignore_ascii_case(&asset.sha256))
+            .unwrap_or(false);
+
+    if cached_ok {
+        report(Msg::info("使用已下载的 Modding API 安装包"));
+        return Ok(zip_path);
+    }
+
+    report(Msg::info("正在下载 Modding API 安装包…"));
+    let fallback_size = asset.size;
+    let mut tracked = |done, total| {
+        progress(done, if total == 0 { fallback_size } else { total });
+    };
+    let bytes = net::fetch_bytes_with_progress(&asset.download_url, &mut tracked)
+        .map_err(|e| format!("下载 Modding API 安装包失败：{e}"))?;
+    let part = zip_path.with_extension("zip.part");
+    std::fs::write(&part, &bytes).map_err(|e| format!("写入 API 安装包失败：{e}"))?;
+    let actual = version::sha256_file(&part).unwrap_or_default();
+    if !actual.eq_ignore_ascii_case(&asset.sha256) {
+        let _ = std::fs::remove_file(&part);
+        return Err("Modding API 安装包校验失败（sha256 不匹配），已拒绝使用".to_string());
+    }
+    let _ = std::fs::remove_file(&zip_path);
+    std::fs::rename(&part, &zip_path)
+        .map_err(|e| format!("保存 API 安装包失败：{e}"))?;
+    std::fs::write(&sha_path, &asset.sha256)
+        .map_err(|e| format!("写入 API 校验信息失败：{e}"))?;
+    report(Msg::success("Modding API 安装包已下载到本地"));
+    Ok(zip_path)
+}
+
+fn ensure_vanilla_backup(game_path: &str, report: Reporter<'_>) -> Result<PathBuf, String> {
+    let backup = backup_dll_path(game_path);
+    if backup.is_file() {
+        return Ok(backup);
+    }
+    let managed = managed_dir(Path::new(game_path));
+    let _ = std::fs::create_dir_all(&managed);
+    let current = managed.join(DLL_NAME);
+    if current.is_file() && !is_modded_dll(&current) {
+        std::fs::copy(&current, &backup)
+            .map_err(|e| format!("备份原版 Assembly-CSharp.dll 失败：{e}"))?;
+        report(Msg::success("已备份原版 Assembly-CSharp.dll"));
+        return Ok(backup);
+    }
+    if let Some(builtin) = builtin(BUILTIN_VANILLA_DLL) {
+        if version::builtin_vanilla_ok(&builtin) {
+            std::fs::copy(&builtin, &backup)
+                .map_err(|e| format!("建立原版 dll 备份失败：{e}"))?;
+            report(Msg::info("当前 dll 已被注入，已用内置原版 dll 建立备份"));
+            return Ok(backup);
+        }
+    }
+    Err("无法备份原版 Assembly-CSharp.dll：当前 dll 已被注入，且没有可用的原版 dll".to_string())
+}
+
+/// 安装 / 启用 Modding API，并把下载进度回传给界面。
+/// 已启用时是幂等的，不会重复解压。
+pub fn install(
+    game_path: &str,
+    report: Reporter<'_>,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<(), String> {
+    let _guard = acquire()?;
+
+    // 版本门禁放最前面：连「已启用」这个幂等分支也要挡住。
+    let check = version::check(game_path);
+    if !check.ok {
+        report(Msg { text: check.message.clone(), level: MsgLevel::Error });
+        return Err(check.detail);
+    }
+
+    let root = Path::new(game_path);
+    let managed = managed_dir(root);
+    if !managed.is_dir() {
+        return Err(format!("未找到 Managed 目录：{}", managed.display()));
+    }
+
+    if is_enabled(game_path) {
+        report(Msg::info("Modding API 已处于启用状态，无需重复安装"));
+        return Ok(());
+    }
+
+    ensure_vanilla_backup(game_path, report)?;
+    let zip_path = ensure_api_zip(report, progress)?;
+    if !fsutil::is_zip(&zip_path) {
+        return Err("下载的 Modding API 安装包不是有效 zip，请删除后重试".to_string());
+    }
+    fsutil::unzip_to(&zip_path, &managed)?;
+    report(Msg::success("Modding API 安装完成，可以启动游戏了"));
+    Ok(())
+}
+
+pub enum RestoreOutcome {
+    Restored,
+    AlreadyVanilla,
+}
+
+/// 还原原版。与安装一样要求 1.5.78.11833，避免把非目标版本误当成可恢复状态。
+pub fn restore(game_path: &str, report: Reporter<'_>) -> Result<RestoreOutcome, String> {
+    let _guard = acquire()?;
+
+    let check = version::check(game_path);
+    if !check.ok {
+        report(Msg { text: check.message.clone(), level: MsgLevel::Error });
+        return Err(check.detail);
+    }
+    if game_path.trim().is_empty() {
+        return Err("请先选择游戏路径".to_string());
+    }
+    if !is_enabled(game_path) {
+        report(Msg::info("当前已是原版游戏，无需还原"));
+        return Ok(RestoreOutcome::AlreadyVanilla);
+    }
+
+    let backup = backup_dll_path(game_path);
+    let vanilla = if backup.is_file() {
+        backup
+    } else if let Some(builtin) = builtin(BUILTIN_VANILLA_DLL) {
+        if !version::builtin_vanilla_ok(&builtin) {
+            return Err("内置原版 dll 校验失败（不是已知的 1.5.78 原版），已拒绝写入游戏目录".to_string());
+        }
+        builtin
+    } else {
+        return Err("没有找到原版 Assembly-CSharp.dll 备份，且软件内置原版 dll 缺失".to_string());
+    };
+
+    let target = managed_dir(Path::new(game_path)).join(DLL_NAME);
+    std::fs::copy(&vanilla, &target).map_err(|e| format!("复制原版 dll 失败：{e}"))?;
+    report(Msg::success("已还原原版游戏（Modding API 已关闭）"));
+    Ok(RestoreOutcome::Restored)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn platform_assets_are_distinct() {
+        assert_eq!(fallback_asset("windows").unwrap().1, "moddingapi.v77.windows.zip");
+        assert_eq!(fallback_asset("linux").unwrap().1, "moddingapi.v77.linux.zip");
+        assert_eq!(fallback_asset("macos").unwrap().1, "moddingapi.v77.macos.zip");
+        assert!(fallback_asset("freebsd").is_none());
+    }
+
+    #[test]
+    fn parses_latest_release_asset_by_platform() {
+        let body = r#"{
+            "assets": [
+                {
+                    "name": "moddingapi.v77.linux.zip",
+                    "browser_download_url": "https://example.com/linux.zip",
+                    "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+                },
+                {
+                    "name": "moddingapi.v77.windows.zip",
+                    "browser_download_url": "https://example.com/windows.zip",
+                    "digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+                    "size": 12345
+                }
+            ]
+        }"#;
+        let asset = parse_latest_release(body, "windows").unwrap();
+        assert_eq!(asset.name, "moddingapi.v77.windows.zip");
+        assert_eq!(asset.download_url, "https://example.com/windows.zip");
+        assert!(asset.sha256.starts_with("2222"));
+        assert_eq!(asset.size, 12345);
+        assert!(parse_latest_release(body, "macos").is_none());
+    }
+
+    #[test]
+    fn backup_lives_in_managed_dir() {
+        let path = backup_dll_path("game");
+        assert_eq!(path.file_name().unwrap(), BACKUP_DLL);
+        assert_eq!(path.parent().unwrap().file_name().unwrap(), "Managed");
+        assert_eq!(
+            path.parent().unwrap().parent().unwrap().file_name().unwrap(),
+            "hollow_knight_Data"
+        );
+    }
+}

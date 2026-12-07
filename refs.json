@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "api": {
+    "releases_api": "https://api.github.com/repos/hk-modding/api/releases/latest",
+    "download_base": "https://github.com/hk-modding/api/releases/latest/download",
+    "release_page": "https://github.com/hk-modding/api/releases"
+  },
+  "online_mods": {
+    "repo": "https://github.com/hk-modding/modlinks",
+    "modlinks_path": "ModLinks.xml",
+    "page_url": "https://github.com/hk-modding/modlinks/blob/main/ModLinks.xml",
+    "translations": {
+      "repo": "https://github.com/mioshk/ModLinks-CN-Translations",
+      "path": "translations.json"
+    }
+  },
+  "docs": {
+    "usage": {
+      "repo": "https://github.com/mioshk/KnightModder",
+      "path": "USAGE.md"
+    },
+    "about": {
+      "repo": "https://github.com/mioshk/KnightModder",
+      "path": "README.md"
+    }
+  },
+  "update": {
+    "repo": "https://github.com/mioshk/KnightModder",
+    "version_path": "version.json"
+  }
+}
