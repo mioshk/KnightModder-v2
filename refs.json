@@ -1,5 +1,5 @@
 {
-  "schema": 2,
+  "schema": 3,
   "api": {
     "releases_api": "https://api.github.com/repos/hk-modding/api/releases/latest",
     "download_base": "https://github.com/hk-modding/api/releases/latest/download",
@@ -20,7 +20,7 @@
       "path": "docs/usage-hollow-knight-modding-api.md"
     },
     "about": {
-      "repo": "https://github.com/mioshk/KnightModder",
+      "repo": "https://github.com/mioshk/KnightModder-v2",
       "path": "README.md"
     }
   },

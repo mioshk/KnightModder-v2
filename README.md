@@ -2,6 +2,8 @@
 
 给《空洞骑士》和《空洞骑士：丝之歌》装 Mod 用的软件。有些功能还在建设中。
 
+> 使用中遇到问题，可以[点这里联系我](https://docs.qq.com/aio/DU2VHWGF0R2NtUWRI)。
+
 ## 现在能用
 
 - 空洞骑士 1.5.78 + Modding API。
@@ -23,5 +25,3 @@
 2. 首页点“安装 Modding API”。
 3. 在“本地模组”添加 Mod，并启用；或者去“在线模组”搜索安装。
 4. 点“启动游戏”。
-
-遇到问题可以[联系我](https://docs.qq.com/aio/DU2VHWGF0R2NtUWRI)。

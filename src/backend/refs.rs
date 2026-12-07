@@ -11,9 +11,10 @@ use serde::Deserialize;
 use crate::backend::{config, net};
 
 const DEFAULT_REPO: &str = "https://github.com/mioshk/KnightModder";
-/// 使用教程跟随 Rust 重写版仓库，不再读旧项目的 USAGE.md。
+/// 使用教程和关于文档都跟随 Rust 重写版仓库，不再读旧项目。
 const DEFAULT_DOCS_REPO: &str = "https://github.com/mioshk/KnightModder-v2";
 const DEFAULT_USAGE_DOC_PATH: &str = "docs/usage-hollow-knight-modding-api.md";
+const DEFAULT_ABOUT_DOC_PATH: &str = "README.md";
 /// 检查更新只跟随 Rust 重写版仓库，不再读旧 Python 项目的 version.json。
 const DEFAULT_UPDATE_REPO: &str = "https://github.com/mioshk/KnightModder-v2";
 /// `version.json` 的完整地址直接写进 refs，避免再拼 repo + path。
@@ -108,7 +109,7 @@ pub struct Refs {
 }
 
 fn default_schema() -> u32 {
-    2
+    3
 }
 fn default_repo() -> String {
     DEFAULT_REPO.to_string()
@@ -153,7 +154,10 @@ fn default_usage_doc() -> DocRef {
     }
 }
 fn default_about_doc() -> DocRef {
-    DocRef { repo: default_repo(), path: "README.md".to_string() }
+    DocRef {
+        repo: DEFAULT_DOCS_REPO.to_string(),
+        path: DEFAULT_ABOUT_DOC_PATH.to_string(),
+    }
 }
 
 impl Default for ApiRefs {
@@ -262,7 +266,7 @@ impl Refs {
     }
 
     fn is_valid(&self) -> bool {
-        self.schema == 2
+        self.schema == 3
             && !self.api.releases_api.trim().is_empty()
             && !self.api.download_base.trim().is_empty()
             && !self.online_mods.repo.trim().is_empty()
@@ -358,7 +362,7 @@ mod tests {
     fn default_refs_are_valid() {
         let refs = Refs::default();
         assert!(refs.is_valid());
-        assert_eq!(refs.schema, 2);
+        assert_eq!(refs.schema, 3);
         assert_eq!(refs.owner_repo(), ("hk-modding".to_string(), "modlinks".to_string()));
         assert_eq!(refs.modlinks_path(), "ModLinks.xml");
         assert_eq!(refs.translations_path(), "translations.json");
@@ -369,12 +373,14 @@ mod tests {
         assert_eq!(refs.update.version_url, DEFAULT_VERSION_URL);
         assert_eq!(refs.doc("usage").repo, DEFAULT_DOCS_REPO);
         assert_eq!(refs.doc("usage").path, DEFAULT_USAGE_DOC_PATH);
+        assert_eq!(refs.doc("about").repo, DEFAULT_DOCS_REPO);
+        assert_eq!(refs.doc("about").path, DEFAULT_ABOUT_DOC_PATH);
     }
 
     #[test]
     fn parses_cloud_refs() {
         let body = r#"{
-            "schema": 2,
+            "schema": 3,
             "api": {
                 "releases_api": "https://api.example.com/latest",
                 "download_base": "https://example.com/download"
