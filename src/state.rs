@@ -229,6 +229,10 @@ pub struct AppState {
     pub game_path: String,
     pub version: version::Check,
     pub api_enabled: bool,
+    /// 本次安装是否真的在下载（本地已有包时安装不显示下载状态）
+    pub api_downloading: bool,
+    /// API 按钮状态切换序号，用变化后的 ElementId 触发淡入动画
+    pub api_toggle_seq: u64,
     /// 正在做的耗时操作名（按钮据此禁用）
     pub busy: Option<&'static str>,
     /// API 安装任务：界面把按钮位置换成进度条
@@ -278,6 +282,14 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// 统一改 API 状态：只有真正变化时才推进按钮动画序号。
+    pub fn set_api_enabled(&mut self, enabled: bool) {
+        if self.api_enabled != enabled {
+            self.api_enabled = enabled;
+            self.api_toggle_seq = self.api_toggle_seq.wrapping_add(1);
+        }
+    }
+
     pub fn load() -> Self {
         let game_path = config::game_path();
         let version = version::check(&game_path);
@@ -291,6 +303,8 @@ impl AppState {
             game_path,
             version,
             api_enabled,
+            api_downloading: false,
+            api_toggle_seq: 0,
             busy: None,
             api_installing: false,
             api_progress: None,
@@ -392,7 +406,8 @@ impl AppState {
     pub fn refresh(&mut self) {
         self.game_path = config::game_path();
         self.version = version::check(&self.game_path);
-        self.api_enabled = api::is_enabled(&self.game_path);
+        let api_enabled = api::is_enabled(&self.game_path);
+        self.set_api_enabled(api_enabled);
         self.refresh_mods();
     }
 
@@ -433,7 +448,8 @@ impl AppState {
         }
         self.game_path = normalized.clone();
         self.version = version::check(&self.game_path);
-        self.api_enabled = api::is_enabled(&self.game_path);
+        let api_enabled = api::is_enabled(&self.game_path);
+        self.set_api_enabled(api_enabled);
         self.refresh_mods();
         if self.version.ok {
             self.log_success(format!(

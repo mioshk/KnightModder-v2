@@ -399,6 +399,7 @@ pub fn tag(text: impl Into<gpui::SharedString>) -> Div {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Btn {
     Primary,
+    Success,
     Subtle,
     Ghost,
     Danger,
@@ -427,6 +428,12 @@ fn btn_surface(kind: Btn) -> Div {
             ))
             .text_color(rgb(0xFFFFFF))
             .hover(|s| s.bg(rgb(ACCENT_HOVER))),
+        Btn::Success => base
+            .bg(rgb(SUCCESS_SOFT))
+            .border_1()
+            .border_color(rgb(SUCCESS))
+            .text_color(rgb(SUCCESS))
+            .hover(|s| s.bg(rgb(SUCCESS_SOFT)).border_color(rgb(SUCCESS))),
         Btn::Subtle => base
             .bg(rgb(RAISED))
             .border_1()
@@ -457,6 +464,7 @@ pub fn btn_icon(
 ) -> Div {
     let color = match kind {
         Btn::Primary => 0xFFFFFF,
+        Btn::Success => SUCCESS,
         Btn::Danger => DANGER,
         Btn::Subtle => TEXT,
         Btn::Ghost => TEXT_MUTED,

@@ -13,7 +13,7 @@ use serde_json::Value;
 use crate::backend::config;
 use crate::backend::fsutil;
 use crate::backend::net;
-use crate::backend::paths::{builtin, managed_dir};
+use crate::backend::paths::{builtin, managed_dir, same_path};
 use crate::backend::refs;
 use crate::backend::version;
 use crate::backend::{Msg, MsgLevel, Reporter};
@@ -91,6 +91,11 @@ pub fn is_enabled(game_path: &str) -> bool {
     is_modded_dll(&managed_dir(Path::new(game_path)).join(DLL_NAME))
 }
 
+/// 点击安装前用：本地已有可用安装包时不需要显示下载状态。
+pub fn has_cached_zip() -> bool {
+    find_cached_api_zip(target_platform()).is_some()
+}
+
 fn target_platform() -> &'static str {
     if cfg!(target_os = "windows") {
         "windows"
@@ -137,24 +142,26 @@ struct ReleaseAsset {
     size: u64,
 }
 
-/// 从 GitHub Releases API 取当前平台资产；失败时用已记录的官方资产信息兜底。
-fn release_asset(platform: &str) -> ReleaseAsset {
-    let refs = refs::load();
-    let from_api = net::fetch(&refs.api.releases_api)
-        .ok()
-        .and_then(|body| parse_latest_release(&body, platform));
-    if let Some(asset) = from_api {
-        return asset;
-    }
+/// 已记录的官方资产信息：不联网，用于点击后立即开始下载。
+fn fallback_release_asset(platform: &str) -> ReleaseAsset {
     let (_, name, sha256, size) = fallback_asset(platform)
         .copied()
         .unwrap_or_else(|| FALLBACK_ASSETS[0]);
+    let base = refs::load().api.download_base.trim_end_matches('/').to_string();
     ReleaseAsset {
         name: name.to_string(),
         sha256: sha256.to_string(),
-        download_url: format!("{}/{name}", refs.api.download_base.trim_end_matches('/')),
+        download_url: format!("{base}/{name}"),
         size,
     }
+}
+
+/// 从 GitHub Releases API 取当前平台资产；只在内置下载地址失败时才调用。
+fn release_asset_from_api(platform: &str) -> Option<ReleaseAsset> {
+    let refs = refs::load();
+    net::fetch(&refs.api.releases_api)
+        .ok()
+        .and_then(|body| parse_latest_release(&body, platform))
 }
 
 fn parse_latest_release(body: &str, platform: &str) -> Option<ReleaseAsset> {
@@ -178,33 +185,75 @@ fn parse_latest_release(body: &str, platform: &str) -> Option<ReleaseAsset> {
     Some(ReleaseAsset { name, sha256, download_url, size })
 }
 
-fn ensure_api_zip(
+/// 缓存包可用：zip 合法，而且哈希要么等于已知官方值，要么等于它自己的校验文件。
+fn cached_zip_ok(path: &Path, expected_sha: Option<&str>) -> bool {
+    if !path.is_file() || !fsutil::is_zip(path) {
+        return false;
+    }
+    let Some(hash) = version::sha256_file(path) else {
+        return false;
+    };
+    let known_ok = expected_sha
+        .map(|expected| hash.eq_ignore_ascii_case(expected))
+        .unwrap_or(false);
+    let sidecar_ok = std::fs::read_to_string(api_sha_path(path))
+        .ok()
+        .map(|saved| saved.trim().eq_ignore_ascii_case(&hash))
+        .unwrap_or(false);
+    known_ok || sidecar_ok
+}
+
+/// 只在本地找，不联网。先认官方文件名，其次认任何带正确校验文件的 API 包。
+fn find_cached_api_zip_in(dir: &Path, platform: &str) -> Option<PathBuf> {
+    if let Some((_, name, sha256, _)) = fallback_asset(platform).copied() {
+        let preferred = dir.join(name);
+        if cached_zip_ok(&preferred, Some(sha256)) {
+            return Some(preferred);
+        }
+    }
+
+    let mut candidates: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.is_file()
+                && path.extension().and_then(|ext| ext.to_str()) == Some("zip")
+                && !path.to_string_lossy().ends_with(".part")
+        })
+        .collect();
+    candidates.sort();
+    candidates.into_iter().find(|path| cached_zip_ok(path, None))
+}
+
+fn find_cached_api_zip(platform: &str) -> Option<PathBuf> {
+    let primary = api_cache_dir();
+    if let Some(path) = find_cached_api_zip_in(&primary, platform) {
+        return Some(path);
+    }
+
+    // 自定义下载目录里没有时，再看程序自带的默认目录；否则明明有包也会误判成需要下载。
+    let default = config::app_root().join("downloads").join("api");
+    if !same_path(&primary.to_string_lossy(), &default.to_string_lossy()) {
+        if let Some(path) = find_cached_api_zip_in(&default, platform) {
+            return Some(path);
+        }
+    }
+
+    // 从项目根目录双击 dist 里的 exe 时，当前目录仍在项目根，也认这一份缓存。
+    let cwd = std::env::current_dir().ok()?.join("downloads").join("api");
+    if same_path(&cwd.to_string_lossy(), &primary.to_string_lossy())
+        || same_path(&cwd.to_string_lossy(), &default.to_string_lossy())
+    {
+        return None;
+    }
+    find_cached_api_zip_in(&cwd, platform)
+}
+
+fn download_api_asset(
+    asset: &ReleaseAsset,
     report: Reporter<'_>,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<PathBuf, String> {
-    let platform = target_platform();
-    let asset = release_asset(platform);
-    let zip_path = api_zip_path(&asset.name);
-    let sha_path = api_sha_path(&zip_path);
-    let _ = std::fs::create_dir_all(api_cache_dir());
-
-    let cached_sha = std::fs::read_to_string(&sha_path)
-        .ok()
-        .map(|s| s.trim().to_ascii_lowercase());
-    let cached_ok = zip_path.is_file()
-        && version::sha256_file(&zip_path)
-            .map(|hash| hash.eq_ignore_ascii_case(&asset.sha256))
-            .unwrap_or(false)
-        && cached_sha
-            .as_deref()
-            .map(|hash| hash.eq_ignore_ascii_case(&asset.sha256))
-            .unwrap_or(false);
-
-    if cached_ok {
-        report(Msg::info("使用已下载的 Modding API 安装包"));
-        return Ok(zip_path);
-    }
-
     report(Msg::info("正在下载 Modding API 安装包…"));
     let fallback_size = asset.size;
     let mut tracked = |done, total| {
@@ -212,6 +261,8 @@ fn ensure_api_zip(
     };
     let bytes = net::fetch_bytes_with_progress(&asset.download_url, &mut tracked)
         .map_err(|e| format!("下载 Modding API 安装包失败：{e}"))?;
+    let zip_path = api_zip_path(&asset.name);
+    let sha_path = api_sha_path(&zip_path);
     let part = zip_path.with_extension("zip.part");
     std::fs::write(&part, &bytes).map_err(|e| format!("写入 API 安装包失败：{e}"))?;
     let actual = version::sha256_file(&part).unwrap_or_default();
@@ -226,6 +277,36 @@ fn ensure_api_zip(
         .map_err(|e| format!("写入 API 校验信息失败：{e}"))?;
     report(Msg::success("Modding API 安装包已下载到本地"));
     Ok(zip_path)
+}
+
+fn ensure_api_zip(
+    report: Reporter<'_>,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<PathBuf, String> {
+    let platform = target_platform();
+    let _ = std::fs::create_dir_all(api_cache_dir());
+
+    // 先查本地缓存：这一步不联网，命中时点击后可以直接进入解压安装。
+    if let Some(zip_path) = find_cached_api_zip(platform) {
+        report(Msg::info("使用已下载的 Modding API 安装包"));
+        return Ok(zip_path);
+    }
+
+    // 没缓存时直接用已知地址开始下载，不先请求 GitHub Releases API 浪费时间。
+    let asset = fallback_release_asset(platform);
+    match download_api_asset(&asset, &mut *report, &mut *progress) {
+        Ok(zip_path) => Ok(zip_path),
+        Err(first_error) => {
+            // 内置地址失败（比如官方发布了新版本）才去查最新资产并重试一次。
+            report(Msg::info("内置下载地址不可用，正在查询最新下载地址…"));
+            let latest = release_asset_from_api(platform)
+                .ok_or_else(|| format!("{first_error}；查询最新下载地址也失败"))?;
+            if latest.name == asset.name && latest.sha256 == asset.sha256 {
+                return Err(first_error);
+            }
+            download_api_asset(&latest, &mut *report, &mut *progress)
+        }
+    }
 }
 
 fn ensure_vanilla_backup(game_path: &str, report: Reporter<'_>) -> Result<PathBuf, String> {
@@ -340,6 +421,24 @@ mod tests {
         assert_eq!(fallback_asset("linux").unwrap().1, "moddingapi.v77.linux.zip");
         assert_eq!(fallback_asset("macos").unwrap().1, "moddingapi.v77.macos.zip");
         assert!(fallback_asset("freebsd").is_none());
+    }
+
+    #[test]
+    fn cached_api_zip_is_found_without_network() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("km-api-cache-test-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip = dir.join("moddingapi.test.zip");
+        std::fs::write(&zip, b"PK\x03\x04test").unwrap();
+        let hash = version::sha256_file(&zip).unwrap();
+        std::fs::write(api_sha_path(&zip), hash).unwrap();
+
+        assert_eq!(find_cached_api_zip_in(&dir, "windows"), Some(zip.clone()));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

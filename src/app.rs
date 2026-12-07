@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
-    div, img, linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba, ClipboardItem,
-    Context, Div, Entity, FontWeight, IntoElement, ObjectFit, Render, ScrollHandle,
-    UniformListScrollHandle, Window,
+    div, ease_out_quint, img, linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba,
+    Animation, AnimationExt, AnyElement, ClipboardItem, Context, Div, Entity, FontWeight,
+    IntoElement, ObjectFit, Render, ScrollHandle, UniformListScrollHandle, Window,
 };
 
 use crate::backend::{
@@ -605,9 +605,17 @@ impl AppRoot {
             return;
         }
 
+        let has_local_api = api::is_enabled(&path) || api::has_cached_zip();
+        let needs_download = !has_local_api;
         self.state.api_installing = true;
+        self.state.api_downloading = needs_download;
         self.state.api_progress = None;
-        self.state.api_stage = "准备中…".to_string();
+        // 本地已有包时不再显示“安装中”：点击后直接进入按钮状态切换动画。
+        self.state.api_stage = if needs_download {
+            "下载中".to_string()
+        } else {
+            String::new()
+        };
         cx.notify();
 
         let (tx, rx) = mpsc::channel::<ApiEvent>();
@@ -617,7 +625,9 @@ impl AppRoot {
                 let _ = tx.send(ApiEvent::Msg(msg));
             };
             let result = api::install(&path, &mut report, &mut |done, total| {
-                let _ = progress_tx.send(ApiEvent::Progress(done, total));
+                if needs_download {
+                    let _ = progress_tx.send(ApiEvent::Progress(done, total));
+                }
             });
             let _ = tx.send(ApiEvent::Done(result));
         });
@@ -631,20 +641,27 @@ impl AppRoot {
                     match event {
                         ApiEvent::Msg(msg) => this.state.push_msg(msg),
                         ApiEvent::Progress(done, total) => {
-                            if this.state.api_stage != "下载中" {
-                                this.state.api_stage = "下载中".to_string();
-                                this.state.log_info("正在下载 Modding API 安装包…");
+                            if needs_download {
+                                if this.state.api_stage != "下载中" {
+                                    this.state.api_stage = "下载中".to_string();
+                                    this.state.log_info("正在下载 Modding API 安装包…");
+                                }
+                                this.state.api_progress = Some((done, total));
+                            } else {
+                                // 本地已有安装包时不允许任何进度事件把状态改成“下载中”。
+                                this.state.api_progress = None;
                             }
-                            this.state.api_progress = Some((done, total));
                         }
                         ApiEvent::Done(result) => {
                             this.state.api_installing = false;
+                            this.state.api_downloading = false;
                             this.state.api_progress = None;
                             this.state.api_stage.clear();
                             match result {
                                 Ok(()) => {
                                     let game_path = this.state.game_path.clone();
-                                    this.state.api_enabled = api::is_enabled(&game_path);
+                                    let api_enabled = api::is_enabled(&game_path);
+                                    this.state.set_api_enabled(api_enabled);
                                     this.state.refresh();
                                     this.state.log_success("Modding API 已安装");
                                 }
@@ -1129,7 +1146,6 @@ impl AppRoot {
         let game = self.state.game.unwrap_or(Game::Hollow);
         let mode = self.state.mode.unwrap_or(Mode::ModdingApi);
         let version_ok = self.state.version.ok;
-        let api_on = self.state.api_enabled;
         let version_text = if version_ok {
             short_version(&self.state.version.version)
         } else if self.state.game_path.is_empty() {
@@ -1223,6 +1239,7 @@ impl AppRoot {
                                     btn_icon("启动游戏", "play", Btn::Primary)
                                         .h(px(42.))
                                         .w_full()
+                                        .rounded(px(R_LG))
                                         .id("btn-launch")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             let path = this.state.game_path.clone();
@@ -1242,88 +1259,7 @@ impl AppRoot {
                                             cx.notify();
                                         })),
                                 )
-                                .child(
-                                    if self.state.api_installing {
-                                        let pct = self
-                                            .state
-                                            .api_progress
-                                            .map(|(done, total)| {
-                                                if total > 0 {
-                                                    (done as f64 / total as f64 * 100.0).round() as u32
-                                                } else {
-                                                    0
-                                                }
-                                            })
-                                            .unwrap_or(0);
-                                        let stage = if self.state.api_stage.is_empty() {
-                                            "安装中".to_string()
-                                        } else {
-                                            self.state.api_stage.clone()
-                                        };
-                                        col()
-                                            .h(px(38.))
-                                            .justify_center()
-                                            .gap(px(6.))
-                                            .child(progress_bar(pct))
-                                            .child(
-                                                div()
-                                                    .text_size(px(FS_XS))
-                                                    .text_color(rgb(TEXT_MUTED))
-                                                    .child(format!("{stage} · {pct}%")),
-                                            )
-                                            .into_any_element()
-                                    } else if api_ready {
-                                        if api_on {
-                                            btn_icon("还原原版游戏", "refresh", Btn::Subtle)
-                                                .h(px(38.))
-                                                .w_full()
-                                                .id("btn-restore")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    let path = this.state.game_path.clone();
-                                                    this.state.busy = Some("还原中");
-                                                    let mut queued = Vec::new();
-                                                    let result = api::restore(&path, &mut |m| queued.push(m));
-                                                    this.state.busy = None;
-                                                    for m in queued {
-                                                        this.state.push_msg(m);
-                                                    }
-                                                    match result {
-                                                        Ok(_) => {
-                                                            this.state.api_enabled = api::is_enabled(&path);
-                                                            this.state.refresh();
-                                                            this.state.log_success("已还原原版游戏");
-                                                        }
-                                                        Err(e) => this
-                                                            .state
-                                                            .show_error("还原原版游戏失败", e),
-                                                    }
-                                                    cx.notify();
-                                                }))
-                                                .into_any_element()
-                                        } else {
-                                            btn_icon("安装 API", "download", Btn::Primary)
-                                                .h(px(38.))
-                                                .w_full()
-                                                .id("btn-api-install")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.install_api(cx);
-                                                }))
-                                                .into_any_element()
-                                        }
-                                    } else {
-                                        let (label, icon_name) = if !version_ok {
-                                            ("请选择1.5.78版游戏", "shield")
-                                        } else if api_on {
-                                            ("还原原版游戏", "refresh")
-                                        } else {
-                                            ("安装 API", "download")
-                                        };
-                                        btn_disabled_icon(label, icon_name)
-                                            .h(px(38.))
-                                            .w_full()
-                                            .into_any_element()
-                                    },
-                                ),
+                                .child(self.api_toggle_view(cx, api_ready)),
                         )
                 ),
             )
@@ -1340,6 +1276,125 @@ impl AppRoot {
                         })),
                 ),
             )
+    }
+
+    /// API 按钮：本地安装瞬时完成，不再闪“安装中”；只有真下载时才显示进度。
+    fn api_toggle_view(&mut self, cx: &mut Context<Self>, api_ready: bool) -> AnyElement {
+        let api_on = self.state.api_enabled;
+        let version_ok = self.state.version.ok;
+
+        if self.state.api_installing && self.state.api_downloading {
+            let pct = self
+                .state
+                .api_progress
+                .map(|(done, total)| {
+                    if total > 0 {
+                        (done as f64 / total as f64 * 100.0).round() as u32
+                    } else {
+                        0
+                    }
+                })
+                .unwrap_or(0)
+                .min(100);
+            let ratio = (pct.max(3) as f32) / 100.0;
+            return div()
+                .h(px(38.))
+                .w_full()
+                .rounded(px(R_LG))
+                .bg(rgb(ACCENT_SOFT))
+                .border_1()
+                .border_color(rgb(ACCENT))
+                .relative()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .absolute()
+                        .inset(px(0.))
+                        .w(gpui::relative(ratio))
+                        .bg(linear_gradient(
+                            90.,
+                            linear_color_stop(rgb(ACCENT_DEEP), 0.),
+                            linear_color_stop(rgb(VIOLET), 1.),
+                        ))
+                        .opacity(0.42),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .h(px(38.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.))
+                        .text_size(px(FS_BASE))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(0xFFFFFF))
+                        .child(icon("download", 14., 0xFFFFFF))
+                        .child(format!("下载中 · {pct}%")),
+                )
+                .into_any_element();
+        }
+
+        if !api_ready {
+            let (label, icon_name) = if !version_ok {
+                ("请选择1.5.78版游戏", "shield")
+            } else if api_on {
+                ("还原原版游戏", "refresh")
+            } else {
+                ("安装 API", "download")
+            };
+            return btn_disabled_icon(label, icon_name)
+                .h(px(38.))
+                .w_full()
+                .rounded(px(R_LG))
+                .into_any_element();
+        }
+
+        let button = if api_on {
+            btn_icon("还原原版游戏", "refresh", Btn::Success)
+                .id("btn-restore")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let path = this.state.game_path.clone();
+                    this.state.busy = Some("还原中");
+                    let mut queued = Vec::new();
+                    let result = api::restore(&path, &mut |m| queued.push(m));
+                    this.state.busy = None;
+                    for m in queued {
+                        this.state.push_msg(m);
+                    }
+                    match result {
+                        Ok(_) => {
+                            let api_enabled = api::is_enabled(&path);
+                            this.state.set_api_enabled(api_enabled);
+                            this.state.refresh();
+                            this.state.log_success("已还原原版游戏");
+                        }
+                        Err(e) => this.state.show_error("还原原版游戏失败", e),
+                    }
+                    cx.notify();
+                }))
+        } else {
+            btn_icon("安装 API", "download", Btn::Primary)
+                .id("btn-api-install")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.install_api(cx);
+                }))
+        };
+
+        button
+            .h(px(38.))
+            .w_full()
+            .rounded(px(R_LG))
+            .with_animation(
+                ("api-toggle", self.state.api_toggle_seq as usize),
+                Animation::new(Duration::from_millis(260)).with_easing(ease_out_quint()),
+                |button, delta| {
+                    button
+                        .opacity(0.48 + 0.52 * delta)
+                        .ml(px(8.0 * (1.0 - delta)))
+                },
+            )
+            .into_any_element()
     }
 
     fn header(&mut self, cx: &mut Context<Self>) -> Div {
