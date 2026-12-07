@@ -11,6 +11,9 @@ use serde::Deserialize;
 use crate::backend::{config, net};
 
 const DEFAULT_REPO: &str = "https://github.com/mioshk/KnightModder";
+/// `refs.json` 自身的引导源，固定指向 v2 源码仓库。
+pub(crate) const DEFAULT_BOOTSTRAP_REPO: &str =
+    "https://github.com/mioshk/KnightModder-v2";
 const DEFAULT_ONLINE_REPO: &str = "https://github.com/hk-modding/modlinks";
 const DEFAULT_TRANSLATIONS_REPO: &str =
     "https://github.com/mioshk/ModLinks-CN-Translations";
@@ -303,7 +306,7 @@ impl Refs {
     }
 }
 
-fn parse_owner_repo(repo: &str) -> Option<(String, String)> {
+pub(crate) fn parse_owner_repo(repo: &str) -> Option<(String, String)> {
     let trimmed = repo.trim().trim_end_matches('/');
     let rest = trimmed
         .strip_prefix("https://github.com/")

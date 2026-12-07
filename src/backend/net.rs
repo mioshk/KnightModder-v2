@@ -52,7 +52,9 @@ fn update_sources(path: &str) -> Vec<String> {
 
 /// `refs.json` 自身的引导源固定写死，避免清单换仓库后找不到自己。
 fn bootstrap_sources(path: &str) -> Vec<String> {
-    repo_sources("mioshk/KnightModder", path)
+    let (owner, repo) = refs::parse_owner_repo(refs::DEFAULT_BOOTSTRAP_REPO)
+        .unwrap_or_else(|| ("mioshk".into(), "KnightModder-v2".into()));
+    repo_sources(&format!("{owner}/{repo}"), path)
 }
 
 /// ModLinks 专用源顺序：六源之后追加 mirror.ghproxy 兜底。
@@ -893,6 +895,16 @@ mod tests {
         assert_eq!(plain.name_cn, "");
         assert_eq!(plain.tags, "Gameplay");
         assert!(plain.sha256.is_empty());
+    }
+
+    #[test]
+    fn bootstrap_sources_point_to_v2_repo() {
+        let urls = bootstrap_sources("refs.json");
+        assert_eq!(
+            urls.first().unwrap(),
+            "https://ghproxy.net/https://raw.githubusercontent.com/mioshk/KnightModder-v2/refs/heads/main/refs.json"
+        );
+        assert!(urls.iter().all(|u| u.contains("mioshk/KnightModder-v2")));
     }
 
     #[test]
