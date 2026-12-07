@@ -22,6 +22,9 @@ translations.cache.json
 *.part
 *.tmp
 
+# 本地打包脚本
+/build-green.bat
+
 # 分发产物（assets/builtin/ 下的内置资源仍会保留）
 /dist/
 /*.exe
