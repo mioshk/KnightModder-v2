@@ -277,10 +277,14 @@ impl AppRoot {
         // ---------------- 右侧详情 ----------------
         let selected = self.state.selected_mod().cloned();
         let game_path = self.state.game_path.clone();
+        // 窗口变矮时详情内容可能比卡片高，允许卡片内部滚动，避免底部按钮顶出边框。
         let mut detail = card()
             .w(px(DETAIL_W))
+            .h_full()
+            .min_h(px(0.))
             .flex_shrink_0()
             .id("local-detail")
+            .overflow_y_scroll()
             .p(px(12.))
             .gap(px(8.));
 

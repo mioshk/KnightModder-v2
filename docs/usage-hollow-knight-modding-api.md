@@ -1,6 +1,6 @@
 # 空洞骑士 Modding API 使用教程
 
-您当前选择的是：空洞骑士 Modding API 安装器。
+您当前选择的是：空洞骑士Modding API安装器。
 
 > 使用中遇到问题，可以[点这里联系我](https://docs.qq.com/aio/DU2VHWGF0R2NtUWRI)。
 
