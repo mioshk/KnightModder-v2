@@ -1,6 +1,6 @@
 # 空洞骑士 Modding API 使用教程
 
-KnightModder 是给《空洞骑士》和《空洞骑士：丝之歌》装 Mod 用的软件。这篇讲的是现在能用的部分：空洞骑士 1.5.78 + Modding API。其他模式和丝之歌还在建设中。
+您当前选择的是：空洞骑士 Modding API 安装器。
 
 > 使用中遇到问题，可以[点这里联系我](https://docs.qq.com/aio/DU2VHWGF0R2NtUWRI)。
 
