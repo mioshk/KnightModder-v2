@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "version": "0.1.0",
+  "release_date": "2026-12-07",
+  "changelog": "Rust 重写版首个公开版本。",
+  "download_url": "https://github.com/mioshk/KnightModder-v2/releases/latest/download/KnightModder-v0.1.0-windows-x64.exe",
+  "release_page": "https://github.com/mioshk/KnightModder-v2/releases/latest"
+}

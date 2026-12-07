@@ -1,7 +1,7 @@
 @echo off
 chcp 936 >nul
 setlocal EnableExtensions DisableDelayedExpansion
-title KnightModder 绿色版一键打包
+title KnightModder 一键打包
 
 rem 正常打包必须内嵌图标，避免继承外面调试时设过的跳过开关。
 set "KM_SKIP_ICON="
@@ -13,7 +13,7 @@ set "SRC_EXE=%TARGET%\release\knightmodder.exe"
 
 echo.
 echo ==================================================
-echo   KnightModder 绿色版一键打包
+echo   KnightModder 一键打包
 echo ==================================================
 echo.
 
@@ -45,7 +45,7 @@ if not defined VER (
     goto fail
 )
 
-set "OUT_EXE=%DIST%\KnightModder v%VER% 绿色版.exe"
+set "OUT_EXE=%DIST%\KnightModder v%VER%.exe"
 
 tasklist 2>nul | find /I "knightmodder.exe" >nul
 if not errorlevel 1 goto running
@@ -97,7 +97,7 @@ if errorlevel 1 (
 if exist "%OUT_EXE%.old" del /F /Q "%OUT_EXE%.old" >nul 2>&1
 
 echo.
-echo 完成！绿色版已生成：
+echo 完成！文件已生成：
 for %%F in ("%OUT_EXE%") do echo   %%~fF  ^(%%~zF 字节^)
 echo.
 echo 图标、SVG 图标、游戏封面都已内嵌，这个 exe 可单独拷走使用。

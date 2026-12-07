@@ -1,6 +1,6 @@
 //! Modding API 的下载 / 安装 / 还原。
 //!
-//! - 安装包来自 GitHub `hk-modding/api` 的最新 release，按运行平台选 zip；
+//! - 安装包来自 GitHub `hk-modding/api` 的最新 release（走国内代理），按运行平台选 zip；
 //! - 下载后缓存在 `<下载目录>/api/`，用户删掉后下次点安装会重新下载；
 //! - 首次安装前把当前原版 `Assembly-CSharp.dll` 备份到游戏目录的 `hollow_knight_Data/Managed/`；
 //! - 还原时优先用这个备份，备份缺失才退回随软件分发的原版 dll。

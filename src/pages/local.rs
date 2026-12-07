@@ -70,6 +70,7 @@ impl AppRoot {
             .map(|(name, _, _, _, _)| name.clone())
             .collect();
 
+        let local_scroll = self.local_scroll.clone();
         let mut rows = col().gap(px(2.));
         if visible.is_empty() {
             rows = rows.child(
@@ -503,6 +504,7 @@ impl AppRoot {
                                 .id("btn-local-remove")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.state.dialog = Some(Dialog {
+                                        id: this.state.next_dialog_id(),
                                         title: "删除 Mod".to_string(),
                                         body: format!(
                                             "确定永久删除「{name_for_delete}」吗？\n\n\
@@ -603,8 +605,13 @@ impl AppRoot {
                                             .min_h(px(0.))
                                             .id("local-list-scroll")
                                             .overflow_y_scroll()
+                                            .track_scroll(&local_scroll)
                                             .child(rows),
-                                    ),
+                                    )
+                                    .child(Scrollbar::new(
+                                        local_scroll,
+                                        self.local_scrollbar_drag.clone(),
+                                    )),
                             )
                             .child(detail),
                     );
@@ -681,6 +688,7 @@ impl AppRoot {
                                 names.len()
                             );
                             this.state.dialog = Some(Dialog {
+                                id: this.state.next_dialog_id(),
                                 title: "批量删除 Mod".to_string(),
                                 body,
                                 danger: true,

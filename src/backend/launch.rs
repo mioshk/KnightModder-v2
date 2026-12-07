@@ -7,6 +7,9 @@ use crate::backend::{steam, version};
 
 pub const STEAM_RUN_URL: &str = "steam://rungameid/367520";
 
+/// 网页版 GitHub 镜像：用于界面「打开仓库 / 打开文档」，不影响程序化下载。
+const GITHUB_WEB_MIRROR: &str = "https://bgithub.xyz/";
+
 /// 启动游戏。Steam 版必须走 steam:// —— 直接 Popen 会触发 Steamworks DRM 让游戏
 /// 自我重启，撞上 Unity 单实例锁后弹 "another instance is already running"。
 pub fn launch(game_path: &str) -> Result<String, String> {
@@ -46,8 +49,18 @@ pub fn open_path(path: &Path) -> Result<(), String> {
     shell_open(&path.to_string_lossy())
 }
 
+/// GitHub 网页链接改走国内可访问的镜像；其它链接（Steam、夸克、普通网页）保持原样。
+pub(crate) fn browser_url(url: &str) -> String {
+    let trimmed = url.trim();
+    trimmed
+        .strip_prefix("https://github.com/")
+        .or_else(|| trimmed.strip_prefix("http://github.com/"))
+        .map(|rest| format!("{GITHUB_WEB_MIRROR}{rest}"))
+        .unwrap_or_else(|| trimmed.to_string())
+}
+
 pub fn open_url(url: &str) -> Result<(), String> {
-    shell_open(url)
+    shell_open(&browser_url(url))
 }
 
 /// Unity 单实例 Mutex 探测。用 OpenMutexW 只查询、不创建，零副作用，
@@ -139,5 +152,27 @@ mod win {
     extern "system" {
         pub fn OpenMutexW(access: u32, inherit: i32, name: *const u16) -> *mut core::ffi::c_void;
         pub fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{browser_url, GITHUB_WEB_MIRROR};
+
+    #[test]
+    fn github_pages_open_through_mirror() {
+        assert_eq!(
+            browser_url("https://github.com/hk-modding/api/releases"),
+            format!("{GITHUB_WEB_MIRROR}hk-modding/api/releases")
+        );
+    }
+
+    #[test]
+    fn other_links_are_not_rewritten() {
+        assert_eq!(browser_url("steam://rungameid/367520"), "steam://rungameid/367520");
+        assert_eq!(
+            browser_url("https://example.com/download"),
+            "https://example.com/download"
+        );
     }
 }

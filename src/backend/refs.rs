@@ -11,6 +11,11 @@ use serde::Deserialize;
 use crate::backend::{config, net};
 
 const DEFAULT_REPO: &str = "https://github.com/mioshk/KnightModder";
+/// 检查更新只跟随 Rust 重写版仓库，不再读旧 Python 项目的 version.json。
+const DEFAULT_UPDATE_REPO: &str = "https://github.com/mioshk/KnightModder-v2";
+/// `version.json` 的完整地址直接写进 refs，避免再拼 repo + path。
+const DEFAULT_VERSION_URL: &str =
+    "https://raw.githubusercontent.com/mioshk/KnightModder-v2/main/version.json";
 /// `refs.json` 自身的引导源，固定指向 v2 源码仓库。
 pub(crate) const DEFAULT_BOOTSTRAP_REPO: &str =
     "https://github.com/mioshk/KnightModder-v2";
@@ -73,11 +78,15 @@ pub struct DocsRefs {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct UpdateRefs {
-    /// 更新检查继续读本程序仓库，不跟随 online_mods 换源。
-    #[serde(default = "default_repo")]
+    /// 更新检查读 Rust 重写版仓库，不跟随 online_mods 换源。
+    #[serde(default = "default_update_repo")]
     pub repo: String,
+    /// 旧格式回退用；优先用下面的 version_url。
     #[serde(default = "default_version_path")]
     pub version_path: String,
+    /// version.json 的完整 URL，随 refs 一起走国内代理。
+    #[serde(default = "default_version_url")]
+    pub version_url: String,
 }
 
 /// 云端引用清单。`schema` 不同或字段缺失时按默认值兜底。
@@ -128,6 +137,12 @@ fn default_api_release_page() -> String {
 fn default_version_path() -> String {
     "version.json".to_string()
 }
+fn default_update_repo() -> String {
+    DEFAULT_UPDATE_REPO.to_string()
+}
+fn default_version_url() -> String {
+    DEFAULT_VERSION_URL.to_string()
+}
 fn default_usage_doc() -> DocRef {
     DocRef { repo: default_repo(), path: "USAGE.md".to_string() }
 }
@@ -174,8 +189,9 @@ impl Default for DocsRefs {
 impl Default for UpdateRefs {
     fn default() -> Self {
         Self {
-            repo: default_repo(),
+            repo: default_update_repo(),
             version_path: default_version_path(),
+            version_url: default_version_url(),
         }
     }
 }
@@ -275,7 +291,8 @@ impl Refs {
     /// 更新检查仓库的 owner/repo，和在线 Mod 目录分开。
     pub fn update_owner_repo(&self) -> (String, String) {
         parse_owner_repo(&self.update.repo).unwrap_or_else(|| {
-            parse_owner_repo(DEFAULT_REPO).unwrap_or_else(|| ("mioshk".into(), "KnightModder".into()))
+            parse_owner_repo(DEFAULT_UPDATE_REPO)
+                .unwrap_or_else(|| ("mioshk".into(), "KnightModder-v2".into()))
         })
     }
 
@@ -338,6 +355,11 @@ mod tests {
         assert_eq!(refs.owner_repo(), ("hk-modding".to_string(), "modlinks".to_string()));
         assert_eq!(refs.modlinks_path(), "ModLinks.xml");
         assert_eq!(refs.translations_path(), "translations.json");
+        assert_eq!(
+            refs.update_owner_repo(),
+            ("mioshk".to_string(), "KnightModder-v2".to_string())
+        );
+        assert_eq!(refs.update.version_url, DEFAULT_VERSION_URL);
     }
 
     #[test]
@@ -356,7 +378,10 @@ mod tests {
                 "usage": { "repo": "https://github.com/acme/Docs", "path": "Guide.md" },
                 "about": { "repo": "https://github.com/acme/Docs", "path": "Info.md" }
             },
-            "update": { "version_path": "ver.json" }
+            "update": {
+                "version_path": "ver.json",
+                "version_url": "https://example.com/ver.json"
+            }
         }"#;
         let refs: Refs = serde_json::from_str(body).unwrap();
         assert!(refs.is_valid());
@@ -364,9 +389,10 @@ mod tests {
         assert_eq!(refs.doc("usage").path, "Guide.md");
         assert_eq!(refs.modlinks_path(), "Links.xml");
         assert_eq!(refs.update.version_path, "ver.json");
+        assert_eq!(refs.update.version_url, "https://example.com/ver.json");
         assert_eq!(
             refs.update_owner_repo(),
-            ("mioshk".to_string(), "KnightModder".to_string())
+            ("mioshk".to_string(), "KnightModder-v2".to_string())
         );
         assert_eq!(refs.api.release_page, default_api_release_page());
         assert_eq!(refs.translations_path(), "translations.json");

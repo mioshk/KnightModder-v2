@@ -35,6 +35,8 @@ impl AppRoot {
         let items: std::sync::Arc<Vec<(String, String, String, String)>> =
             std::sync::Arc::new(rows_data.clone());
         let row_source = items.clone();
+        let online_scroll = self.online_scroll.clone();
+        let base_scroll = online_scroll.0.borrow().base_handle.clone();
         let list = if items.is_empty() {
             card()
                 .p(px(6.))
@@ -216,6 +218,7 @@ impl AppRoot {
                             rows
                         }),
                     )
+                    .track_scroll(online_scroll.clone())
                     .flex_1()
                     .min_h(px(0.)),
                 )
@@ -634,7 +637,11 @@ impl AppRoot {
                                     .flex_1()
                                     .min_w(px(0.))
                                     .min_h(px(0.))
-                                    .child(list),
+                                    .child(list)
+                                    .child(Scrollbar::new(
+                                        base_scroll,
+                                        self.online_scrollbar_drag.clone(),
+                                    )),
                             )
                             .child(detail_card),
                     )

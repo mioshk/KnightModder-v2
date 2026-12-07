@@ -1,0 +1,118 @@
+name: Build Windows
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Read version from Cargo.toml
+        id: ver
+        shell: pwsh
+        run: |
+          $content = Get-Content -Raw -LiteralPath 'Cargo.toml'
+          if ($content -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw 'Cannot read [package].version from Cargo.toml'
+          }
+          $version = $Matches[1]
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$version" -Encoding utf8
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "asset=KnightModder-v$version-windows-x64.exe" -Encoding utf8
+          Write-Host "Version: $version"
+
+      - name: Verify tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $expected = "v${{ steps.ver.outputs.version }}"
+          if ($tag -ne $expected) {
+            throw "Tag $tag does not match Cargo.toml version $expected"
+          }
+
+      - name: Verify embedded icon exists
+        shell: pwsh
+        run: |
+          if (-not (Test-Path -LiteralPath 'assets/icon.ico')) {
+            throw 'assets/icon.ico is missing; the exe would have no app icon'
+          }
+
+      - name: Build release exe
+        shell: pwsh
+        run: |
+          # build.rs 只判断这个变量是否存在；空字符串也会跳过图标，所以这里显式清掉。
+          Remove-Item Env:KM_SKIP_ICON -ErrorAction SilentlyContinue
+          cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Stage single-file exe and checksum
+        id: stage
+        shell: pwsh
+        run: |
+          $asset = '${{ steps.ver.outputs.asset }}'
+          $src = 'target/x86_64-pc-windows-msvc/release/knightmodder.exe'
+          if (-not (Test-Path -LiteralPath $src)) {
+            throw "Build output not found: $src"
+          }
+          New-Item -ItemType Directory -Force -Path 'dist' | Out-Null
+          $dst = Join-Path (Get-Location) "dist/$asset"
+          Copy-Item -LiteralPath $src -Destination $dst -Force
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $dst).Hash.ToLowerInvariant()
+          "$hash  $asset" | Out-File -FilePath "$dst.sha256" -Encoding ascii
+          $size = (Get-Item -LiteralPath $dst).Length
+          Write-Host "Built $asset ($size bytes)"
+          Write-Host "SHA256 $hash"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: KnightModder-v${{ steps.ver.outputs.version }}-windows-x64
+          path: |
+            dist/${{ steps.ver.outputs.asset }}
+            dist/${{ steps.ver.outputs.asset }}.sha256
+          if-no-files-found: error
+
+      - name: Create or update GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          ASSET: ${{ steps.ver.outputs.asset }}
+        run: |
+          $assetPath = Join-Path (Get-Location) "dist/$env:ASSET"
+          $shaPath = "$assetPath.sha256"
+          if (gh release view $env:TAG > $null 2>&1) {
+            gh release upload $env:TAG $assetPath $shaPath --clobber
+          } else {
+            gh release create $env:TAG --title $env:TAG --generate-notes
+            gh release upload $env:TAG $assetPath $shaPath --clobber
+          }

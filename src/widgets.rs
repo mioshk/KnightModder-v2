@@ -5,10 +5,13 @@
 //! 靠 1px 描边、背景层级和少量渐变区分层次，圆角 6–12px，图标统一 16px 描边。
 
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use gpui::{
-    div, linear_color_stop, linear_gradient, prelude::*, px, rgb, Div, FontWeight, Svg,
+    div, fill, linear_color_stop, linear_gradient, point, prelude::*, px, rgb, rgba, App, Bounds,
+    Div, Element, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollHandle, Style, Svg,
+    Window,
 };
 use image::{DynamicImage, ImageFormat as ImgFormat, Rgba, RgbaImage};
 use qrcode::{Color, QrCode};
@@ -41,6 +44,219 @@ pub fn card() -> Div {
         .border_1()
         .border_color(rgb(BORDER))
         .rounded(px(R_LG))
+}
+
+/// 可拖动的纵向滚动条。
+///
+/// gpui 0.2 的 `overflow_y_scroll` 只预留滚动条宽度，不负责绘制/拖动，
+/// 所以这里自己画一个轻量滚动条；关键是同时往 prepaint 里塞一个真实 hitbox，
+/// 这样鼠标按下才会命中滚动条而不是穿透到列表行。
+pub struct Scrollbar {
+    handle: ScrollHandle,
+    drag: Arc<Mutex<Option<ScrollbarDrag>>>,
+}
+
+/// 一次拖动的起点快照。拖动期间列表高度/最大偏移可能变化，固定住它们滑块才不会乱跳。
+#[derive(Clone, Copy)]
+pub struct ScrollbarDrag {
+    start_y: f32,
+    start_offset: f32,
+    max_offset: f32,
+    travel: f32,
+}
+
+impl Scrollbar {
+    pub fn new(handle: ScrollHandle, drag: Arc<Mutex<Option<ScrollbarDrag>>>) -> Self {
+        Self { handle, drag }
+    }
+}
+
+#[derive(Clone)]
+pub struct ScrollbarGeometry {
+    thumb: Bounds<Pixels>,
+    track: Bounds<Pixels>,
+    hitbox: Hitbox,
+    max_offset: f32,
+    travel: f32,
+    thumb_height: f32,
+}
+
+impl IntoElement for Scrollbar {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for Scrollbar {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<ScrollbarGeometry>;
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = px(0.).into();
+        style.size.height = px(0.).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+        let bounds = self.handle.bounds();
+        let viewport = f32::from(bounds.size.height);
+        let max = f32::from(self.handle.max_offset().height);
+        if viewport <= 0. || max <= 0. {
+            return None;
+        }
+
+        let inset = 2.;
+        let track_height = viewport - inset * 2.;
+        if track_height <= 0. {
+            return None;
+        }
+        let ratio = viewport / (viewport + max);
+        let thumb_height = (track_height * ratio).max(28.).min(track_height);
+        let travel = track_height - thumb_height;
+        if thumb_height <= 0. || travel <= 0. {
+            return None;
+        }
+
+        let progress = (-f32::from(self.handle.offset().y) / max).clamp(0., 1.);
+        let track_top = bounds.top() + px(inset);
+        let x1 = bounds.right() - px(10.);
+        let x2 = bounds.right() - px(2.);
+        let thumb_top = track_top + px(travel * progress);
+        let track = Bounds::from_corners(
+            point(x1, track_top),
+            point(x2, track_top + px(track_height)),
+        );
+        let thumb = Bounds::from_corners(
+            point(x1, thumb_top),
+            point(x2, thumb_top + px(thumb_height)),
+        );
+
+        // 这块 hitbox 让滚动条成为真正可命中的控件；BlockMouseExceptScroll 保留滚轮滚动列表。
+        let hitbox = window.insert_hitbox(track, HitboxBehavior::BlockMouseExceptScroll);
+        Some(ScrollbarGeometry {
+            thumb,
+            track,
+            hitbox,
+            max_offset: max,
+            travel,
+            thumb_height,
+        })
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) {
+        let Some(geometry) = prepaint.clone() else {
+            return;
+        };
+
+        window.paint_quad(fill(geometry.track, rgba(0xFFFFFF0C)));
+        window.paint_quad(fill(geometry.thumb, rgba(0x9AB4FF66)));
+
+        let view = window.current_view();
+        let handle = self.handle.clone();
+        let drag = self.drag.clone();
+        let down_geometry = geometry.clone();
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+            if !phase.bubble()
+                || event.button != MouseButton::Left
+                || !down_geometry.hitbox.is_hovered(window)
+                || !down_geometry.track.contains(&event.position)
+            {
+                return;
+            }
+
+            let max = down_geometry.max_offset;
+            let travel = down_geometry.travel;
+            let mut start_offset = f32::from(handle.offset().y);
+            if !down_geometry.thumb.contains(&event.position) && travel > 0. {
+                // 点击轨道：先把滑块跳到点击位置，再按普通拖动处理。
+                let click_y = f32::from(event.position.y - down_geometry.track.top());
+                let progress = ((click_y - down_geometry.thumb_height / 2.) / travel).clamp(0., 1.);
+                start_offset = -progress * max;
+                handle.set_offset(point(handle.offset().x, px(start_offset)));
+            }
+            *drag.lock().unwrap() = Some(ScrollbarDrag {
+                start_y: f32::from(event.position.y),
+                start_offset,
+                max_offset: max,
+                travel,
+            });
+            cx.stop_propagation();
+            cx.notify(view);
+            window.refresh();
+        });
+
+        let handle = self.handle.clone();
+        let drag = self.drag.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+            if !phase.bubble() || !event.dragging() {
+                return;
+            }
+            let Some(state) = *drag.lock().unwrap() else {
+                return;
+            };
+            let delta = f32::from(event.position.y) - state.start_y;
+            let next = dragged_offset(state.start_offset, delta, state.max_offset, state.travel);
+            handle.set_offset(point(handle.offset().x, px(next)));
+            cx.notify(view);
+            window.refresh();
+        });
+
+        let drag = self.drag.clone();
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+            if !phase.bubble() || event.button != MouseButton::Left {
+                return;
+            }
+            if drag.lock().unwrap().take().is_some() {
+                cx.stop_propagation();
+                cx.notify(view);
+                window.refresh();
+            }
+        });
+    }
+}
+
+/// 把鼠标纵向位移换算成滚动偏移。GPUI 的 `ScrollHandle` 向下滚动为负值。
+fn dragged_offset(start_offset: f32, delta: f32, max_offset: f32, travel: f32) -> f32 {
+    if max_offset <= 0. || travel <= 0. {
+        return start_offset.min(0.).max(-max_offset);
+    }
+    (start_offset - delta / travel * max_offset)
+        .min(0.)
+        .max(-max_offset)
 }
 
 /// Mod 简介：用左侧强调线的引用样式突出文字，同时避免看起来像按钮。
@@ -510,4 +726,24 @@ pub fn qrcode(data: &str, size: f32) -> Div {
             .h(px(pixel_size as f32))
             .flex_shrink_0(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dragged_offset;
+
+    #[test]
+    fn scrollbar_drag_maps_pixels_to_scroll_offset() {
+        // 鼠标往下拖（delta > 0）应该让 offset 更负，也就是列表向下滚动。
+        assert_eq!(dragged_offset(-500., 100., 1000., 200.), -1000.);
+        // 鼠标往上拖（delta < 0）应该回到顶部方向。
+        assert_eq!(dragged_offset(-500., -100., 1000., 200.), 0.);
+    }
+
+    #[test]
+    fn scrollbar_drag_stays_inside_scroll_range() {
+        assert_eq!(dragged_offset(-900., 500., 1000., 200.), -1000.);
+        assert_eq!(dragged_offset(-100., -500., 1000., 200.), 0.);
+        assert_eq!(dragged_offset(-300., 50., 0., 200.), 0.);
+    }
 }

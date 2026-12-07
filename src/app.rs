@@ -3,12 +3,13 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
     div, img, linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba, ClipboardItem,
-    Context, Div, Entity, FontWeight, IntoElement, ObjectFit, Render, ScrollHandle, Window,
+    Context, Div, Entity, FontWeight, IntoElement, ObjectFit, Render, ScrollHandle,
+    UniformListScrollHandle, Window,
 };
 
 use crate::backend::{
@@ -53,6 +54,11 @@ pub struct AppRoot {
     /// 底部日志坞的滚动条：新日志到达时自动滚到底部
     pub log_scroll: ScrollHandle,
     pub log_scroll_len: usize,
+    /// 两个列表的滚动条：handle 读滚动状态，drag 记住拖拽起点。
+    pub local_scroll: ScrollHandle,
+    pub online_scroll: UniformListScrollHandle,
+    pub local_scrollbar_drag: Arc<Mutex<Option<ScrollbarDrag>>>,
+    pub online_scrollbar_drag: Arc<Mutex<Option<ScrollbarDrag>>>,
 }
 
 impl AppRoot {
@@ -89,6 +95,10 @@ impl AppRoot {
             log_view,
             log_scroll: ScrollHandle::default(),
             log_scroll_len,
+            local_scroll: ScrollHandle::default(),
+            online_scroll: UniformListScrollHandle::default(),
+            local_scrollbar_drag: Arc::new(Mutex::new(None)),
+            online_scrollbar_drag: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -466,6 +476,8 @@ impl AppRoot {
                             .log_error(format!("Mod 目录拉取失败：{e}"));
                     }
                 }
+                // 在线目录到手后再跑一次旧目录迁移，启动时就能恢复「已安装」状态。
+                this.state.refresh_mods();
                 cx.notify();
             });
         })
@@ -654,42 +666,66 @@ impl AppRoot {
     }
 
     pub fn check_update(&mut self, cx: &mut Context<Self>) {
+        // 先把弹窗摆出来，再开始联网；结果回来后只替换同一个弹窗。
+        let token = self.state.begin_update_check();
+        cx.notify();
+
         let task = cx
             .background_executor()
             .spawn(async move { net::check_update() });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
+                // 用户已经点了「取消」，或期间打开了别的弹窗：结果就丢弃。
+                if !this.state.is_update_dialog(token) {
+                    return;
+                }
                 match result {
                     Ok(info) => {
                         let current = APP_VERSION;
-                        if info.version == current {
-                            this.state
-                                .log_success(format!("已是最新版本（v{current}）"));
-                            this.state
-                                .show_info("检查更新", format!("当前已是最新版本 v{current}。"));
+                        if !crate::state::version_gt(&info.version, current) {
+                            this.state.log_success(format!("已是最新版本（v{current}）"));
+                            this.state.finish_update_check_info(
+                                token,
+                                "检查更新",
+                                format!("当前已是最新版本 v{current}。"),
+                            );
                         } else {
                             this.state.log_info(format!(
-                                "仓库最新发布 v{}（当前构建 v{current}）",
+                                "KnightModder v2 新版本 v{}（当前构建 v{current}）",
                                 info.version
                             ));
                             let body = format!(
-                                "仓库最新发布：v{}\n当前构建：v{current}（Rust 重写版）\n\n{}",
+                                "KnightModder v2 新版本：v{}\n当前构建：v{current}\n\n{}",
                                 info.version, info.changelog
                             );
-                            let link = info.link.clone();
-                            if !link.is_empty() {
-                                // 下载地址用二维码展示，不再把一长串网址塞进正文。
-                                this.state.show_link("检查更新", body, link);
+                            let has_download = !info.link.trim().is_empty();
+                            let link = if has_download {
+                                info.link.clone()
                             } else {
-                                this.state.show_info("检查更新", body);
+                                info.release_page.clone()
+                            };
+                            if !link.trim().is_empty() {
+                                // 直链走文件代理；只有发布页时走网页镜像。二维码里不留 GitHub 原链。
+                                let proxied = if has_download {
+                                    crate::backend::net::proxy_candidates(&link)
+                                        .into_iter()
+                                        .next()
+                                        .unwrap_or_else(|| link.clone())
+                                } else {
+                                    crate::backend::launch::browser_url(&link)
+                                };
+                                this.state.finish_update_check_link(
+                                    token, "检查更新", body, proxied,
+                                );
+                            } else {
+                                this.state.finish_update_check_info(token, "检查更新", body);
                             }
                         }
                     }
                     Err(e) => {
-                        this.state.log_error(format!("检查更新失败：{e}"));
-                        this.state.show_error(
-                            "检查更新失败",
+                        this.state.finish_update_check_error(
+                            token,
                             format!("{e}\n\n当前版本 v{APP_VERSION}。"),
                         );
                     }
@@ -893,6 +929,7 @@ impl AppRoot {
                 self.state.login_open = false;
             }
             DialogAction::ShowQr(_) => {}
+            DialogAction::CheckUpdate => {}
         }
         cx.notify();
     }
@@ -2012,6 +2049,7 @@ impl AppRoot {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state.close_dropdowns();
                             this.state.dialog = Some(Dialog {
+                                id: this.state.next_dialog_id(),
                                 title: "退出夸克账号".to_string(),
                                 body: "退出后会清空本机保存的 Cookie，在线安装需要重新登录。".to_string(),
                                 danger: true,
@@ -2055,6 +2093,7 @@ impl AppRoot {
         let danger = dialog.danger;
         let confirm_label = dialog.confirm_label.clone();
         let has_confirm = confirm_label.is_some();
+        let loading = matches!(&dialog.action, DialogAction::CheckUpdate);
         let qr_url = match &dialog.action {
             DialogAction::ShowQr(url) => Some(url.clone()),
             _ => None,
@@ -2062,7 +2101,10 @@ impl AppRoot {
 
         let mut buttons = row().gap(px(8.)).justify_end();
         buttons = buttons.child(
-            btn(if has_confirm { "取消" } else { "知道了" }, Btn::Subtle)
+            btn(
+                if loading || has_confirm { "取消" } else { "知道了" },
+                Btn::Subtle,
+            )
                 .id("dlg-cancel")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.state.dialog = None;

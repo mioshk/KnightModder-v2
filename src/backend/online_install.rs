@@ -3,7 +3,7 @@
 //! 流程：
 //! 1. 先算安装计划：目标 Mod + 它缺的在线依赖，依赖排在前面；
 //! 2. 每个包先看本地 downloads/ 有没有可复用的缓存（sha 或文件名匹配），命中就不联网；
-//! 3. 没缓存就直接下载目录里的 Link 原地址（GitHub release / raw 等），不再走夸克；
+//! 3. 没缓存就下载目录里的 Link（GitHub release / raw 等自动走国内代理），不再走夸克；
 //! 4. 下载完做 sha 校验（XML 里有 `<Sha256>` 时），再解压进 Mods 并写元数据。
 
 use std::path::{Path, PathBuf};
@@ -118,6 +118,15 @@ pub fn install(
         if index > 0 {
             report(Msg::info(format!("接着安装依赖：{}", task.display_name())));
         }
+        if migrate_legacy_install(game_path, task, &mods_dir) {
+            report(Msg::success(format!(
+                "已把旧安装目录 {} 改名为 {}，无需重新下载",
+                legacy_folder_name(&task.link),
+                task.name
+            )));
+            last = Installed { name: task.name.clone(), version: task.version.clone() };
+            continue;
+        }
         let package = match find_cached(task)? {
             Some(path) => {
                 report(Msg::success(format!("命中本地下载缓存：{}", file_name(&path))));
@@ -160,7 +169,43 @@ fn ensure_mods_dir(game_path: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-/// 从目录登记的 Link 原地址直接下载，带进度回调，落盘前用 `.part` 避免半包。
+/// 旧安装目录叫 `PaleCourt-Win`，元数据却登记为 `Pale Court`，界面因此认不出已安装。
+/// 版本和包哈希都对得上时，直接把旧目录改成 Mod 原名并复用，不重新下载。
+fn migrate_legacy_install(game_path: &str, online: &OnlineMod, mods_dir: &Path) -> bool {
+    let legacy = legacy_folder_name(&online.link);
+    let wanted = safe_component(&online.name);
+    if legacy.is_empty() || wanted.is_empty() || legacy == wanted {
+        return false;
+    }
+    let from = mods_dir.join(&legacy);
+    let to = mods_dir.join(&wanted);
+    if !from.is_dir() || to.exists() {
+        return false;
+    }
+    let Some((version, sha, _, _)) = mods::metadata_for(game_path, &online.name) else {
+        return false;
+    };
+    if !versions_equal(&version, &online.version) || !sha256_matches(online, &sha) {
+        return false;
+    }
+    crate::backend::fsutil::move_path(&from, &to).is_ok()
+}
+
+/// 启动时按在线目录批量修正旧目录名，让「已安装」状态立刻恢复，不用再点一次安装。
+pub fn migrate_legacy_installs(game_path: &str, online_mods: &[OnlineMod]) -> usize {
+    if game_path.trim().is_empty() {
+        return 0;
+    }
+    let Ok(mods_dir) = ensure_mods_dir(game_path) else {
+        return 0;
+    };
+    online_mods
+        .iter()
+        .filter(|online| migrate_legacy_install(game_path, online, &mods_dir))
+        .count()
+}
+
+/// 从目录登记的 Link 下载（GitHub 地址自动走代理候选），带进度回调，落盘前用 `.part` 避免半包。
 fn download_package(
     online: &OnlineMod,
     report: Reporter<'_>,
@@ -188,43 +233,51 @@ fn download_package(
     Ok(dest)
 }
 
-/// URL 末段作为缓存文件名；清洗掉路径分隔和奇怪字符，保住 `.zip` / `.dll` 后缀。
-fn download_file_name(link: &str, online: &OnlineMod) -> String {
+/// 清洗成合法的 Windows 文件名/目录名；保留空格和中文，去掉路径分隔符与保留字符。
+fn safe_component(text: &str) -> String {
+    let cleaned: String = text
+        .chars()
+        .filter(|c| !matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .collect();
+    cleaned.trim().trim_matches('.').to_string()
+}
+
+fn url_file_name(link: &str) -> String {
     let without_query = link.split(['?', '#']).next().unwrap_or(link);
-    let raw = if without_query.ends_with('/') {
+    if without_query.ends_with('/') {
         String::new()
     } else {
         Path::new(without_query)
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default()
-    };
-    let safe: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if safe.is_empty() || safe == "." || safe == ".." {
-        let stem: String = online
-            .name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        format!("{stem}.zip")
-    } else {
-        safe
     }
+}
+
+fn url_stem(link: &str) -> String {
+    let raw = url_file_name(link);
+    safe_component(raw.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(&raw))
+}
+
+fn url_extension(link: &str) -> String {
+    let raw = url_file_name(link);
+    raw.rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .filter(|ext| matches!(ext.as_str(), "zip" | "dll"))
+        .unwrap_or_else(|| "zip".to_string())
+}
+
+/// 缓存包和最终安装目录都用 Mod 原名，不跟 URL 里的平台后缀（Win/Mac/Linux）。
+fn download_file_name(link: &str, online: &OnlineMod) -> String {
+    let stem = safe_component(&online.name);
+    let stem = if stem.is_empty() { url_stem(link) } else { stem };
+    let stem = if stem.is_empty() { "mod".to_string() } else { stem };
+    format!("{stem}.{}", url_extension(link))
+}
+
+/// 旧版按 URL 末段建的目录名，仅用于迁移已经装过的用户。
+fn legacy_folder_name(link: &str) -> String {
+    url_stem(link)
 }
 
 fn sha256_matches(online: &OnlineMod, actual: &str) -> bool {
@@ -310,7 +363,10 @@ fn versions_equal(a: &str, b: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{download_file_name, ensure_mods_dir, plan, sha256_matches};
+    use std::path::Path;
+
+    use super::{download_file_name, ensure_mods_dir, migrate_legacy_install, plan, sha256_matches};
+    use crate::backend::mods;
     use crate::backend::mods::LocalMod;
     use crate::backend::net::OnlineMod;
 
@@ -410,18 +466,63 @@ mod tests {
     }
 
     #[test]
-    fn download_name_comes_from_url_and_is_sanitized() {
+    fn download_name_uses_mod_name_without_platform_suffix() {
         let mod_info = online("My Mod", "1.0.0.0", &[]);
         assert_eq!(
             download_file_name(
                 "https://github.com/o/r/releases/download/v1/My_Mod.zip?x=1",
                 &mod_info
             ),
-            "My_Mod.zip"
+            "My Mod.zip"
         );
         assert_eq!(
             download_file_name("https://example.com/a/b/", &mod_info),
-            "My_Mod.zip"
+            "My Mod.zip"
         );
+
+        let pale = online("Pale Court", "1.1.1.7", &[]);
+        assert_eq!(
+            download_file_name(
+                "https://github.com/PaleCourt/PaleCourt/releases/download/1.1.1.7/PaleCourt-Win.zip",
+                &pale
+            ),
+            "Pale Court.zip"
+        );
+    }
+
+    #[test]
+    fn legacy_platform_named_folder_is_renamed_and_reused() {
+        let game = std::env::temp_dir().join(format!(
+            "km-legacy-folder-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mods_dir = crate::backend::paths::mods_dir(Path::new(&game));
+        let legacy = mods_dir.join("PaleCourt-Win");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("PaleCourt.dll"), b"dll").unwrap();
+        mods::record_install(
+            game.to_string_lossy().as_ref(),
+            "Pale Court",
+            "1.1.1.7",
+            "ABC123",
+            "repo",
+        );
+
+        let mut task = online("Pale Court", "1.1.1.7", &[]);
+        task.link = "https://github.com/PaleCourt/PaleCourt/releases/download/1.1.1.7/PaleCourt-Win.zip".to_string();
+        task.sha256 = "abc123".to_string();
+
+        assert!(migrate_legacy_install(
+            game.to_string_lossy().as_ref(),
+            &task,
+            &mods_dir
+        ));
+        assert!(mods_dir.join("Pale Court").join("PaleCourt.dll").is_file());
+        assert!(!legacy.exists());
+        let _ = std::fs::remove_dir_all(&game);
     }
 }

@@ -3,7 +3,7 @@
 //! 这里不做任何 IO 之外的逻辑判断（版本门禁在 backend::version、安装/还原在
 //! backend::api），只负责持有数据、写日志、弹提示。
 
-use crate::backend::{api, config, mods, net, version};
+use crate::backend::{api, config, mods, net, online_install, version};
 use crate::backend::{MsgLevel, Msg};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -177,9 +177,13 @@ pub enum DialogAction {
     DeleteMods(Vec<String>),
     Logout,
     ShowQr(String),
+    /// 检查更新进行中；结果回来时按 id 原地替换，用户提前关闭则不复活。
+    CheckUpdate,
 }
 
 pub struct Dialog {
+    /// 弹窗身份标识；异步结果只替换同 id 的弹窗。
+    pub id: u64,
     pub title: String,
     pub body: String,
     pub danger: bool,
@@ -252,6 +256,8 @@ pub struct AppState {
     pub log_open: bool,
     /// 短暂提示（例如日志已复制），2 秒后自动清除
     pub toast: Option<String>,
+    /// 弹窗 id 序列，保证异步结果不会替换后来的弹窗。
+    pub dialog_seq: u64,
     pub dialog: Option<Dialog>,
     pub doc: Option<DocState>,
     /// 夸克账号昵称（验证通过后才有）
@@ -317,6 +323,7 @@ impl AppState {
             log: Vec::new(),
             log_open: true,
             toast: None,
+            dialog_seq: 0,
             dialog: None,
             doc: None,
             quark_account: None,
@@ -390,6 +397,10 @@ impl AppState {
     }
 
     pub fn refresh_mods(&mut self) {
+        let migrated = online_install::migrate_legacy_installs(&self.game_path, &self.online.mods);
+        if migrated > 0 {
+            self.log_success(format!("已修正 {migrated} 个旧版 Mod 目录名"));
+        }
         self.local_mods = mods::scan(&self.game_path);
         // 列表变了以后保持选中项有效，否则自动落到第一个
         let keep = self
@@ -645,42 +656,103 @@ impl AppState {
         update_version_for(&local, &local_sha, &online.version, &online.sha256)
     }
 
+    pub(crate) fn next_dialog_id(&mut self) -> u64 {
+        self.dialog_seq = self.dialog_seq.wrapping_add(1);
+        self.dialog_seq
+    }
+
+    fn set_dialog(
+        &mut self,
+        id: u64,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        danger: bool,
+        confirm_label: Option<String>,
+        action: DialogAction,
+    ) {
+        self.dialog = Some(Dialog {
+            id,
+            title: title.into(),
+            body: body.into(),
+            danger,
+            confirm_label,
+            action,
+        });
+    }
+
     pub fn show_error(&mut self, title: impl Into<String>, body: impl Into<String>) {
         let body = body.into();
         self.log_error(body.clone());
-        self.dialog = Some(Dialog {
-            title: title.into(),
-            body,
-            danger: true,
-            confirm_label: None,
-            action: DialogAction::Dismiss,
-        });
+        let id = self.next_dialog_id();
+        self.set_dialog(id, title, body, true, None, DialogAction::Dismiss);
     }
 
+    #[allow(dead_code)]
     pub fn show_info(&mut self, title: impl Into<String>, body: impl Into<String>) {
-        self.dialog = Some(Dialog {
-            title: title.into(),
-            body: body.into(),
-            danger: false,
-            confirm_label: None,
-            action: DialogAction::Dismiss,
-        });
+        let id = self.next_dialog_id();
+        self.set_dialog(id, title, body, false, None, DialogAction::Dismiss);
     }
 
     /// 提示框 + 二维码，只有「知道了」关闭按钮（检查更新用）。
+    #[allow(dead_code)]
     pub fn show_link(
         &mut self,
         title: impl Into<String>,
         body: impl Into<String>,
         url: impl Into<String>,
     ) {
-        self.dialog = Some(Dialog {
-            title: title.into(),
-            body: body.into(),
-            danger: false,
-            confirm_label: None,
-            action: DialogAction::ShowQr(url.into()),
-        });
+        let id = self.next_dialog_id();
+        self.set_dialog(id, title, body, false, None, DialogAction::ShowQr(url.into()));
+    }
+
+    /// 点击检查更新时立刻显示的加载弹窗，返回本次弹窗 id。
+    pub fn begin_update_check(&mut self) -> u64 {
+        let id = self.next_dialog_id();
+        self.set_dialog(
+            id,
+            "检查更新",
+            "正在检查更新…",
+            false,
+            None,
+            DialogAction::CheckUpdate,
+        );
+        id
+    }
+
+    /// 异步结果回来时确认弹窗还在；用户已关闭或打开了别的弹窗就不复活。
+    pub fn is_update_dialog(&self, id: u64) -> bool {
+        self.dialog.as_ref().map_or(false, |dialog| {
+            dialog.id == id && matches!(dialog.action, DialogAction::CheckUpdate)
+        })
+    }
+
+    pub fn finish_update_check_info(&mut self, id: u64, title: impl Into<String>, body: impl Into<String>) {
+        if !self.is_update_dialog(id) {
+            return;
+        }
+        self.set_dialog(id, title, body, false, None, DialogAction::Dismiss);
+    }
+
+    pub fn finish_update_check_error(&mut self, id: u64, body: impl Into<String>) {
+        if !self.is_update_dialog(id) {
+            return;
+        }
+        let body = body.into();
+        self.log_error(body.clone());
+        self.set_dialog(id, "检查更新失败", body, true, None, DialogAction::Dismiss);
+    }
+
+    pub fn finish_update_check_link(
+        &mut self,
+        id: u64,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        url: impl Into<String>,
+    ) {
+        if !self.is_update_dialog(id) {
+            return;
+        }
+        self.set_dialog(id, title, body, false, None, DialogAction::ShowQr(url.into()));
     }
 }
 
@@ -761,7 +833,7 @@ pub fn version_transition(local_version: &str, update: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{update_version_for, version_gt, version_transition};
+    use super::{update_version_for, version_gt, version_transition, AppState, DialogAction};
 
     #[test]
     fn version_compare_is_numeric_per_segment() {
@@ -817,5 +889,31 @@ mod tests {
         );
         assert_eq!(version_transition("1.0.0", None), "v1.0.0");
         assert_eq!(version_transition("", None), "未登记");
+    }
+
+    #[test]
+    fn update_check_dialog_is_replaced_in_place() {
+        let mut state = AppState::load();
+        let id = state.begin_update_check();
+        let dialog = state.dialog.as_ref().unwrap();
+        assert_eq!(dialog.id, id);
+        assert!(matches!(dialog.action, DialogAction::CheckUpdate));
+        assert_eq!(dialog.body, "正在检查更新…");
+
+        state.finish_update_check_info(id, "检查更新", "当前已是最新版本 v0.1.0。");
+        assert!(!state.is_update_dialog(id));
+        let dialog = state.dialog.as_ref().unwrap();
+        assert_eq!(dialog.id, id);
+        assert_eq!(dialog.body, "当前已是最新版本 v0.1.0。");
+        assert!(matches!(dialog.action, DialogAction::Dismiss));
+    }
+
+    #[test]
+    fn cancelled_update_check_does_not_reopen_dialog() {
+        let mut state = AppState::load();
+        let id = state.begin_update_check();
+        state.dialog = None;
+        state.finish_update_check_error(id, "检查更新失败：测试");
+        assert!(state.dialog.is_none());
     }
 }

@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 
 use crate::backend::config;
-use crate::backend::net::fetch_bytes;
+use crate::backend::net::{fetch_bytes, proxy_candidates};
 
 /// 商店里的 appid：空洞骑士 / 丝之歌。
 pub const HOLLOW_APPID: u32 = 367520;
@@ -99,16 +99,9 @@ fn doc_image_url(base: &str, target: &str) -> String {
     format!("{}/{}", base.trim_end_matches('/'), target.trim_start_matches("./"))
 }
 
-/// 优先用正文来源同域的地址（它刚刚成功过），失败再换 ghproxy 代理。
+/// GitHub 图片走统一代理候选，非 GitHub 地址保持原样。
 fn doc_image_urls(base: &str, target: &str) -> Vec<String> {
-    let primary = doc_image_url(base, target);
-    let mut urls = vec![primary.clone()];
-    if let Some(rest) = primary.split("raw.githubusercontent.com/").nth(1) {
-        if !primary.contains("ghproxy.net") {
-            urls.push(format!("https://ghproxy.net/https://raw.githubusercontent.com/{rest}"));
-        }
-    }
-    urls
+    proxy_candidates(&doc_image_url(base, target))
 }
 
 fn doc_image_name(url: &str) -> String {

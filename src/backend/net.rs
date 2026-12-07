@@ -17,6 +17,67 @@ use crate::backend::refs;
 
 const MODLINKS_PATH: &str = "ModLinks.xml";
 
+/// 国内可直连的 GitHub 加速前缀。顺序按「raw/release 都可用且较快」优先；
+/// 直连只作为最后一个兜底，避免无代理用户卡在第一个候选上。
+const GITHUB_PROXIES: &[&str] = &[
+    "https://gh-proxy.com/",
+    "https://ghfast.top/",
+    "https://ghproxy.net/",
+    "https://mirror.ghproxy.com/",
+];
+
+fn is_github_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    [
+        "github.com/",
+        "api.github.com/",
+        "raw.githubusercontent.com/",
+        "objects.githubusercontent.com/",
+        "codeload.github.com/",
+    ]
+    .iter()
+    .any(|host| lower.contains(host))
+}
+
+fn already_proxied(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    GITHUB_PROXIES.iter().any(|prefix| lower.starts_with(prefix))
+}
+
+fn host_of(url: &str) -> String {
+    url.split("//")
+        .nth(1)
+        .and_then(|s| s.split('/').next())
+        .unwrap_or(url)
+        .to_string()
+}
+
+/// 把任意 GitHub 链接展开为「多个国内代理 + 原地址」的候选列表。
+/// 已经是代理地址、非 GitHub 地址、空地址都原样返回，防止二次代理。
+pub(crate) fn proxy_candidates(url: &str) -> Vec<String> {
+    let original = url.trim();
+    if original.is_empty() || !is_github_url(original) || already_proxied(original) {
+        return vec![original.to_string()];
+    }
+
+    let mut urls = Vec::with_capacity(GITHUB_PROXIES.len() + 1);
+    for prefix in GITHUB_PROXIES {
+        let candidate = format!("{prefix}{original}");
+        if !urls.contains(&candidate) {
+            urls.push(candidate);
+        }
+    }
+    if !urls.iter().any(|item| item == original) {
+        urls.push(original.to_string());
+    }
+    urls
+}
+
+fn unique_urls(urls: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    urls.into_iter().filter(|url| seen.insert(url.clone())).collect()
+}
+
 /// Mod 目录拉取结果：内容未变化时不重新解析、不重建列表。
 pub enum ModlinksFetch {
     Updated {
@@ -44,10 +105,14 @@ fn repo_sources(owner_repo: &str, path: &str) -> Vec<String> {
     ]
 }
 
-/// 更新检查专用源，固定读程序仓库的 version.json。
-fn update_sources(path: &str) -> Vec<String> {
-    let (owner, repo) = refs::load().update_owner_repo();
-    repo_sources(&format!("{owner}/{repo}"), path)
+/// 更新检查源：优先用 refs 里写死的 version.json 完整地址；
+/// 老版本 refs 没有这个字段时，再退回 repo + version_path 拼多源。
+fn update_sources(version_url: &str, path: &str, owner_repo: &str) -> Vec<String> {
+    let url = version_url.trim();
+    if !url.is_empty() {
+        return vec![url.to_string()];
+    }
+    repo_sources(owner_repo, path)
 }
 
 /// `refs.json` 自身的引导源固定写死，避免清单换仓库后找不到自己。
@@ -112,10 +177,15 @@ fn system_proxy() -> Option<String> {
     }
 }
 
-pub(crate) fn agent() -> ureq::Agent {
+/// XML / JSON 等元数据请求：失败要快，别让用户等。
+const METADATA_TIMEOUT: Duration = Duration::from_secs(15);
+/// 安装包动辄几十 MB，15 秒会在下载途中被掐断，报出误导性的 os error 10060。
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
+
+fn agent_builder(timeout: Duration) -> ureq::AgentBuilder {
     let mut builder = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(6))
-        .timeout(Duration::from_secs(15));
+        .timeout(timeout);
 
     // ureq 2 的 `native-tls` feature 只是允许你自带连接器，不会默认启用；
     // 不显式设置的话所有 https 都会报 "no TLS backend is configured"。
@@ -123,6 +193,11 @@ pub(crate) fn agent() -> ureq::Agent {
     if let Ok(connector) = native_tls::TlsConnector::builder().build() {
         builder = builder.tls_connector(std::sync::Arc::new(connector));
     }
+    builder
+}
+
+fn agent_with_proxy(timeout: Duration) -> ureq::Agent {
+    let mut builder = agent_builder(timeout);
     if let Some(proxy) = system_proxy() {
         if let Ok(proxy) = ureq::Proxy::new(&proxy) {
             builder = builder.proxy(proxy);
@@ -131,8 +206,56 @@ pub(crate) fn agent() -> ureq::Agent {
     builder.build()
 }
 
+/// 国内加速域名必须绕过系统代理：用户的 Clash/VPN 常把这些域名也送去境外节点，
+/// 结果就是 ghfast / gh-proxy / ghproxy 全部 os error 10060，而 curl 直连却是 206。
+fn bypass_system_proxy(url: &str) -> bool {
+    const DIRECT_HOSTS: &[&str] = &[
+        "ghfast.top",
+        "gh-proxy.com",
+        "ghproxy.net",
+        "mirror.ghproxy.com",
+        "raw.gitmirror.com",
+        "fastly.jsdelivr.net",
+        "gcore.jsdelivr.net",
+        "cdn.jsdelivr.net",
+    ];
+    let host = host_of(url).to_ascii_lowercase();
+    DIRECT_HOSTS.contains(&host.as_str())
+}
+
+/// 带系统代理的 agent，只留给最后的 GitHub 原链兜底使用。
+pub(crate) fn agent() -> ureq::Agent {
+    agent_with_proxy(METADATA_TIMEOUT)
+}
+
+fn agent_direct() -> ureq::Agent {
+    agent_builder(METADATA_TIMEOUT).build()
+}
+
+fn agent_for(url: &str) -> ureq::Agent {
+    if bypass_system_proxy(url) {
+        agent_direct()
+    } else {
+        agent()
+    }
+}
+
+fn download_agent_for(url: &str) -> ureq::Agent {
+    if bypass_system_proxy(url) {
+        agent_builder(DOWNLOAD_TIMEOUT).build()
+    } else {
+        agent_with_proxy(DOWNLOAD_TIMEOUT)
+    }
+}
+
 pub(crate) fn fetch(url: &str) -> Result<String, String> {
     let bytes = fetch_bytes(url)?;
+    Ok(String::from_utf8_lossy(&bytes).to_string())
+}
+
+/// 只访问一个地址，不展开代理候选。供已经展开过候选的并行拉取使用。
+fn fetch_once(url: &str) -> Result<String, String> {
+    let bytes = fetch_once_bytes_with_progress(url, &mut |_, _| {})?;
     Ok(String::from_utf8_lossy(&bytes).to_string())
 }
 
@@ -141,16 +264,36 @@ pub(crate) fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
     fetch_bytes_with_progress(url, &mut |_, _| {})
 }
 
-/// 带进度回调的字节下载。`total` 来自 Content-Length，读不到时用 0 表示未知。
+/// 带进度回调的字节下载：GitHub 地址自动走多个国内代理，全部失败才退到直连。
 pub(crate) fn fetch_bytes_with_progress(
     url: &str,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<Vec<u8>, String> {
-    let response = agent()
+    let mut errors = Vec::new();
+    for candidate in proxy_candidates(url) {
+        match fetch_once_bytes_with_progress(&candidate, progress) {
+            Ok(bytes) => return Ok(bytes),
+            Err(e) => errors.push(format!("{}: {e}", host_of(&candidate))),
+        }
+    }
+    Err(format!("所有下载源都失败（{}）", errors.join("；")))
+}
+
+/// 单次请求。`total` 来自 Content-Length，读不到时用 0 表示未知。
+fn fetch_once_bytes_with_progress(
+    url: &str,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<Vec<u8>, String> {
+    let response = download_agent_for(url)
         .get(url)
         .set("User-Agent", "KnightModder/0.1 (Rust)")
         .call()
         .map_err(|e| e.to_string())?;
+    // 代理偶尔会返回 200 的错误说明页；把它当成功会污染 sha 校验和安装包缓存。
+    let content_type = response.header("Content-Type").unwrap_or("").to_ascii_lowercase();
+    if is_github_url(url) && content_type.contains("text/html") {
+        return Err("代理返回了网页而不是文件内容".to_string());
+    }
     let total = response
         .header("Content-Length")
         .and_then(|v| v.parse::<u64>().ok())
@@ -179,8 +322,20 @@ enum ConditionalFetch {
 }
 
 /// 和 Python 版一样带上 `If-None-Match`，让服务端用 304 跳过整份 XML 下载。
+/// GitHub 源同样先走代理候选，避免国内网络直接卡在 raw.githubusercontent。
 fn fetch_bytes_conditional(url: &str, etag: Option<&str>) -> Result<ConditionalFetch, String> {
-    let mut request = agent()
+    let mut errors = Vec::new();
+    for candidate in proxy_candidates(url) {
+        match fetch_bytes_conditional_once(&candidate, etag) {
+            Ok(result) => return Ok(result),
+            Err(e) => errors.push(format!("{}: {e}", host_of(&candidate))),
+        }
+    }
+    Err(format!("所有源都失败了（{}）", errors.join("；")))
+}
+
+fn fetch_bytes_conditional_once(url: &str, etag: Option<&str>) -> Result<ConditionalFetch, String> {
+    let mut request = agent_for(url)
         .get(url)
         .set("User-Agent", "KnightModder/0.1 (Rust)");
     if let Some(tag) = etag {
@@ -191,6 +346,10 @@ fn fetch_bytes_conditional(url: &str, etag: Option<&str>) -> Result<ConditionalF
             // ureq 某些版本会把 304 当成功响应返回，别把空 body 当新内容去解析。
             if response.status() == 304 {
                 return Ok(ConditionalFetch::NotModified);
+            }
+            let content_type = response.header("Content-Type").unwrap_or("").to_ascii_lowercase();
+            if is_github_url(url) && content_type.contains("text/html") {
+                return Err("代理返回了网页而不是文件内容".to_string());
             }
             let new_etag = response.header("ETag").map(str::to_string);
             let mut bytes = Vec::new();
@@ -248,17 +407,13 @@ fn save_modlinks_etags(etags: &HashMap<String, String>) {
     }
 }
 
-/// 按给定源顺序拉取仓库文件。
+/// 按给定源顺序拉取仓库文件（GitHub 源先展开成代理候选，逐个去重）。
 fn fetch_repo_from(urls: Vec<String>) -> Result<(String, String), String> {
+    let expanded = unique_urls(urls.iter().flat_map(|url| proxy_candidates(url)).collect());
     let mut errors = Vec::new();
-    for url in urls {
-        let host = url
-            .split("//")
-            .nth(1)
-            .and_then(|s| s.split('/').next())
-            .unwrap_or(&url)
-            .to_string();
-        match fetch(&url) {
+    for url in expanded {
+        let host = host_of(&url);
+        match fetch_once(&url) {
             Ok(text) if !text.trim().is_empty() => return Ok((text, host)),
             Ok(_) => errors.push(format!("{host}: 内容为空")),
             Err(e) => errors.push(format!("{host}: {e}")),
@@ -272,20 +427,16 @@ pub(crate) fn fetch_bootstrap_repo(path: &str) -> Result<(String, String), Strin
     fetch_repo_from(bootstrap_sources(path))
 }
 
-/// 拉取在线 Mod 目录。
+/// 拉取在线 Mod 目录：所有候选（含 GitHub 代理）并行竞速，先成功先返回。
 pub fn fetch_urls(urls: &[String], timeout: Duration) -> Result<(String, String), String> {
+    let expanded = unique_urls(urls.iter().flat_map(|url| proxy_candidates(url)).collect());
     let (tx, rx) = mpsc::channel();
     let started = Instant::now();
-    for url in urls.iter().cloned() {
+    for url in expanded.iter().cloned() {
         let tx = tx.clone();
         std::thread::spawn(move || {
-            let host = url
-                .split("//")
-                .nth(1)
-                .and_then(|s| s.split('/').next())
-                .unwrap_or(&url)
-                .to_string();
-            let result = match fetch(&url) {
+            let host = host_of(&url);
+            let result = match fetch_once(&url) {
                 Ok(text) if !text.trim().is_empty() => Ok((text, url)),
                 Ok(_) => Err(format!("{host}: 内容为空")),
                 Err(e) => Err(format!("{host}: {e}")),
@@ -296,7 +447,7 @@ pub fn fetch_urls(urls: &[String], timeout: Duration) -> Result<(String, String)
     drop(tx);
 
     let mut errors = Vec::new();
-    for _ in 0..urls.len() {
+    for _ in 0..expanded.len() {
         let remaining = timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             break;
@@ -612,15 +763,27 @@ pub fn save_mod_activity(mods: &[OnlineMod]) {
 pub struct UpdateInfo {
     pub version: String,
     pub changelog: String,
+    /// 直链下载；为空时界面退回 release_page。
     pub link: String,
+    pub release_page: String,
 }
 
-/// 检查更新：读仓库里的 version.json。
+/// 检查更新：读 refs 指定的新项目 version.json；整条链路走国内代理。
 pub fn check_update() -> Result<UpdateInfo, String> {
-    let version_path = refs::load().update.version_path;
-    let (text, _) = fetch_repo_from(update_sources(&version_path))?;
+    let refs = refs::load();
+    let (owner, repo) = refs.update_owner_repo();
+    let owner_repo = format!("{owner}/{repo}");
+    let (text, _) = fetch_repo_from(update_sources(
+        &refs.update.version_url,
+        &refs.update.version_path,
+        &owner_repo,
+    ))?;
+    parse_version_json(&text)
+}
+
+fn parse_version_json(text: &str) -> Result<UpdateInfo, String> {
     let value: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| format!("version.json 解析失败：{e}"))?;
+        serde_json::from_str(text).map_err(|e| format!("version.json 解析失败：{e}"))?;
     let version = value
         .get("version")
         .and_then(|v| v.as_str())
@@ -629,6 +792,13 @@ pub fn check_update() -> Result<UpdateInfo, String> {
     if version.is_empty() {
         return Err("version.json 里没有 version 字段".to_string());
     }
+    let link = value
+        .get("download_url")
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| value.get("quark_link").and_then(|v| v.as_str()))
+        .unwrap_or_default()
+        .to_string();
     Ok(UpdateInfo {
         version,
         changelog: value
@@ -636,8 +806,9 @@ pub fn check_update() -> Result<UpdateInfo, String> {
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string(),
-        link: value
-            .get("quark_link")
+        link,
+        release_page: value
+            .get("release_page")
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string(),
@@ -760,6 +931,7 @@ pub fn parse_modlinks_with_translations(
             .map(str::to_string)
             .unwrap_or_else(|| nested_texts(&node, "Tags", "Tag").join("; "));
 
+        let (link, sha256) = download_link(&node);
         mods.push(OnlineMod {
             name,
             name_cn,
@@ -767,12 +939,12 @@ pub fn parse_modlinks_with_translations(
             desc_cn,
             desc_en: child_text(&node, "Description"),
             tags,
-            link: child_text(&node, "Link"),
+            link,
             repository: child_text(&node, "Repository"),
             dependencies: nested_texts(&node, "Dependencies", "Dependency"),
             integrations: nested_texts(&node, "Integrations", "Integration"),
-            sha256: link_sha256(&node),
-            // 新版目录只有单个直链，没有分享包挑文件的概念。
+            sha256,
+            // 新版目录是单直链按平台分列，没有分享包挑文件的概念。
             download_name: String::new(),
         });
     }
@@ -808,15 +980,72 @@ fn nested_texts(node: &roxmltree::Node<'_, '_>, parent: &str, child: &str) -> Ve
         .unwrap_or_default()
 }
 
-fn link_sha256(node: &roxmltree::Node<'_, '_>) -> String {
+fn child_element<'a, 'b>(
+    node: &roxmltree::Node<'a, 'b>,
+    tag: &str,
+) -> Option<roxmltree::Node<'a, 'b>> {
     node.children()
-        .find(|c| c.is_element() && c.tag_name().name().eq_ignore_ascii_case("Link"))
-        .and_then(|link| {
-            link.attributes()
-                .find(|a| a.name().eq_ignore_ascii_case("sha256"))
-        })
+        .find(|c| c.is_element() && c.tag_name().name().eq_ignore_ascii_case(tag))
+}
+
+fn element_text(node: &roxmltree::Node<'_, '_>) -> String {
+    node.text().unwrap_or("").trim().to_string()
+}
+
+fn sha256_attr(node: &roxmltree::Node<'_, '_>) -> String {
+    node.attributes()
+        .find(|a| a.name().eq_ignore_ascii_case("sha256"))
         .map(|a| a.value().trim().to_string())
         .unwrap_or_default()
+}
+
+fn preferred_platform_tags() -> &'static [&'static str] {
+    if cfg!(target_os = "windows") {
+        &["Windows", "Win"]
+    } else if cfg!(target_os = "macos") {
+        &["Mac", "MacOS", "OSX"]
+    } else if cfg!(target_os = "linux") {
+        &["Linux"]
+    } else {
+        &["Windows", "Win"]
+    }
+}
+
+/// 兼容两种目录格式：
+/// - 新格式 `<Links><Windows SHA256="...">链接</Windows>...</Links>`：按当前平台取；
+/// - 旧格式 `<Link SHA256="...">链接</Link>`：原样读取。
+/// 当前平台缺包时退到目录里第一个可用平台，避免整条 Mod 变成「没有下载链接」。
+fn download_link(node: &roxmltree::Node<'_, '_>) -> (String, String) {
+    if let Some(links) = child_element(node, "Links") {
+        for tag in preferred_platform_tags() {
+            if let Some(platform) = child_element(&links, tag) {
+                let link = element_text(&platform);
+                if !link.is_empty() {
+                    return (link, sha256_attr(&platform));
+                }
+            }
+        }
+        for tag in ["Windows", "Win", "Mac", "MacOS", "OSX", "Linux"] {
+            if let Some(platform) = child_element(&links, tag) {
+                let link = element_text(&platform);
+                if !link.is_empty() {
+                    return (link, sha256_attr(&platform));
+                }
+            }
+        }
+        for platform in links.children().filter(|c| c.is_element()) {
+            let link = element_text(&platform);
+            if !link.is_empty() {
+                return (link, sha256_attr(&platform));
+            }
+        }
+    }
+
+    let link = child_text(node, "Link");
+    let sha256 = child_element(node, "Link")
+        .map(|node| sha256_attr(&node))
+        .unwrap_or_default();
+    (link, sha256)
 }
 
 fn child_text(node: &roxmltree::Node<'_, '_>, tag: &str) -> String {
@@ -913,5 +1142,156 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn github_urls_expand_to_proxies_then_direct() {
+        let original = "https://github.com/o/r/releases/download/v1/Mod.zip";
+        let urls = proxy_candidates(original);
+        assert_eq!(urls.len(), GITHUB_PROXIES.len() + 1);
+        assert_eq!(
+            urls[0],
+            "https://gh-proxy.com/https://github.com/o/r/releases/download/v1/Mod.zip"
+        );
+        assert!(urls.iter().any(|url| url
+            == "https://ghfast.top/https://github.com/o/r/releases/download/v1/Mod.zip"));
+        assert_eq!(urls.last().unwrap(), original);
+    }
+
+    #[test]
+    fn api_and_raw_urls_are_proxied_without_double_proxying() {
+        for original in [
+            "https://api.github.com/repos/hk-modding/api/releases/latest",
+            "https://raw.githubusercontent.com/hk-modding/modlinks/main/ModLinks.xml",
+        ] {
+            let urls = proxy_candidates(original);
+            assert_eq!(urls.len(), GITHUB_PROXIES.len() + 1);
+            assert_eq!(proxy_candidates(&urls[0]), vec![urls[0].clone()]);
+        }
+    }
+
+    #[test]
+    fn non_github_urls_stay_unchanged() {
+        let original = "https://example.com/files/Mod.zip";
+        assert_eq!(proxy_candidates(original), vec![original.to_string()]);
+    }
+
+    #[test]
+    fn parses_links_block_for_current_platform() {
+        let xml = r#"<?xml version="1.0"?>
+<ModLinks>
+  <Manifest>
+    <Name>Pale Court</Name>
+    <Description>Challenge Hallownest's mightiest champions!</Description>
+    <Version>1.1.1.7</Version>
+    <Links>
+      <Linux SHA256="32328DA0903CDE25173DC4C885B068A1EBC91329506D63BE863A24EB35E72945"><![CDATA[https://github.com/PaleCourt/PaleCourt/releases/download/1.1.1.7/PaleCourt-Lin.zip]]></Linux>
+      <Mac SHA256="57B81A833E2EEA8C6D63AF50144A71D2F2A9FC97423F5CCDA4B513EC49F112E0"><![CDATA[https://github.com/PaleCourt/PaleCourt/releases/download/1.1.1.7/PaleCourt-Mac.zip]]></Mac>
+      <Windows SHA256="1646CE8DB5B16A49A04B7DF13D3B15BBCFD8034809EB8974A2455D6BA1ED1855"><![CDATA[https://github.com/PaleCourt/PaleCourt/releases/download/1.1.1.7/PaleCourt-Win.zip]]></Windows>
+    </Links>
+  </Manifest>
+</ModLinks>"#;
+        let mods = parse_modlinks(xml).unwrap();
+        let pale = mods.iter().find(|m| m.name == "Pale Court").unwrap();
+        let (expected_link, expected_sha) = if cfg!(target_os = "windows") {
+            (
+                "https://github.com/PaleCourt/PaleCourt/releases/download/1.1.1.7/PaleCourt-Win.zip",
+                "1646CE8DB5B16A49A04B7DF13D3B15BBCFD8034809EB8974A2455D6BA1ED1855",
+            )
+        } else if cfg!(target_os = "macos") {
+            (
+                "https://github.com/PaleCourt/PaleCourt/releases/download/1.1.1.7/PaleCourt-Mac.zip",
+                "57B81A833E2EEA8C6D63AF50144A71D2F2A9FC97423F5CCDA4B513EC49F112E0",
+            )
+        } else {
+            (
+                "https://github.com/PaleCourt/PaleCourt/releases/download/1.1.1.7/PaleCourt-Lin.zip",
+                "32328DA0903CDE25173DC4C885B068A1EBC91329506D63BE863A24EB35E72945",
+            )
+        };
+        assert_eq!(pale.link, expected_link);
+        assert_eq!(pale.sha256, expected_sha);
+    }
+
+    #[test]
+    fn links_block_falls_back_when_platform_package_is_missing() {
+        let xml = r#"<?xml version="1.0"?>
+<ModLinks>
+  <Manifest>
+    <Name>OnlyLinux</Name>
+    <Version>1.0.0.0</Version>
+    <Links>
+      <Linux SHA256="lin"><![CDATA[https://example.com/OnlyLinux-Lin.zip]]></Linux>
+    </Links>
+  </Manifest>
+</ModLinks>"#;
+        let mods = parse_modlinks(xml).unwrap();
+        assert_eq!(mods[0].link, "https://example.com/OnlyLinux-Lin.zip");
+        assert_eq!(mods[0].sha256, "lin");
+    }
+
+    #[test]
+    fn domestic_mirrors_bypass_system_proxy() {
+        for url in [
+            "https://ghfast.top/https://github.com/o/r/releases/download/v1/x.zip",
+            "https://gh-proxy.com/https://github.com/o/r/releases/download/v1/x.zip",
+            "https://ghproxy.net/https://raw.githubusercontent.com/o/r/main/x.md",
+            "https://mirror.ghproxy.com/https://github.com/o/r/releases/download/v1/x.zip",
+            "https://raw.gitmirror.com/o/r/main/x.md",
+            "https://fastly.jsdelivr.net/gh/o/r@main/x.md",
+        ] {
+            assert!(bypass_system_proxy(url), "should bypass: {url}");
+        }
+    }
+
+    #[test]
+    fn direct_github_keeps_system_proxy() {
+        assert!(!bypass_system_proxy(
+            "https://github.com/o/r/releases/download/v1/x.zip"
+        ));
+        assert!(!bypass_system_proxy(
+            "https://api.github.com/repos/hk-modding/api/releases/latest"
+        ));
+    }
+
+    #[test]
+    fn update_sources_prefers_explicit_version_url() {
+        let url = "https://raw.githubusercontent.com/mioshk/KnightModder-v2/main/version.json";
+        assert_eq!(
+            update_sources(url, "version.json", "mioshk/KnightModder-v2"),
+            vec![url.to_string()]
+        );
+    }
+
+    #[test]
+    fn update_sources_falls_back_to_repo_sources() {
+        let urls = update_sources("", "version.json", "mioshk/KnightModder-v2");
+        assert!(urls.iter().all(|url| url.contains("mioshk/KnightModder-v2")));
+        assert_eq!(
+            urls.first().unwrap(),
+            "https://ghproxy.net/https://raw.githubusercontent.com/mioshk/KnightModder-v2/refs/heads/main/version.json"
+        );
+    }
+
+    #[test]
+    fn parses_new_version_json() {
+        let body = r#"{
+            "version": "0.2.0",
+            "changelog": "新版本",
+            "download_url": "https://github.com/mioshk/KnightModder-v2/releases/latest/download/KnightModder.exe",
+            "release_page": "https://github.com/mioshk/KnightModder-v2/releases/latest"
+        }"#;
+        let info = parse_version_json(body).unwrap();
+        assert_eq!(info.version, "0.2.0");
+        assert_eq!(info.changelog, "新版本");
+        assert!(info.link.ends_with("KnightModder.exe"));
+        assert!(info.release_page.ends_with("/releases/latest"));
+
+        let legacy = r#"{"version":"0.1.0","quark_link":"https://pan.quark.cn/s/abc"}"#;
+        assert_eq!(
+            parse_version_json(legacy).unwrap().link,
+            "https://pan.quark.cn/s/abc"
+        );
+        assert!(parse_version_json(r#"{}"#).is_err());
     }
 }

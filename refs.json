@@ -25,7 +25,8 @@
     }
   },
   "update": {
-    "repo": "https://github.com/mioshk/KnightModder",
-    "version_path": "version.json"
+    "repo": "https://github.com/mioshk/KnightModder-v2",
+    "version_path": "version.json",
+    "version_url": "https://raw.githubusercontent.com/mioshk/KnightModder-v2/main/version.json"
   }
 }
