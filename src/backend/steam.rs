@@ -56,10 +56,10 @@ fn steam_libraries(root: &Path) -> Vec<PathBuf> {
     libraries
 }
 
-/// Steam 库里为 AppID 注册的官方安装目录。
-pub fn official_install_dir() -> Option<PathBuf> {
+/// 按 AppID 查官方安装目录（丝之歌 1030300 / 空洞骑士 367520）。
+pub fn official_install_dir_for(appid: &str) -> Option<PathBuf> {
     let root = steam_root()?;
-    let manifest_name = format!("appmanifest_{STEAM_APPID}.acf");
+    let manifest_name = format!("appmanifest_{appid}.acf");
     for library in steam_libraries(&root) {
         let manifest = library.join("steamapps").join(&manifest_name);
         let Ok(text) = std::fs::read_to_string(&manifest) else {
@@ -88,10 +88,22 @@ pub fn official_install_dir() -> Option<PathBuf> {
 
 /// 用户选的目录是否就是 Steam 官方的那个（决定走 steam:// 还是直启）。
 pub fn is_official_install(game_path: &str) -> bool {
-    let Some(official) = official_install_dir() else {
+    is_official_install_for(game_path, STEAM_APPID)
+}
+
+/// 指定 AppID 的官方安装判定，供丝之歌启动器复用。
+pub fn is_official_install_for(game_path: &str, appid: &str) -> bool {
+    let Some(official) = official_install_dir_for(appid) else {
         return false;
     };
     same_path(game_path, &official.to_string_lossy())
+}
+
+/// r2modman 在 Windows 上启动原版游戏时用的是 `Steam.exe -applaunch <appid> …`，
+/// 而不是 `steam://`（后者不方便传 Doorstop 参数）。这里给出 Steam.exe 路径。
+pub fn steam_executable() -> Option<PathBuf> {
+    let exe = steam_root()?.join("steam.exe");
+    exe.is_file().then_some(exe)
 }
 
 /// 自动检测：Steam 各库的 steamapps/common/Hollow Knight、GOG 注册表与常见位置。

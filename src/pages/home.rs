@@ -2,6 +2,7 @@ use gpui::{div, prelude::*, px, rgb, Context, FontWeight, IntoElement};
 
 use crate::app::AppRoot;
 use crate::backend::config;
+use crate::state::{Game, Mode};
 use crate::theme::*;
 use crate::widgets::*;
 
@@ -14,8 +15,13 @@ impl AppRoot {
         } else {
             self.state.game_path.clone()
         };
+        let exe_hint = if self.state.game == Some(Game::Silksong) {
+            "Silksong.exe"
+        } else {
+            "hollow_knight.exe"
+        };
         let version_line = if self.state.game_path.is_empty() {
-            "请选择游戏根目录（里面要有 hollow_knight.exe）".to_string()
+            format!("请选择游戏根目录（里面要有 {exe_hint}）")
         } else if version_ok {
             format!("校验通过 · {}", self.state.version.version)
         } else {
@@ -23,11 +29,10 @@ impl AppRoot {
         };
 
         let mod_count = self.state.local_mods.len();
-        let mode_name = self
-            .state
-            .mode
-            .map(|m| m.name())
-            .unwrap_or("Modding API");
+        let mode = self.state.mode.unwrap_or(Mode::ModdingApi);
+        let mode_name = mode.name();
+        let game_name = self.state.game.map(|g| g.name()).unwrap_or("空洞骑士");
+        let is_bepinex = mode == Mode::BepInEx;
         let downloads = self.state.settings.downloads.clone();
 
         let hero = card()
@@ -47,13 +52,15 @@ impl AppRoot {
                                             .text_size(px(FS_TITLE))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(TEXT))
-                                            .child("空洞骑士"),
+                                            .child(game_name),
                                     )
                                     .child(badge(mode_name, ACCENT_HOVER, ACCENT_SOFT))
-                                    .child(if version_ok {
-                                        badge("1.5.78", SUCCESS, SUCCESS_SOFT)
-                                    } else {
-                                        badge("版本不符", DANGER, DANGER_SOFT)
+                                    .when(!is_bepinex, |row| {
+                                        row.child(if version_ok {
+                                            badge("1.5.78", SUCCESS, SUCCESS_SOFT)
+                                        } else {
+                                            badge("版本不符", DANGER, DANGER_SOFT)
+                                        })
                                     }),
                             )
                     )

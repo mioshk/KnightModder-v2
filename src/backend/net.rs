@@ -240,11 +240,11 @@ fn agent_for(url: &str) -> ureq::Agent {
     }
 }
 
-fn download_agent_for(url: &str) -> ureq::Agent {
+fn download_agent_for_timeout(url: &str, timeout: Duration) -> ureq::Agent {
     if bypass_system_proxy(url) {
-        agent_builder(DOWNLOAD_TIMEOUT).build()
+        agent_builder(timeout).build()
     } else {
-        agent_with_proxy(DOWNLOAD_TIMEOUT)
+        agent_with_proxy(timeout)
     }
 }
 
@@ -264,6 +264,18 @@ pub(crate) fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
     fetch_bytes_with_progress(url, &mut |_, _| {})
 }
 
+/// 小文件（如 Mod 封面）用较短超时，避免一张坏图拖住整批预取。
+pub(crate) fn fetch_bytes_timeout(url: &str, timeout: Duration) -> Result<Vec<u8>, String> {
+    let mut errors = Vec::new();
+    for candidate in proxy_candidates(url) {
+        match fetch_once_bytes_with_timeout(&candidate, timeout, &mut |_, _| {}) {
+            Ok(bytes) => return Ok(bytes),
+            Err(e) => errors.push(format!("{}: {e}", host_of(&candidate))),
+        }
+    }
+    Err(format!("所有下载源都失败（{}）", errors.join("；")))
+}
+
 /// 带进度回调的字节下载：GitHub 地址自动走多个国内代理，全部失败才退到直连。
 pub(crate) fn fetch_bytes_with_progress(
     url: &str,
@@ -271,7 +283,7 @@ pub(crate) fn fetch_bytes_with_progress(
 ) -> Result<Vec<u8>, String> {
     let mut errors = Vec::new();
     for candidate in proxy_candidates(url) {
-        match fetch_once_bytes_with_progress(&candidate, progress) {
+        match fetch_once_bytes_with_timeout(&candidate, DOWNLOAD_TIMEOUT, progress) {
             Ok(bytes) => return Ok(bytes),
             Err(e) => errors.push(format!("{}: {e}", host_of(&candidate))),
         }
@@ -284,7 +296,15 @@ fn fetch_once_bytes_with_progress(
     url: &str,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<Vec<u8>, String> {
-    let response = download_agent_for(url)
+    fetch_once_bytes_with_timeout(url, DOWNLOAD_TIMEOUT, progress)
+}
+
+fn fetch_once_bytes_with_timeout(
+    url: &str,
+    timeout: Duration,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<Vec<u8>, String> {
+    let response = download_agent_for_timeout(url, timeout)
         .get(url)
         .set("User-Agent", "KnightModder/0.1 (Rust)")
         .call()

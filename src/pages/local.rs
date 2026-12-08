@@ -4,8 +4,8 @@
 //! 删除都放在这里，列表行只负责「选中」和「有更新时一键更新」。
 
 use gpui::{
-    div, prelude::*, px, rgb, Context, FontWeight, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent,
+    div, prelude::*, px, relative, rgb, Context, FontWeight, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent,
 };
 
 use crate::app::AppRoot;
@@ -15,7 +15,14 @@ use crate::theme::*;
 use crate::widgets::*;
 
 impl AppRoot {
-    pub(crate) fn local_view(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn local_view(
+        &mut self,
+        page_width: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        // 窄窗口改成上下两栏，宽窗口才并排；详情卡宽度按比例伸缩并设上下限。
+        let compact = page_width < 720.;
+        let pad = if compact { px(12.) } else { px(20.) };
         let has_path = !self.state.game_path.is_empty();
         let mods_dir = if has_path {
             paths::mods_dir(std::path::Path::new(&self.state.game_path))
@@ -279,14 +286,20 @@ impl AppRoot {
         let game_path = self.state.game_path.clone();
         // 窗口变矮时详情内容可能比卡片高，允许卡片内部滚动，避免底部按钮顶出边框。
         let mut detail = card()
-            .w(px(DETAIL_W))
-            .h_full()
+            .min_w(px(0.))
             .min_h(px(0.))
-            .flex_shrink_0()
             .id("local-detail")
             .overflow_y_scroll()
             .p(px(12.))
-            .gap(px(8.));
+            .gap(px(8.))
+            .when(!compact, |d| {
+                d.w(relative(0.34))
+                    .min_w(px(260.))
+                    .max_w(px(DETAIL_W))
+                    .h_full()
+                    .flex_shrink_0()
+            })
+            .when(compact, |d| d.w_full().flex_1());
 
         if let Some(item) = selected {
             let name = item.name.clone();
@@ -534,97 +547,122 @@ impl AppRoot {
             );
         }
 
+        let list_pane = col()
+            .flex_1()
+            .h_full()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .gap(px(10.))
+            .child(
+                card()
+                    .p(px(6.))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .min_h(px(0.))
+                    .id("local-list-scroll")
+                    .overflow_y_scroll()
+                    .track_scroll(&local_scroll)
+                    .child(rows),
+            )
+            .child(Scrollbar::new(
+                local_scroll,
+                self.local_scrollbar_drag.clone(),
+            ));
+
+        // 窄窗口把列表和详情改成上下两栏，避免把列表挤成一条缝。
+        let main = if compact {
+            col()
+                .gap(px(10.))
+                .flex_1()
+                .min_h(px(0.))
+                .child(list_pane)
+                .child(detail)
+        } else {
+            // 不能用 widgets::row()：它自带 items_center()，会把按内容高度的列表
+            // 垂直居中，从而盖住上面的搜索栏和下面的底栏。
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(LIST_GAP))
+                .flex_1()
+                .min_h(px(0.))
+                .child(list_pane)
+                .child(detail)
+        };
+
         let content = col()
             .gap(px(12.))
-            .p(px(20.))
+            .p(pad)
             .flex_1()
             .min_h(px(0.))
-                    .child(
-                        row()
-                            .gap(px(8.))
-                            .child(div().flex_1().child(self.local_search.clone()))
-                            .child(
-                                btn_icon("安装 Mod 文件", "download", Btn::Primary)
-                                    .id("btn-install-mod")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.pick_mod_files(cx);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                icon_button("refresh", TEXT_MUTED)
-                                    .id("btn-local-refresh")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.refresh_mods();
-                                        this.state.log_info(format!(
-                                            "已刷新：{} 个 Mod",
-                                            this.state.local_mods.len()
-                                        ));
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .gap(px(8.))
-                            .child(chips)
-                            .child(div().flex_1())
-                            .child(
-                                btn_icon(
-                                    format!("排序：{}  ▾", self.state.local_sort.label()),
-                                    "sliders",
-                                    Btn::Subtle,
-                                )
-                                .id("btn-local-sort")
-                                .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
-                                    let pos = event.position();
-                                    this.state.dropdown_origin = Some(gpui::point(
-                                        pos.x - px(88.),
-                                        pos.y + px(20.),
-                                    ));
-                                    this.state.local_sort_open = !this.state.local_sort_open;
-                                    this.state.online_sort_open = false;
-                                    this.state.online_tag_open = false;
-                                    cx.notify();
-                                })),
-                            ),
-                    )
+            .child(
+                row()
+                    .gap(px(8.))
+                    .flex_wrap()
+                    .items_center()
+                    .flex_shrink_0()
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(LIST_GAP))
                             .flex_1()
-                            .min_h(px(0.))
-                            .child(
-                                col()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .min_h(px(0.))
-                                    .gap(px(10.))
-                                    .child(
-                                        card()
-                                            .p(px(6.))
-                                            .flex_1()
-                                            .min_h(px(0.))
-                                            .id("local-list-scroll")
-                                            .overflow_y_scroll()
-                                            .track_scroll(&local_scroll)
-                                            .child(rows),
-                                    )
-                                    .child(Scrollbar::new(
-                                        local_scroll,
-                                        self.local_scrollbar_drag.clone(),
-                                    )),
-                            )
-                            .child(detail),
-                    );
+                            .min_w(px(180.))
+                            .child(self.local_search.clone()),
+                    )
+                    .child(
+                        btn_icon("安装 Mod 文件", "download", Btn::Primary)
+                            .id("btn-install-mod")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pick_mod_files(cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        icon_button("refresh", TEXT_MUTED)
+                            .id("btn-local-refresh")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.refresh_mods();
+                                this.state.log_info(format!(
+                                    "已刷新：{} 个 Mod",
+                                    this.state.local_mods.len()
+                                ));
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                row()
+                    .gap(px(8.))
+                    .flex_wrap()
+                    .items_center()
+                    .flex_shrink_0()
+                    .child(chips)
+                    .child(div().flex_1())
+                    .child(
+                        btn_icon(
+                            format!("排序：{}  ▾", self.state.local_sort.label()),
+                            "sliders",
+                            Btn::Subtle,
+                        )
+                        .id("btn-local-sort")
+                        .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                            let pos = event.position();
+                            this.state.dropdown_origin =
+                                Some(gpui::point(pos.x - px(88.), pos.y + px(20.)));
+                            this.state.local_sort_open = !this.state.local_sort_open;
+                            this.state.online_sort_open = false;
+                            this.state.online_tag_open = false;
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .child(main);
 
         let mut bottom_bar = row()
             .gap(px(8.))
+            .flex_wrap()
             .items_center()
-            .px(px(20.))
-            .py(px(10.))
+            .flex_shrink_0()
+            .px(pad)
+            .py(px(if compact { 8. } else { 10. }))
             .border_t_1()
             .border_color(rgb(BORDER));
         if self.state.local_selected.len() > 1 {

@@ -6,6 +6,8 @@ use crate::backend::paths::game_exe;
 use crate::backend::{steam, version};
 
 pub const STEAM_RUN_URL: &str = "steam://rungameid/367520";
+pub const SILKSONG_STEAM_APPID: &str = "1030300";
+pub const SILKSONG_STEAM_RUN_URL: &str = "steam://rungameid/1030300";
 
 /// 网页版 GitHub 镜像：用于界面「打开仓库 / 打开文档」，不影响程序化下载。
 const GITHUB_WEB_MIRROR: &str = "https://bgithub.xyz/";
@@ -39,6 +41,104 @@ pub fn launch(game_path: &str) -> Result<String, String> {
         .spawn()
         .map_err(|e| format!("启动游戏失败：{e}"))?;
     Ok("游戏已启动".to_string())
+}
+
+/// 丝之歌启动器。Mod 版沿用游戏根目录里已有的 BepInEx（winhttp.dll 自动注入）；
+/// 原版按 r2modman 的做法给游戏传一个 Doorstop 关闭参数，而不是删/改名 BepInEx 文件。
+///
+/// r2modman 的做法（BepInExGameInstructions + SteamGameRunner_Windows）：
+///   - modded: Steam.exe -applaunch <appid> --doorstop-enable true …
+///   - vanilla: Steam.exe -applaunch <appid> --doorstop-enable false
+/// 非 Steam 安装则直接给游戏 exe 传同样的参数（DirectGameRunner）。
+pub fn launch_silksong(game_path: &str, vanilla: bool) -> Result<String, String> {
+    let root = Path::new(game_path);
+    let exe = root.join("Hollow Knight Silksong.exe");
+    if !exe.is_file() {
+        return Err("未找到 Hollow Knight Silksong.exe，请确认游戏路径设置正确".to_string());
+    }
+    if silksong_running() {
+        return Err("检测到《丝之歌》已经在运行，无法重复启动。请先退出游戏。".to_string());
+    }
+
+    let args: Vec<&str> = if vanilla {
+        vec![doorstop_disable_arg(root), "false"]
+    } else {
+        Vec::new()
+    };
+
+    if steam::is_official_install_for(game_path, SILKSONG_STEAM_APPID) {
+        if !vanilla {
+            // Mod 版不需要额外参数：根目录的 winhttp.dll 会让 Doorstop 自动加载 BepInEx。
+            open_url(SILKSONG_STEAM_RUN_URL)?;
+            return Ok("已请求 Steam 启动《丝之歌》Mod 版".to_string());
+        }
+        // steam:// 不方便传启动参数，和 r2modman 一样直接调 Steam.exe -applaunch。
+        let steam = steam::steam_executable()
+            .ok_or_else(|| "找不到 steam.exe，无法向游戏传递原版启动参数".to_string())?;
+        std::process::Command::new(steam)
+            .arg("-applaunch")
+            .arg(SILKSONG_STEAM_APPID)
+            .args(&args)
+            .spawn()
+            .map_err(|e| format!("请求 Steam 启动原版游戏失败：{e}"))?;
+        return Ok("已请求 Steam 以原版模式启动《丝之歌》".to_string());
+    }
+
+    std::process::Command::new(&exe)
+        .current_dir(root)
+        .args(&args)
+        .spawn()
+        .map_err(|e| format!("启动游戏失败：{e}"))?;
+    if vanilla {
+        Ok("原版游戏已启动（BepInEx 已跳过）".to_string())
+    } else {
+        Ok("《丝之歌》Mod 版已启动".to_string())
+    }
+}
+
+/// Doorstop 3 用 `--doorstop-enable`，Doorstop 4 改名为 `--doorstop-enabled`。
+/// 丝之歌当前安装的是 4.x，传错名字原版按钮会失效，所以按版本文件选参数。
+fn doorstop_disable_arg(root: &Path) -> &'static str {
+    let version = [".doorstop_version", "doorstop_version"]
+        .iter()
+        .find_map(|name| std::fs::read_to_string(root.join(name)).ok())
+        .unwrap_or_default();
+    doorstop_disable_arg_for(&version)
+}
+
+fn doorstop_disable_arg_for(version: &str) -> &'static str {
+    let major: u32 = version
+        .trim()
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .parse()
+        .unwrap_or(3);
+    if major >= 4 {
+        "--doorstop-enabled"
+    } else {
+        "--doorstop-enable"
+    }
+}
+
+/// 丝之歌 Unity 单实例锁：和空洞骑士用同一个约定，只是产品名不同。
+pub fn silksong_running() -> bool {
+    const PRODUCTS: [&str; 4] = [
+        "Hollow Knight Silksong",
+        "HollowKnightSilksong",
+        "Hollow_Knight_Silksong",
+        "hollowknightsilksong",
+    ];
+    const COMPANIES: [&str; 4] = ["Team Cherry", "TeamCherry", "Team_Cherry", "teamcherry"];
+    for product in PRODUCTS {
+        for company in COMPANIES {
+            let name = format!("Local\\Unity_{product}_{company}");
+            if mutex_exists(&name) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// 用资源管理器打开目录 / 用默认程序打开文件。
@@ -157,7 +257,7 @@ mod win {
 
 #[cfg(test)]
 mod tests {
-    use super::{browser_url, GITHUB_WEB_MIRROR};
+    use super::{browser_url, doorstop_disable_arg_for, GITHUB_WEB_MIRROR};
 
     #[test]
     fn github_pages_open_through_mirror() {
@@ -174,5 +274,12 @@ mod tests {
             browser_url("https://example.com/download"),
             "https://example.com/download"
         );
+    }
+
+    #[test]
+    fn doorstop_disable_flag_follows_installed_version() {
+        assert_eq!(doorstop_disable_arg_for("4.4.1"), "--doorstop-enabled");
+        assert_eq!(doorstop_disable_arg_for("3.3.0"), "--doorstop-enable");
+        assert_eq!(doorstop_disable_arg_for(""), "--doorstop-enable");
     }
 }

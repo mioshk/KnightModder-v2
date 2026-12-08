@@ -3,7 +3,7 @@
 //! 这里不做任何 IO 之外的逻辑判断（版本门禁在 backend::version、安装/还原在
 //! backend::api），只负责持有数据、写日志、弹提示。
 
-use crate::backend::{api, config, mods, net, online_install, version};
+use crate::backend::{api, config, mods, net, online_install, thunderstore, version};
 use crate::backend::{MsgLevel, Msg};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -20,6 +20,7 @@ impl Game {
         }
     }
 
+    #[allow(dead_code)]
     pub fn short(self) -> &'static str {
         match self {
             Game::Hollow => "HK",
@@ -38,8 +39,6 @@ impl Game {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
     ModdingApi,
-    /// 界面上标「适配中」，还没有实现，留着占位。
-    #[allow(dead_code)]
     BepInEx,
 }
 
@@ -135,6 +134,51 @@ impl OnlineSort {
     }
 }
 
+/// Thunderstore Cyberstorm 社区列表实际接受的排序方式。
+/// `trending` / `new-and-trending` 虽出现在文档中，但该接口会返回 400，不能提供。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SilkOrdering {
+    LastUpdated,
+    MostDownloaded,
+    Newest,
+    TopRated,
+}
+
+impl Default for SilkOrdering {
+    fn default() -> Self {
+        Self::LastUpdated
+    }
+}
+
+impl SilkOrdering {
+    pub const ALL: [(Self, &'static str); 4] = [
+        (Self::LastUpdated, "最近更新"),
+        (Self::MostDownloaded, "下载最多"),
+        (Self::Newest, "最新发布"),
+        (Self::TopRated, "评分最高"),
+    ];
+
+    pub fn label(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|(value, _)| *value == self)
+            .map(|(_, label)| *label)
+            .unwrap_or("最近更新")
+    }
+}
+
+/// 列表结果里不带 section 字段；Thunderstore 的 Modpacks 分区等价于 Modpacks 分类。
+const MODPACKS_SECTION_UUID: &str = "01990e7b-a39b-3809-2285-98b03b90cf08";
+const MODPACKS_CATEGORY_ID: u32 = 1613;
+
+/// 在线模组列表的展示方式：紧凑列表或 Thunderstore 风格卡片网格。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SilkViewMode {
+    #[default]
+    List,
+    Cards,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LogLevel {
     Info,
@@ -166,8 +210,215 @@ pub struct OnlineState {
 }
 
 pub struct SettingsState {
+    /// 空洞骑士下载缓存目录
     pub downloads: String,
+    /// 丝之歌下载缓存目录（与空洞骑士分开）
+    pub silk_downloads: String,
     pub quark_logged_in: bool,
+}
+
+/// 丝之歌 BepInEx 页面状态：在线包来自 Thunderstore，安装记录在 BepInEx/plugins。
+#[derive(Default)]
+pub struct SilkState {
+    pub mods: Vec<thunderstore::ThunderMod>,
+    pub installed: Vec<thunderstore::InstalledRecord>,
+    pub total: usize,
+    pub query: String,
+    /// 在线列表展示方式：列表 / Thunderstore 风格卡片。
+    pub view_mode: SilkViewMode,
+    /// 服务端排序与筛选条件，搜索走 Thunderstore `q` 参数而不是本地过滤。
+    pub ordering: SilkOrdering,
+    pub included_categories: Vec<u32>,
+    pub excluded_categories: Vec<u32>,
+    pub section: String,
+    pub deprecated: bool,
+    pub nsfw: bool,
+    /// 社区可用分类与预设分区，来自 Cyberstorm filters 接口。
+    pub filters: thunderstore::ThunderFilters,
+    /// `namespace-name`，Thunderstore 包的唯一键
+    pub selected: Option<String>,
+    /// 本地模组页当前查看详情的包（最后点击项）
+    pub installed_selected: Option<String>,
+    /// 本地模组页多选集合（Ctrl / Shift / 拖拽），与空洞骑士的 local_selected 对齐
+    pub local_selected: Vec<String>,
+    pub local_anchor: Option<usize>,
+    pub local_dragging: bool,
+    /// 本地模组页搜索词（只过滤已安装插件，不影响在线列表）
+    pub local_query: String,
+    /// 本地模组页状态筛选（与空洞骑士一致）：0 全部 / 1 已启用 / 2 已停用
+    pub local_kind: u8,
+    /// 选中包的详情（含 README 原文）
+    pub detail: Option<thunderstore::ThunderMod>,
+    pub loading: bool,
+    pub detail_loading: bool,
+    pub installing: Option<String>,
+    pub stage: String,
+    pub progress: Option<(u64, u64)>,
+    pub error: String,
+}
+
+impl SilkState {
+    /// 本地模组页过滤：搜索词同时匹配包名 / 命名空间 / 唯一键；
+    /// 第二行筛选与空洞骑士一致：全部 / 已启用 / 已停用。
+    pub fn filtered_installed(&self) -> Vec<&thunderstore::InstalledRecord> {
+        let q = self.local_query.trim().to_ascii_lowercase();
+        self.installed
+            .iter()
+            .filter(|record| match self.local_kind {
+                1 => record.enabled,
+                2 => !record.enabled,
+                _ => true,
+            })
+            .filter(|record| {
+                if q.is_empty() {
+                    return true;
+                }
+                record.name.to_ascii_lowercase().contains(&q)
+                    || record.namespace.to_ascii_lowercase().contains(&q)
+                    || record.key.to_ascii_lowercase().contains(&q)
+            })
+            .collect()
+    }
+
+    /// 自动详情的目标：沿用仍存在的选中项，否则取当前列表第一项。
+    pub fn auto_detail_key(&self) -> Option<String> {
+        if let Some(key) = &self.selected {
+            if self.mods.iter().any(|m| m.key() == key.as_str()) {
+                return Some(key.clone());
+            }
+        }
+        self.mods.first().map(|m| m.key())
+    }
+
+    /// 是否需要自动补详情：列表已就绪，但详情既没显示也没在拉。
+    pub fn should_auto_load_detail(&self) -> bool {
+        self.detail.is_none() && !self.detail_loading && self.auto_detail_key().is_some()
+    }
+
+    /// 封面预取顺序：当前排序/筛选下能看到的包优先，其余包随后补齐。
+    /// 旧实现直接取 `mods` 数组前 160 项，和界面排序无关，导致列表上半部分
+    /// 永远显示占位图，只有点进详情才加载那一张。
+    pub fn icon_urls(&self, limit: usize) -> Vec<String> {
+        use std::collections::HashSet;
+
+        let mut seen = HashSet::new();
+        let mut urls = Vec::new();
+        let mut push = |url: &str| {
+            if !url.is_empty() && seen.insert(url.to_string()) {
+                urls.push(url.to_string());
+            }
+        };
+        for m in self.filtered() {
+            push(&m.icon_url);
+        }
+        for m in self.mods.iter().take(limit) {
+            push(&m.icon_url);
+        }
+        urls
+    }
+
+    /// 全量列表只联网拉一次；搜索、排序、分类/分区筛选都在这份数据上即时完成。
+    pub fn filtered(&self) -> Vec<&thunderstore::ThunderMod> {
+        let query = self.query.trim().to_ascii_lowercase();
+        let section_modpacks = if self.section.is_empty() {
+            None
+        } else {
+            Some(self.section_is_modpacks())
+        };
+
+        let mut mods: Vec<_> = self
+            .mods
+            .iter()
+            .filter(|m| {
+                if !query.is_empty() && !self.matches_query(m, &query) {
+                    return false;
+                }
+                if !self.included_categories.is_empty()
+                    && !self
+                        .included_categories
+                        .iter()
+                        .any(|id| self.has_category(m, *id))
+                {
+                    return false;
+                }
+                if self
+                    .excluded_categories
+                    .iter()
+                    .any(|id| self.has_category(m, *id))
+                {
+                    return false;
+                }
+                if !self.deprecated && m.is_deprecated {
+                    return false;
+                }
+                if !self.nsfw && m.nsfw {
+                    return false;
+                }
+                if let Some(modpacks) = section_modpacks {
+                    if self.has_category(m, MODPACKS_CATEGORY_ID) != modpacks {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        // 与 Thunderstore 一致：置顶包始终在最前，其余按所选字段倒序。
+        mods.sort_by(|a, b| {
+            b.is_pinned
+                .cmp(&a.is_pinned)
+                .then_with(|| match self.ordering {
+                    SilkOrdering::LastUpdated => b.updated.cmp(&a.updated),
+                    SilkOrdering::MostDownloaded => b.download_count.cmp(&a.download_count),
+                    SilkOrdering::Newest => b.created.cmp(&a.created),
+                    SilkOrdering::TopRated => b.rating_count.cmp(&a.rating_count),
+                })
+                .then_with(|| a.namespace.cmp(&b.namespace).then_with(|| a.name.cmp(&b.name)))
+        });
+        mods
+    }
+
+    fn matches_query(&self, m: &thunderstore::ThunderMod, query: &str) -> bool {
+        m.name.to_ascii_lowercase().contains(query)
+            || m.namespace.to_ascii_lowercase().contains(query)
+            || m.description.to_ascii_lowercase().contains(query)
+            || m.categories
+                .iter()
+                .any(|c| c.to_ascii_lowercase().contains(query))
+    }
+
+    /// 新数据有分类 ID；旧缓存只有分类名，这里按 metadata 再做一次名称兜底。
+    fn has_category(&self, m: &thunderstore::ThunderMod, id: u32) -> bool {
+        if m.category_ids.contains(&id) {
+            return true;
+        }
+        self.filters
+            .categories
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| {
+                m.categories
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&c.name))
+            })
+            .unwrap_or_else(|| {
+                id == MODPACKS_CATEGORY_ID
+                    && m.categories
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case("Modpacks"))
+            })
+    }
+
+    fn section_is_modpacks(&self) -> bool {
+        self.filters
+            .sections
+            .iter()
+            .find(|s| s.uuid == self.section)
+            .map(|s| {
+                s.slug.eq_ignore_ascii_case("modpacks") || s.name.eq_ignore_ascii_case("modpacks")
+            })
+            .unwrap_or_else(|| self.section == MODPACKS_SECTION_UUID)
+    }
 }
 
 /// 弹窗上按钮要做的事。用枚举而不是闭包，状态才好存、好比较。
@@ -175,6 +426,7 @@ pub enum DialogAction {
     Dismiss,
     DeleteMod(String),
     DeleteMods(Vec<String>),
+    UninstallSilkMods(Vec<String>),
     Logout,
     ShowQr(String),
     /// 检查更新进行中；结果回来时按 id 原地替换，用户提前关闭则不复活。
@@ -226,7 +478,10 @@ pub struct AppState {
     pub game: Option<Game>,
     pub mode: Option<Mode>,
     pub page: Page,
+    /// 《空洞骑士》目录：版本校验 / Modding API / 本地 Mod 都走这里。
     pub game_path: String,
+    /// 《丝之歌》目录：BepInEx / Thunderstore 专属，和空洞骑士互不覆盖。
+    pub silksong_game_path: String,
     pub version: version::Check,
     pub api_enabled: bool,
     /// 本次安装是否真的在下载（本地已有包时安装不显示下载状态）
@@ -249,11 +504,14 @@ pub struct AppState {
     pub online_sort_open: bool,
     pub online_tag: Option<String>,
     pub online_tag_open: bool,
+    pub silk_sort_open: bool,
+    pub silk_filter_open: bool,
     pub account_open: bool,
     /// 下拉菜单在窗口中的落点（点击触发按钮时记录）
     pub dropdown_origin: Option<gpui::Point<gpui::Pixels>>,
     pub online_activity: std::collections::HashMap<String, net::ModActivity>,
     pub online: OnlineState,
+    pub silk: SilkState,
     pub settings: SettingsState,
     pub log: Vec<LogLine>,
     /// 底部日志坞是否展开（所有页面共用）
@@ -292,15 +550,18 @@ impl AppState {
 
     pub fn load() -> Self {
         let game_path = config::game_path();
+        let silksong_game_path = config::silksong_game_path();
         let version = version::check(&game_path);
         let api_enabled = api::is_enabled(&game_path);
         let local_mods = mods::scan(&game_path);
+        let silk_installed = thunderstore::load_installed(&silksong_game_path);
 
         let mut state = Self {
             game: None,
             mode: None,
             page: Page::Home,
             game_path,
+            silksong_game_path,
             version,
             api_enabled,
             api_downloading: false,
@@ -319,6 +580,8 @@ impl AppState {
             online_sort_open: false,
             online_tag: None,
             online_tag_open: false,
+            silk_sort_open: false,
+            silk_filter_open: false,
             account_open: false,
             dropdown_origin: None,
             online_activity: net::load_mod_activity(),
@@ -330,8 +593,21 @@ impl AppState {
                 }
                 online
             },
+            silk: {
+                let cached = thunderstore::load_cache();
+                let count = cached.len();
+                let meta = thunderstore::load_cache_meta();
+                SilkState {
+                    mods: cached,
+                    total: meta.total.max(count),
+                    filters: thunderstore::load_filters_cache(),
+                    installed: silk_installed,
+                    ..Default::default()
+                }
+            },
             settings: SettingsState {
                 downloads: config::download_dir().to_string_lossy().to_string(),
+                silk_downloads: config::silksong_download_dir().to_string_lossy().to_string(),
                 quark_logged_in: config::quark_logged_in(),
             },
             log: Vec::new(),
@@ -350,13 +626,18 @@ impl AppState {
             local_dragging: false,
         };
 
-        // 开发期预览开关：KM_UI_PREVIEW=home|local|online
+        // 开发期预览开关：KM_UI_PREVIEW=home|local|online|silk
         if let Ok(page) = std::env::var("KM_UI_PREVIEW") {
-            state.game = Some(Game::Hollow);
-            state.mode = Some(Mode::ModdingApi);
+            state.game = if page == "silk" {
+                Some(Game::Silksong)
+            } else {
+                Some(Game::Hollow)
+            };
+            state.mode = Some(if page == "silk" { Mode::BepInEx } else { Mode::ModdingApi });
             state.page = match page.as_str() {
                 "local" => Page::Local,
                 "online" => Page::Online,
+                "silk" => Page::Online,
                 _ => Page::Home,
             };
         }
@@ -402,13 +683,34 @@ impl AppState {
         self.log(level, msg.text);
     }
 
-    /// 重新读路径 → 校验版本 → 查 API 状态 → 扫 Mod 列表。
+    /// 重新读两份路径；空洞骑士要校验版本 / API / 本地 Mod，
+    /// 丝之歌只刷新 BepInEx 安装记录，不碰 1.5.78 校验。
     pub fn refresh(&mut self) {
         self.game_path = config::game_path();
+        self.silksong_game_path = config::silksong_game_path();
+        if self.is_silksong() {
+            self.refresh_silk_installed();
+            return;
+        }
         self.version = version::check(&self.game_path);
         let api_enabled = api::is_enabled(&self.game_path);
         self.set_api_enabled(api_enabled);
         self.refresh_mods();
+    }
+
+    pub fn refresh_silk_installed(&mut self) {
+        self.silk.installed = thunderstore::load_installed(&self.silksong_game_path);
+        if self
+            .silk
+            .installed_selected
+            .as_ref()
+            .map_or(false, |key| !self.silk.installed.iter().any(|r| &r.key == key))
+        {
+            self.silk.installed_selected = None;
+        }
+        self.silk
+            .local_selected
+            .retain(|key| self.silk.installed.iter().any(|record| &record.key == key));
     }
 
     pub fn refresh_mods(&mut self) {
@@ -439,21 +741,39 @@ impl AppState {
         self.local_mods.iter().find(|m| &m.name == name)
     }
 
-    /// 设置游戏路径并落盘（空路径只清空，不写盘）。
+    /// 当前正在管理的游戏对应的目录。
+    pub fn current_game_path(&self) -> &str {
+        if self.is_silksong() {
+            &self.silksong_game_path
+        } else {
+            &self.game_path
+        }
+    }
+
+    /// 路径选择框写回当前游戏的目录，不覆盖另一款游戏。
+    pub fn set_current_game_path(&mut self, path: &str) {
+        if self.is_silksong() {
+            self.set_silksong_game_path(path);
+        } else {
+            self.set_game_path(path);
+        }
+    }
+
+    /// 设置《空洞骑士》目录并落盘（空路径只清空，不写盘）。
     pub fn set_game_path(&mut self, path: &str) {
         let normalized = crate::backend::paths::normalize(path);
         if let Err(e) = config::set_game_path(&normalized) {
             self.log_error(e);
             return;
         }
-        self.game_path = normalized.clone();
+        self.game_path = normalized;
         self.version = version::check(&self.game_path);
         let api_enabled = api::is_enabled(&self.game_path);
         self.set_api_enabled(api_enabled);
         self.refresh_mods();
         if self.version.ok {
             self.log_success(format!(
-                "游戏路径已更新 · v{} · {} 个 Mod",
+                "空洞骑士路径已更新 · v{} · {} 个 Mod",
                 self.version.version,
                 self.local_mods.len()
             ));
@@ -462,17 +782,39 @@ impl AppState {
         }
     }
 
+    /// 设置《丝之歌》目录并落盘；不经过 1.5.78 指纹校验。
+    pub fn set_silksong_game_path(&mut self, path: &str) {
+        let normalized = crate::backend::paths::normalize(path);
+        if let Err(e) = config::set_silksong_game_path(&normalized) {
+            self.log_error(e);
+            return;
+        }
+        self.silksong_game_path = normalized;
+        self.refresh_silk_installed();
+        self.log_success(format!(
+            "丝之歌路径已更新 · BepInEx · {} 个插件",
+            self.silk.installed.len()
+        ));
+    }
+
     pub fn enter(&mut self, game: Game, mode: Mode) {
         self.game = Some(game);
         self.mode = Some(mode);
+        // 两种模式统一从首页进入，页签结构保持一致。
         self.page = Page::Home;
+        // 不要重建 SilkState：在线缓存 / 筛选 / 详情在切换页面、来回进出游戏时都要保留。
         self.refresh();
         self.log_info(format!("进入 {} · {}", game.name(), mode.name()));
-        if self.game_path.is_empty() {
-            self.log_warning("尚未选择游戏路径");
-        } else if !self.version.ok {
+        if self.current_game_path().is_empty() {
+            self.log_warning("尚未选择该游戏的目录");
+        } else if game != Game::Silksong && !self.version.ok {
             self.log_error(version::FAIL_LOG);
         }
+    }
+
+    /// 当前是否是丝之歌 BepInEx 模式（界面与 Modding API 共用页签，数据不同）。
+    pub fn is_silksong(&self) -> bool {
+        self.game == Some(Game::Silksong) && self.mode == Some(Mode::BepInEx)
     }
 
     pub fn back_to_select(&mut self) {
@@ -485,6 +827,8 @@ impl AppState {
         self.local_sort_open = false;
         self.online_sort_open = false;
         self.online_tag_open = false;
+        self.silk_sort_open = false;
+        self.silk_filter_open = false;
         self.account_open = false;
         self.dropdown_origin = None;
     }
@@ -601,6 +945,17 @@ impl AppState {
             .iter()
             .find(|m| name_key(&m.name) == key)
             .map(|m| m.version.clone())
+    }
+
+    /// 丝之歌在线页的“已安装”判定：安装记录 key 就是 `namespace-name`。
+    /// 用不区分大小写的完整 key 匹配，避免同名 Mod 或只比名字造成误判。
+    pub fn silk_installed_version(&self, key: &str) -> Option<String> {
+        let target = key.trim().to_ascii_lowercase();
+        self.silk
+            .installed
+            .iter()
+            .find(|record| record.key.trim().eq_ignore_ascii_case(&target))
+            .map(|record| record.version.clone())
     }
 
     /// 安装时写入 metadata 的安装包哈希。更新判定优先看它：
@@ -849,7 +1204,11 @@ pub fn version_transition(local_version: &str, update: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{update_version_for, version_gt, version_transition, AppState, DialogAction};
+    use super::{
+        update_version_for, version_gt, version_transition, AppState, DialogAction, Game, Mode,
+        SilkOrdering, SilkState, MODPACKS_SECTION_UUID,
+    };
+    use crate::backend::thunderstore::{InstalledRecord, ThunderMod};
 
     #[test]
     fn version_compare_is_numeric_per_segment() {
@@ -861,6 +1220,34 @@ mod tests {
         assert!(version_gt("v2.0.1", "2.0.0"));
         assert!(version_gt("1.0", ""));
         assert!(!version_gt("", "1.0"));
+    }
+
+    #[test]
+    fn current_game_path_is_selected_per_game() {
+        let mut state = AppState::load();
+        state.game_path = r"C:\Games\Hollow".to_string();
+        state.silksong_game_path = r"D:\Games\Silksong".to_string();
+
+        state.game = Some(Game::Hollow);
+        state.mode = Some(Mode::ModdingApi);
+        assert_eq!(state.current_game_path(), r"C:\Games\Hollow");
+
+        state.game = Some(Game::Silksong);
+        state.mode = Some(Mode::BepInEx);
+        assert_eq!(state.current_game_path(), r"D:\Games\Silksong");
+    }
+
+    #[test]
+    fn entering_silksong_preserves_cached_online_filters() {
+        let mut state = AppState::load();
+        let before = state.silk.mods.len();
+        state.silk.mods.push(silk_test_mod("cached-mod", |_| {}));
+        let with_probe = state.silk.mods.len();
+        state.silk.query = "cached".to_string();
+        state.enter(Game::Silksong, Mode::BepInEx);
+        assert_eq!(state.silk.mods.len(), with_probe);
+        assert!(state.silk.mods.len() > before);
+        assert_eq!(state.silk.query, "cached");
     }
 
     #[test]
@@ -916,11 +1303,11 @@ mod tests {
         assert!(matches!(dialog.action, DialogAction::CheckUpdate));
         assert_eq!(dialog.body, "正在检查更新…");
 
-        state.finish_update_check_info(id, "检查更新", "当前已是最新版本 v2.0.0。");
+        state.finish_update_check_info(id, "检查更新", "当前已是最新版本 v2.1.0。");
         assert!(!state.is_update_dialog(id));
         let dialog = state.dialog.as_ref().unwrap();
         assert_eq!(dialog.id, id);
-        assert_eq!(dialog.body, "当前已是最新版本 v2.0.0。");
+        assert_eq!(dialog.body, "当前已是最新版本 v2.1.0。");
         assert!(matches!(dialog.action, DialogAction::Dismiss));
     }
 
@@ -931,5 +1318,203 @@ mod tests {
         state.dialog = None;
         state.finish_update_check_error(id, "检查更新失败：测试");
         assert!(state.dialog.is_none());
+    }
+
+    #[test]
+    fn silk_detail_auto_loads_first_mod_without_click() {
+        let mut state = SilkState::default();
+        assert!(!state.should_auto_load_detail());
+
+        state.mods = vec![silk_test_mod("Alpha", |_| {})];
+        assert_eq!(state.auto_detail_key().as_deref(), Some("ns-Alpha"));
+        assert!(state.should_auto_load_detail());
+
+        state.detail_loading = true;
+        assert!(!state.should_auto_load_detail());
+        state.detail_loading = false;
+
+        state.detail = Some(silk_test_mod("Alpha", |_| {}));
+        assert!(!state.should_auto_load_detail());
+        state.detail = None;
+
+        // 旧选中项已不在列表里时，退回第一项，不能停在“选中但没有详情”。
+        state.selected = Some("ns-Gone".into());
+        assert_eq!(state.auto_detail_key().as_deref(), Some("ns-Alpha"));
+        assert!(state.should_auto_load_detail());
+    }
+
+    #[test]
+    fn silk_icon_urls_follow_filtered_order_not_raw_prefix() {
+        let mut state = SilkState::default();
+        state.ordering = SilkOrdering::MostDownloaded;
+        let mut mods: Vec<_> = (0..200)
+            .map(|i| silk_test_mod(&format!("Mod{i:03}"), |_| {}))
+            .collect();
+        mods[0] = silk_test_mod("ZzzLast", |_| {});
+        mods[199] = silk_test_mod("AaaFirst", |m| {
+            m.icon_url = "https://cdn/AaaFirst.png".into();
+        });
+        state.mods = mods;
+
+        let urls = state.icon_urls(160);
+        assert!(
+            urls.iter().any(|u| u == "https://cdn/AaaFirst.png"),
+            "当前排序下第一项必须被预取，不能只取原始数组前 160 项"
+        );
+    }
+
+    #[test]
+    fn silk_icon_urls_prefetch_all_when_limit_unbounded() {
+        let mut state = SilkState::default();
+        state.mods = (0..200)
+            .map(|i| {
+                silk_test_mod(&format!("Mod{i:03}"), |m| {
+                    m.icon_url = format!("https://cdn/{i}.png");
+                })
+            })
+            .collect();
+        assert_eq!(state.icon_urls(usize::MAX).len(), 200);
+    }
+
+    fn silk_test_mod(name: &str, overrides: impl FnOnce(&mut ThunderMod)) -> ThunderMod {
+        let mut m = ThunderMod {
+            namespace: "ns".into(),
+            name: name.into(),
+            description: "普通模组".into(),
+            ..Default::default()
+        };
+        overrides(&mut m);
+        m
+    }
+
+    #[test]
+    fn silk_search_runs_over_loaded_mods_without_network() {
+        let mut state = SilkState::default();
+        state.mods = vec![
+            silk_test_mod("Alpha", |m| m.description = "增加背包格子".into()),
+            silk_test_mod("Beta", |m| m.description = "其他功能".into()),
+        ];
+        state.query = "背包".into();
+        let found = state.filtered();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "Alpha");
+    }
+
+    #[test]
+    fn silk_local_filters_and_sort_match_thunderstore_rules() {
+        let mut state = SilkState::default();
+        state.mods = vec![
+            silk_test_mod("Pinned", |m| {
+                m.is_pinned = true;
+                m.download_count = 1;
+            }),
+            silk_test_mod("Popular", |m| {
+                m.download_count = 999;
+                m.category_ids = vec![1683];
+            }),
+            silk_test_mod("Modpack", |m| m.category_ids = vec![1613]),
+            silk_test_mod("Old", |m| m.is_deprecated = true),
+            silk_test_mod("Adult", |m| m.nsfw = true),
+        ];
+        state.ordering = SilkOrdering::MostDownloaded;
+        state.deprecated = true;
+        state.nsfw = true;
+
+        let names: Vec<_> = state.filtered().iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["Pinned", "Popular", "Adult", "Modpack", "Old"]);
+
+        state.included_categories = vec![1683];
+        assert_eq!(state.filtered().len(), 1);
+        state.included_categories.clear();
+        state.excluded_categories = vec![1683];
+        assert!(!state.filtered().iter().any(|m| m.name == "Popular"));
+        state.excluded_categories.clear();
+
+        state.section = MODPACKS_SECTION_UUID.into();
+        assert_eq!(state.filtered().len(), 1);
+        assert_eq!(state.filtered()[0].name, "Modpack");
+        state.section.clear();
+
+        state.deprecated = false;
+        assert!(!state.filtered().iter().any(|m| m.name == "Old"));
+        state.deprecated = true;
+        assert!(state.filtered().iter().any(|m| m.name == "Old"));
+
+        state.nsfw = false;
+        assert!(!state.filtered().iter().any(|m| m.name == "Adult"));
+        state.nsfw = true;
+        assert!(state.filtered().iter().any(|m| m.name == "Adult"));
+    }
+
+    #[test]
+    fn silk_local_installed_filter_matches_name_and_enabled_state() {
+        let mut state = SilkState::default();
+        state.installed = vec![
+            InstalledRecord {
+                key: "team-Alpha".into(),
+                name: "Alpha".into(),
+                namespace: "team".into(),
+                version: "1.0.0".into(),
+                folder: "Alpha".into(),
+                installed_at: "2026-12-08".into(),
+                framework: false,
+                files: vec![],
+                description: String::new(),
+                readme: String::new(),
+                enabled: true,
+            },
+            InstalledRecord {
+                key: "team-BepInExPack".into(),
+                name: "BepInExPack".into(),
+                namespace: "team".into(),
+                version: "5.0.0".into(),
+                folder: "".into(),
+                installed_at: "2026-12-07".into(),
+                framework: true,
+                files: vec![],
+                description: String::new(),
+                readme: String::new(),
+                enabled: false,
+            },
+        ];
+
+        assert_eq!(state.filtered_installed().len(), 2);
+        state.local_query = "alpha".into();
+        assert_eq!(state.filtered_installed().len(), 1);
+        assert_eq!(state.filtered_installed()[0].name, "Alpha");
+
+        state.local_query.clear();
+        state.local_kind = 1;
+        assert_eq!(state.filtered_installed().len(), 1);
+        assert!(state.filtered_installed()[0].enabled);
+
+        state.local_kind = 2;
+        assert_eq!(state.filtered_installed().len(), 1);
+        assert!(!state.filtered_installed()[0].enabled);
+    }
+
+    #[test]
+    fn silk_installed_badge_matches_full_key_not_partial_name() {
+        let mut state = AppState::load();
+        state.silk.installed = vec![InstalledRecord {
+            key: "Team-Alpha".into(),
+            name: "Alpha".into(),
+            namespace: "Team".into(),
+            version: "2.3.4".into(),
+            folder: "Alpha".into(),
+            installed_at: "2026-12-08".into(),
+            framework: false,
+            files: vec![],
+            description: String::new(),
+            readme: String::new(),
+            enabled: true,
+        }];
+
+        assert_eq!(
+            state.silk_installed_version("team-alpha").as_deref(),
+            Some("2.3.4")
+        );
+        assert_eq!(state.silk_installed_version("Alpha"), None);
+        assert_eq!(state.silk_installed_version("team-beta"), None);
     }
 }

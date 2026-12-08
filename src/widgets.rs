@@ -306,6 +306,50 @@ pub fn dropdown_item(label: impl Into<gpui::SharedString>, active: bool) -> Div 
         .child(label.into())
 }
 
+/// 筛选复选框：空框是圆角描边方块，勾选是绿色填充 + 白色矢量勾。
+/// 不用字体里的 ■/☐，避免字形粗细、圆角和基线跟参考图对不上。
+pub fn filter_checkbox(checked: bool) -> Div {
+    div()
+        .size(px(14.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(3.))
+        .border_1()
+        .border_color(rgb(if checked { SUCCESS } else { BORDER_STRONG }))
+        .when(checked, |d| d.bg(rgb(SUCCESS)))
+        .when(!checked, |d| d.bg(rgb(PANEL)))
+        .when(checked, |d| d.child(icon("check", 10., TEXT)))
+}
+
+/// 其他筛选项的两态方框：分区/分类行在 app.rs 里按 Thunderstore 原样单独绘制。
+#[derive(Clone, Copy)]
+pub enum FilterMark {
+    None,
+    CheckOn,
+}
+
+pub fn filter_item(label: impl Into<gpui::SharedString>, mark: FilterMark) -> Div {
+    let checked = matches!(mark, FilterMark::CheckOn);
+    div()
+        .w_full()
+        .min_h(px(30.))
+        .px(px(10.))
+        .py(px(6.))
+        .rounded(px(R_SM))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .text_size(px(FS_SM))
+        .text_color(rgb(if checked { TEXT } else { TEXT_MUTED }))
+        .when(checked, |d| d.bg(rgb(SUCCESS_SOFT)))
+        .when(!checked, |d| d.hover(|s| s.bg(rgb(PANEL_HOVER))))
+        .child(filter_checkbox(checked))
+        .child(label.into())
+}
+
 pub fn divider() -> Div {
     div().h(px(1.)).w_full().bg(rgb(BORDER))
 }

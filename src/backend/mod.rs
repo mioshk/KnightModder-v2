@@ -10,6 +10,7 @@ pub mod fsutil;
 pub mod launch;
 pub mod mods;
 pub mod net;
+pub mod thunderstore;
 pub mod online_install;
 pub mod paths;
 pub mod quark;

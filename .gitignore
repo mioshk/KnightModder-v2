@@ -13,6 +13,9 @@
 
 # 运行时下载、缓存、清单缓存
 /downloads/
+/downloads-hk-mapi/
+/downloads-silksong/
+/downloads-ss-bepinex/
 /cache/
 refs.cache.json
 ModLinksCN.cache.xml
@@ -37,6 +40,9 @@ translations.cache.json
 /_debug_images/
 /_debug_scripts/
 /screenshots/
+
+# WorkBuddy 本地项目数据（不随版本发布）
+/.workbuddy/
 
 # IDE / 编辑器 / 系统文件
 /.vscode/

@@ -94,6 +94,7 @@ fn selftest() {
     println!("api_enabled    = {}", backend::api::is_enabled(&path));
     println!("steam_official = {}", backend::steam::is_official_install(&path));
     println!("downloads      = {}", backend::config::download_dir().display());
+    println!("silk_downloads = {}", backend::config::silksong_download_dir().display());
     println!("parallel       = {}", backend::config::parallel_downloads());
     println!("quark_login    = {}", backend::config::quark_logged_in());
     let mods = backend::mods::scan(&path);

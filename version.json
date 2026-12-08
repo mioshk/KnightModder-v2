@@ -1,6 +1,6 @@
 {
-  "version": "2.0.0",
-  "release_date": "2026-12-07",
-  "changelog": "Rust 重写版首个公开版本。",
+  "version": "2.1.0",
+  "release_date": "2026-12-08",
+  "changelog": "丝之歌在线模组封面按当前列表顺序自动加载并写入缓存，不用再点开详情；下载单张图片增加超时，坏图不再拖住整批。\n丝之歌首页新增“开始原版游戏”，原按钮改为“开始Mod版游戏”；原版启动会按 Doorstop 版本自动关闭注入（兼容 Doorstop 3/4）。\n重做本地模组界面：空洞骑士与丝之歌大布局统一，窄窗口自适应，修复列表遮挡搜索框/底栏的问题。丝之歌补齐搜索栏、封面、完整 README 说明、手动安装、多选与右键快捷启停。\n手动删除磁盘上的 Mod 后，列表会自动同步移除；在线模组会显示“已安装”状态。\n下载目录拆分为 downloads-hk-mapi 与 downloads-ss-bepinex，并自动迁移旧缓存；BepInEx 插件支持启用/停用。",
   "download_url": "https://pan.quark.cn/s/c81e42a30c29"
 }
