@@ -10,7 +10,7 @@ use gpui::{
 
 use crate::app::AppRoot;
 use crate::backend::{config, launch, thunderstore};
-use crate::state::{Dialog, DialogAction, SilkViewMode};
+use crate::state::{version_transition, Dialog, DialogAction, SilkViewMode};
 use crate::theme::*;
 use crate::widgets::*;
 
@@ -144,7 +144,7 @@ impl AppRoot {
                 (info.icon_url.clone(), info.description.clone()),
             );
         }
-        let visible: Vec<(String, String, String, String, String, bool, bool)> = self
+        let visible: Vec<(String, String, String, String, String, bool, bool, Option<String>)> = self
             .state
             .silk
             .filtered_installed()
@@ -154,6 +154,7 @@ impl AppRoot {
                     .get(&record.key.to_ascii_lowercase())
                     .map(|(icon, _)| icon.clone())
                     .unwrap_or_default();
+                let update_to = self.state.silk_update_for(&record.key);
                 (
                     record.key.clone(),
                     record.name.clone(),
@@ -162,6 +163,7 @@ impl AppRoot {
                     icon,
                     record.framework,
                     record.enabled,
+                    update_to,
                 )
             })
             .collect();
@@ -200,7 +202,7 @@ impl AppRoot {
                     })),
             );
         }
-        for (index, (key, name, namespace, version, icon_url, framework, enabled)) in
+        for (index, (key, name, namespace, version, icon_url, framework, enabled, update_to)) in
             visible.into_iter().enumerate()
         {
             let active = self.state.silk.local_selected.iter().any(|k| k == &key)
@@ -247,9 +249,10 @@ impl AppRoot {
                                     .text_ellipsis()
                                     .overflow_hidden()
                                     .child(format!(
-                                        "{}{} · v{version}",
+                                        "{}{} · {}",
                                         namespace,
-                                        if framework { " · 框架" } else { "" }
+                                        if framework { " · 框架" } else { "" },
+                                        version_transition(&version, update_to.as_deref())
                                     )),
                             ),
                     )
@@ -372,6 +375,8 @@ impl AppRoot {
         if let Some(record) = detail {
             let key = record.key.clone();
             let key_for_toggle = key.clone();
+            let key_for_update = key.clone();
+            let update_to = self.state.silk_update_for(&key);
             let enabled = record.enabled;
             let key_lower = record.key.to_ascii_lowercase();
             let is_local = key_lower.starts_with("local-");
@@ -508,9 +513,9 @@ impl AppRoot {
                                     ACCENT_SOFT,
                                 ))
                                 .child(badge(
-                                    format!("v{}", record.version),
-                                    SUCCESS,
-                                    SUCCESS_SOFT,
+                                    version_transition(&record.version, update_to.as_deref()),
+                                    if update_to.is_some() { WARNING } else { SUCCESS },
+                                    if update_to.is_some() { WARNING_SOFT } else { SUCCESS_SOFT },
                                 ))
                                 .child(badge(
                                     if record.framework {
@@ -588,6 +593,16 @@ impl AppRoot {
                                         })),
                                 ),
                         )
+                        .when_some(update_to.clone(), |col, update| {
+                            col.child(
+                                btn_icon(format!("更新到 v{update}"), "download", Btn::Primary)
+                                    .w_full()
+                                    .id("silk-local-update")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.update_silk(key_for_update.clone(), cx);
+                                    })),
+                            )
+                        })
                         .child(
                             btn_icon("卸载", "trash", Btn::Danger)
                                 .w_full()
@@ -999,6 +1014,7 @@ impl AppRoot {
         if let Some(item) = detail {
             let key = item.key();
             let installed_version = self.state.silk_installed_version(&key);
+            let update_to = self.state.silk_update_for(&key);
             let page_url = item.page_url();
             let body = if item.readme.trim().is_empty() {
                 item.description.clone()
@@ -1024,9 +1040,9 @@ impl AppRoot {
                 .child(badge(item.namespace.clone(), ACCENT, ACCENT_SOFT));
             if let Some(version) = &installed_version {
                 header_links = header_links.child(badge(
-                    format!("已安装 · v{version}"),
-                    SUCCESS,
-                    SUCCESS_SOFT,
+                    format!("已安装 · {}", version_transition(version, update_to.as_deref())),
+                    if update_to.is_some() { WARNING } else { SUCCESS },
+                    if update_to.is_some() { WARNING_SOFT } else { SUCCESS_SOFT },
                 ));
             }
             if !website.is_empty() {
@@ -1097,6 +1113,13 @@ impl AppRoot {
                         .gap(px(8.))
                         .child(if installing.is_some() {
                             btn_disabled("安装中…").w_full().id("silk-online-install")
+                        } else if let Some(update) = update_to.clone() {
+                            btn_icon(format!("更新到 v{update}"), "download", Btn::Primary)
+                                .w_full()
+                                .id("silk-online-install")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.update_silk(key.clone(), cx);
+                                }))
                         } else if installed_version.is_some() {
                             btn_disabled("已安装")
                                 .w_full()

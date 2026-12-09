@@ -958,6 +958,35 @@ impl AppState {
             .map(|record| record.version.clone())
     }
 
+    /// 丝之歌 Thunderstore 包是否有新版本；返回在线的新版本号。
+    /// 列表接口带版本，详情加载后也兼容；本地手动安装的 `local-` 包不在在线目录里，返回 None。
+    pub fn silk_update_for(&self, key: &str) -> Option<String> {
+        let target = key.trim().to_ascii_lowercase();
+        if target.is_empty() {
+            return None;
+        }
+        let local = self
+            .silk
+            .installed
+            .iter()
+            .find(|record| record.key.trim().eq_ignore_ascii_case(&target))
+            .map(|record| record.version.clone())?;
+        let online = self
+            .silk
+            .mods
+            .iter()
+            .find(|m| m.key().eq_ignore_ascii_case(&target))
+            .map(|m| m.version.clone())
+            .or_else(|| {
+                self.silk
+                    .detail
+                    .as_ref()
+                    .filter(|m| m.key().eq_ignore_ascii_case(&target))
+                    .map(|m| m.version.clone())
+            })?;
+        update_version_for(&local, "", &online, "")
+    }
+
     /// 安装时写入 metadata 的安装包哈希。更新判定优先看它：
     /// `version` 是按目录当时声明的版本写的，遇到分享包过期时会说谎。
     pub fn installed_package_sha256(&self, name: &str) -> Option<String> {
@@ -1516,5 +1545,45 @@ mod tests {
         );
         assert_eq!(state.silk_installed_version("Alpha"), None);
         assert_eq!(state.silk_installed_version("team-beta"), None);
+    }
+
+    #[test]
+    fn silk_update_detection_compares_installed_and_online_versions() {
+        let mut state = AppState::load();
+        state.silk.installed = vec![InstalledRecord {
+            key: "Team-Alpha".into(),
+            name: "Alpha".into(),
+            namespace: "Team".into(),
+            version: "1.0.0".into(),
+            folder: "Alpha".into(),
+            installed_at: "2026-12-08".into(),
+            framework: false,
+            files: vec![],
+            description: String::new(),
+            readme: String::new(),
+            enabled: true,
+        }];
+        state.silk.mods = vec![
+            ThunderMod {
+                namespace: "Team".into(),
+                name: "Alpha".into(),
+                version: "1.1.0".into(),
+                ..Default::default()
+            },
+            ThunderMod {
+                namespace: "Team".into(),
+                name: "Beta".into(),
+                version: "9.9.9".into(),
+                ..Default::default()
+            },
+        ];
+
+        assert_eq!(state.silk_update_for("team-alpha").as_deref(), Some("1.1.0"));
+        assert_eq!(state.silk_update_for("local-manual"), None);
+
+        state.silk.mods[0].version = "1.0.0".into();
+        assert_eq!(state.silk_update_for("Team-Alpha"), None);
+        state.silk.mods[0].version = "0.9.0".into();
+        assert_eq!(state.silk_update_for("Team-Alpha"), None);
     }
 }

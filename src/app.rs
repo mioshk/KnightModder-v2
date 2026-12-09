@@ -74,6 +74,8 @@ pub struct AppRoot {
     pub silk_list_seq: u64,
     /// 详情请求序号：自动预取与手动点击交错时，旧响应不能覆盖新选中的包。
     pub silk_detail_seq: u64,
+    /// 从本地模组页点“更新”时记下包键，详情加载完成后直接执行安装。
+    pub silk_pending_update: Option<String>,
     /// 丝之歌三处滚动位置：在线列表 / 右侧详情 / 本地列表，选中后不跳位
     pub silk_scroll: ScrollHandle,
     pub silk_detail_scroll: ScrollHandle,
@@ -155,6 +157,7 @@ impl AppRoot {
             silk_startup_check_done: false,
             silk_list_seq: 0,
             silk_detail_seq: 0,
+            silk_pending_update: None,
             silk_scroll: ScrollHandle::default(),
             silk_detail_scroll: ScrollHandle::default(),
             silk_local_scroll: ScrollHandle::default(),
@@ -863,12 +866,12 @@ impl AppRoot {
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
-            let _ = this.update(cx, |this, cx| {
+            let pending = this.update(cx, |this, cx| {
                 // 自动预取和手动点击可能交错，旧响应不能覆盖新选中的包。
                 if this.silk_detail_seq != seq
                     || this.state.silk.selected.as_deref() != Some(selected_key.as_str())
                 {
-                    return;
+                    return None;
                 }
                 this.state.silk.detail_loading = false;
                 match result {
@@ -879,10 +882,16 @@ impl AppRoot {
                     Err(e) => {
                         this.state.silk.error = e.clone();
                         this.state.log_error(format!("Thunderstore 详情拉取失败：{e}"));
+                        this.silk_pending_update = None;
                     }
                 }
                 cx.notify();
+                let pending = this.silk_pending_update.take();
+                (pending.as_deref() == Some(selected_key.as_str())).then(|| selected_key.clone())
             });
+            if let Ok(Some(key)) = pending {
+                let _ = this.update(cx, |this, cx| this.install_silk(key, cx));
+            }
         })
         .detach();
     }
@@ -1047,6 +1056,49 @@ impl AppRoot {
         .detach();
     }
 
+    /// 更新丝之歌 Mod：列表项没有下载链接，先确保在线详情就绪，再复用安装流程。
+    pub fn update_silk(&mut self, key: String, cx: &mut Context<Self>) {
+        if self.state.silk.installing.is_some() {
+            self.state.log_warning("已有 Thunderstore 安装任务，请等它结束");
+            cx.notify();
+            return;
+        }
+        if self.state.silksong_game_path.trim().is_empty() {
+            self.state
+                .show_error("未选择游戏路径", "请先在首页选择《丝之歌》游戏目录。");
+            cx.notify();
+            return;
+        }
+
+        let ready = self
+            .state
+            .silk
+            .detail
+            .as_ref()
+            .filter(|m| m.key() == key)
+            .map(|m| !m.download_url.trim().is_empty())
+            .unwrap_or(false);
+        if ready {
+            self.silk_pending_update = None;
+            self.install_silk(key, cx);
+            return;
+        }
+
+        // 详情存在但下载链接还没补全时，强制重新拉取，避免 select_silk 的早退挡住更新。
+        if self
+            .state
+            .silk
+            .detail
+            .as_ref()
+            .map(|m| m.key() == key)
+            .unwrap_or(false)
+        {
+            self.state.silk.detail = None;
+        }
+        self.silk_pending_update = Some(key.clone());
+        self.select_silk(key, cx);
+    }
+
     /// 下载并解压安装 Thunderstore 包到 BepInEx 目录。
     pub fn install_silk(&mut self, key: String, cx: &mut Context<Self>) {
         if self.state.silk.installing.is_some() {
@@ -1065,8 +1117,15 @@ impl AppRoot {
             .silk
             .detail
             .clone()
+            .filter(|m| m.key() == key)
             .or_else(|| self.state.silk.mods.iter().find(|m| m.key() == key).cloned());
         let Some(item) = item else { return };
+        if item.download_url.trim().is_empty() {
+            self.state
+                .show_error("无法安装", "该 Mod 的下载信息尚未加载完成，请稍后再试。");
+            cx.notify();
+            return;
+        }
         let game_path = self.state.silksong_game_path.clone();
         let label = format!("{} · {}", item.namespace, item.name);
         self.state.silk.installing = Some(label);
