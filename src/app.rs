@@ -28,6 +28,9 @@ use crate::widgets::*;
 
 pub const APP_VERSION: &str = "2.1.0";
 
+/// 暂时隐藏所有夸克登录入口；以后需要恢复时改成 `true` 即可，登录实现保持原样。
+const QUARK_LOGIN_UI_ENABLED: bool = false;
+
 static DEBUG_PRINTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 后台下载线程 → 界面线程的事件。
@@ -199,7 +202,9 @@ impl AppRoot {
         })
         .detach();
 
-        self.verify_quark(cx);
+        if QUARK_LOGIN_UI_ENABLED {
+            self.verify_quark(cx);
+        }
         // 分区/分类必须在进入丝之歌页之前就备好，否则下拉里只剩“全部分区”。
         self.ensure_silk_filters(cx);
         if self.state.is_silksong() {
@@ -306,6 +311,9 @@ impl AppRoot {
     // ==================== 夸克登录 ====================
 
     pub fn open_login(&mut self, cx: &mut Context<Self>) {
+        if !QUARK_LOGIN_UI_ENABLED {
+            return;
+        }
         self.state.login_open = true;
         // 扫码流程还在跑时不要重置成 Idle，否则弹窗会假装「什么都没发生」
         if !self.state.qr_running {
@@ -2255,7 +2263,12 @@ impl AppRoot {
                 btn_icon("使用教程", "book", Btn::Ghost)
                     .id("btn-guide")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        let doc = refs::load().doc("usage");
+                        let key = if this.state.is_silksong() {
+                            "usage_silksong"
+                        } else {
+                            "usage"
+                        };
+                        let doc = refs::load().doc(key);
                         this.open_document("使用教程".to_string(), doc.path, doc.repo, cx);
                     })),
             )
@@ -2276,7 +2289,7 @@ impl AppRoot {
                     })),
             )
             .child(div().w(px(1.)).h(px(15.)).bg(rgb(BORDER)))
-            .child(
+            .child(if QUARK_LOGIN_UI_ENABLED {
                 row()
                     .id("hdr-account")
                     .gap(px(6.))
@@ -2310,8 +2323,10 @@ impl AppRoot {
                             this.open_login(cx);
                         }
                         cx.notify();
-                    })),
-            )
+                    }))
+            } else {
+                div().id("hdr-account-hidden")
+            })
     }
 
     fn select_view(&mut self, cx: &mut Context<Self>) -> Div {
@@ -2438,7 +2453,7 @@ impl AppRoot {
 
     /// 登录弹窗：步骤说明 + Cookie 输入 + 验证状态。
     fn login_overlay(&mut self, cx: &mut Context<Self>) -> Div {
-        if !self.state.login_open {
+        if !QUARK_LOGIN_UI_ENABLED || !self.state.login_open {
             return div();
         }
         let status = self.state.login_status.clone();
@@ -3139,7 +3154,7 @@ impl AppRoot {
                         .child("清除全部筛选"),
                 );
             menu
-        } else if self.state.account_open {
+        } else if QUARK_LOGIN_UI_ENABLED && self.state.account_open {
             let mut menu = dropdown_panel()
                 .min_w(px(200.))
                 .id("account-menu")
@@ -3213,7 +3228,7 @@ impl AppRoot {
         let has_confirm = confirm_label.is_some();
         let loading = matches!(&dialog.action, DialogAction::CheckUpdate);
         let qr_url = match &dialog.action {
-            DialogAction::ShowQr(url) => Some(url.clone()),
+            DialogAction::ShowQr(url) if QUARK_LOGIN_UI_ENABLED => Some(url.clone()),
             _ => None,
         };
 
@@ -3865,7 +3880,7 @@ impl Render for AppRoot {
         if self.state.doc.is_some() {
             root = root.child(self.doc_overlay(cx));
         }
-        if self.state.login_open {
+        if QUARK_LOGIN_UI_ENABLED && self.state.login_open {
             root = root.child(self.login_overlay(cx));
         }
         root

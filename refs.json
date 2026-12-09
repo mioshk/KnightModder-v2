@@ -19,6 +19,10 @@
       "repo": "https://github.com/mioshk/KnightModder-v2",
       "path": "docs/usage-hollow-knight-modding-api.md"
     },
+    "usage_silksong": {
+      "repo": "https://github.com/mioshk/KnightModder-v2",
+      "path": "docs/usage-hollow-knight-silksong.md"
+    },
     "about": {
       "repo": "https://github.com/mioshk/KnightModder-v2",
       "path": "README.md"

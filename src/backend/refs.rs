@@ -14,6 +14,7 @@ const DEFAULT_REPO: &str = "https://github.com/mioshk/KnightModder";
 /// 使用教程和关于文档都跟随 Rust 重写版仓库，不再读旧项目。
 const DEFAULT_DOCS_REPO: &str = "https://github.com/mioshk/KnightModder-v2";
 const DEFAULT_USAGE_DOC_PATH: &str = "docs/usage-hollow-knight-modding-api.md";
+const DEFAULT_USAGE_SILK_DOC_PATH: &str = "docs/usage-hollow-knight-silksong.md";
 const DEFAULT_ABOUT_DOC_PATH: &str = "README.md";
 /// 检查更新只跟随 Rust 重写版仓库，不再读旧 Python 项目的 version.json。
 const DEFAULT_UPDATE_REPO: &str = "https://github.com/mioshk/KnightModder-v2";
@@ -76,6 +77,8 @@ pub struct DocRef {
 pub struct DocsRefs {
     #[serde(default = "default_usage_doc")]
     pub usage: DocRef,
+    #[serde(default = "default_usage_silk_doc")]
+    pub usage_silksong: DocRef,
     #[serde(default = "default_about_doc")]
     pub about: DocRef,
 }
@@ -153,6 +156,12 @@ fn default_usage_doc() -> DocRef {
         path: DEFAULT_USAGE_DOC_PATH.to_string(),
     }
 }
+fn default_usage_silk_doc() -> DocRef {
+    DocRef {
+        repo: DEFAULT_DOCS_REPO.to_string(),
+        path: DEFAULT_USAGE_SILK_DOC_PATH.to_string(),
+    }
+}
 fn default_about_doc() -> DocRef {
     DocRef {
         repo: DEFAULT_DOCS_REPO.to_string(),
@@ -192,7 +201,11 @@ impl Default for OnlineRefs {
 
 impl Default for DocsRefs {
     fn default() -> Self {
-        Self { usage: default_usage_doc(), about: default_about_doc() }
+        Self {
+            usage: default_usage_doc(),
+            usage_silksong: default_usage_silk_doc(),
+            about: default_about_doc(),
+        }
     }
 }
 
@@ -275,6 +288,8 @@ impl Refs {
             && !self.online_mods.translations.path.trim().is_empty()
             && !self.docs.usage.repo.trim().is_empty()
             && !self.docs.usage.path.trim().is_empty()
+            && !self.docs.usage_silksong.repo.trim().is_empty()
+            && !self.docs.usage_silksong.path.trim().is_empty()
             && !self.docs.about.repo.trim().is_empty()
             && !self.docs.about.path.trim().is_empty()
             && !self.update.repo.trim().is_empty()
@@ -307,10 +322,10 @@ impl Refs {
     }
 
     pub fn doc(&self, key: &str) -> DocRef {
-        if key == "usage" {
-            self.docs.usage.clone()
-        } else {
-            self.docs.about.clone()
+        match key {
+            "usage" => self.docs.usage.clone(),
+            "usage_silksong" => self.docs.usage_silksong.clone(),
+            _ => self.docs.about.clone(),
         }
     }
 
@@ -373,6 +388,8 @@ mod tests {
         assert_eq!(refs.update.version_url, DEFAULT_VERSION_URL);
         assert_eq!(refs.doc("usage").repo, DEFAULT_DOCS_REPO);
         assert_eq!(refs.doc("usage").path, DEFAULT_USAGE_DOC_PATH);
+        assert_eq!(refs.doc("usage_silksong").repo, DEFAULT_DOCS_REPO);
+        assert_eq!(refs.doc("usage_silksong").path, DEFAULT_USAGE_SILK_DOC_PATH);
         assert_eq!(refs.doc("about").repo, DEFAULT_DOCS_REPO);
         assert_eq!(refs.doc("about").path, DEFAULT_ABOUT_DOC_PATH);
     }
@@ -391,6 +408,7 @@ mod tests {
             },
             "docs": {
                 "usage": { "repo": "https://github.com/acme/Docs", "path": "Guide.md" },
+                "usage_silksong": { "repo": "https://github.com/acme/Docs", "path": "SilkGuide.md" },
                 "about": { "repo": "https://github.com/acme/Docs", "path": "Info.md" }
             },
             "update": {
@@ -402,6 +420,7 @@ mod tests {
         assert!(refs.is_valid());
         assert_eq!(refs.owner_repo(), ("acme".to_string(), "Mods".to_string()));
         assert_eq!(refs.doc("usage").path, "Guide.md");
+        assert_eq!(refs.doc("usage_silksong").path, "SilkGuide.md");
         assert_eq!(refs.modlinks_path(), "Links.xml");
         assert_eq!(refs.update.version_path, "ver.json");
         assert_eq!(refs.update.version_url, "https://example.com/ver.json");

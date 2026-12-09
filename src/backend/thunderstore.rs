@@ -662,6 +662,41 @@ pub fn fetch_detail(namespace: &str, name: &str) -> Result<ThunderMod, String> {
     fetch_detail_with_hint(namespace, name, "")
 }
 
+/// Experimental 包接口返回的是 `Namespace-Name-Version` 字符串数组。
+fn experimental_dependencies(value: &Value) -> Vec<String> {
+    value
+        .get("dependencies")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .filter(|dep| !dep.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Cyberstorm 偶尔会给出 `dependency_count > dependencies.len()`（包数组漏项）。
+/// 这时用 Experimental 列表补全，否则保持原列表和顺序。
+fn reconcile_dependencies(
+    primary: Vec<String>,
+    declared_count: Option<usize>,
+    fallback: Vec<String>,
+) -> Vec<String> {
+    let incomplete = declared_count.map(|count| primary.len() < count).unwrap_or(false);
+    let chosen = if incomplete && fallback.len() > primary.len() {
+        fallback
+    } else {
+        primary
+    };
+    let mut seen = HashSet::new();
+    chosen
+        .into_iter()
+        .filter(|dep| seen.insert(dep.clone()))
+        .collect()
+}
+
 /// 已知版本时把详情和 README 两个请求并行发出，省掉一次往返等待。
 pub fn fetch_detail_with_hint(
     namespace: &str,
@@ -695,7 +730,11 @@ pub fn fetch_detail_with_hint(
 
     let data = value.get("data").unwrap_or(&value);
     let version = jstr(data, "latest_version_number");
-    let dependencies = data
+    let declared_count = data
+        .get("dependency_count")
+        .and_then(Value::as_u64)
+        .map(|count| count as usize);
+    let mut dependencies: Vec<String> = data
         .get("dependencies")
         .and_then(Value::as_array)
         .map(|list| {
@@ -708,6 +747,22 @@ pub fn fetch_detail_with_hint(
                 .collect()
         })
         .unwrap_or_default();
+    // Cyberstorm 的 dependencies 偶发漏项（dependency_count 仍然正确），
+    // 例如 SilkLegacy 0.1.2 会漏掉 Needleforge。用 Experimental 版本接口补全。
+    if declared_count
+        .map(|count| dependencies.len() < count)
+        .unwrap_or(false)
+        && !version.is_empty()
+    {
+        let package_url = format!("{BASE}/api/experimental/package/{namespace}/{name}/{version}/");
+        if let Ok(package_value) = get_json(&package_url) {
+            dependencies = reconcile_dependencies(
+                dependencies,
+                declared_count,
+                experimental_dependencies(&package_value),
+            );
+        }
+    }
     let categories = data
         .get("categories")
         .and_then(Value::as_array)
@@ -818,7 +873,7 @@ fn read_records(path: &Path) -> HashMap<String, InstalledRecord> {
 }
 
 /// 用户在文件夹里手动删掉 Mod 后，安装记录不能继续把它显示为“已安装”。
-/// 有 files 时按文件是否还在判断；老记录按 plugins 子目录判断；无法判断的保留。
+/// 有 files 时按文件是否还在判断；老记录按 BepInEx 常见子目录判断；无法判断的保留。
 fn record_still_installed(root: &Path, record: &InstalledRecord) -> bool {
     if !record.files.is_empty() {
         return record
@@ -832,11 +887,9 @@ fn record_still_installed(root: &Path, record: &InstalledRecord) -> bool {
             || root.join("winhttp.dll").is_file();
     }
     if !record.folder.is_empty() && !record.folder.starts_with('(') {
-        return root
-            .join("BepInEx")
-            .join("plugins")
-            .join(&record.folder)
-            .is_dir();
+        return ["plugins", "patchers", "core", "monomod"]
+            .into_iter()
+            .any(|sub| root.join("BepInEx").join(sub).join(&record.folder).is_dir());
     }
     true
 }
@@ -856,6 +909,7 @@ pub fn load_installed(game_root: &str) -> Vec<InstalledRecord> {
         .into_values()
         .filter(|record| record_still_installed(root, record))
         .collect();
+    cleanup_empty_dirs(game_root);
     list.sort_by(|a, b| b.installed_at.cmp(&a.installed_at));
     list
 }
@@ -895,18 +949,29 @@ pub fn set_mod_enabled(game_root: &str, key: &str, enabled: bool) -> Result<(), 
         }
     } else {
         let record = map.get_mut(key).ok_or_else(|| format!("安装记录里没有 {key}"))?;
-        let folder = if record.folder.is_empty() || record.folder.starts_with('(') {
-            key.split_once('-').map(|(_, name)| name.to_string()).unwrap_or_default()
-        } else {
-            record.folder.clone()
-        };
-        let base = root.join("BepInEx").join("plugins").join(&folder);
-        if !base.is_dir() {
-            return Err(format!("插件目录不存在：{}", base.display()));
-        }
         let mut paths: Vec<PathBuf> = if record.files.is_empty() {
-            collect_files_recursive(&base)
+            // 老记录没有 files，只能按约定目录兜底；但 BepInEx 不只会装到 plugins，
+            // patchers / core / monomod 下的包同样要能右键停用。
+            let folder = if record.folder.is_empty() || record.folder.starts_with('(') {
+                key.split_once('-').map(|(_, name)| name.to_string()).unwrap_or_default()
+            } else {
+                record.folder.clone()
+            };
+            let bases: Vec<PathBuf> = ["plugins", "patchers", "core", "monomod"]
+                .into_iter()
+                .map(|sub| root.join("BepInEx").join(sub).join(&folder))
+                .filter(|dir| dir.is_dir())
+                .collect();
+            if bases.is_empty() {
+                return Err(format!("找不到 {folder} 的安装目录"));
+            }
+            let mut found = Vec::new();
+            for base in bases {
+                found.extend(collect_files_recursive(&base));
+            }
+            found
         } else {
+            // 新记录带 rel，直接用真实安装路径；不要假设它一定在 plugins 下。
             record.files.iter().map(|f| root.join(&f.rel)).collect()
         };
         paths.sort();
@@ -1314,10 +1379,17 @@ pub fn install_package(
 
     let mut files = Vec::new();
     for (rel, bytes) in entries {
-        if is_metadata_entry(&rel) {
-            continue;
-        }
-        let dest_rel = if let Some(pack_root) = &pack_root {
+        // 与 r2modman 一致：非框架包即使 DLL 在 core / patchers，
+        // 也在 plugins/<包> 保留 README、manifest 等元数据，便于识别包目录。
+        let dest_rel = if is_metadata_entry(&rel) {
+            if framework {
+                None
+            } else {
+                normal_parts(&rel).last().map(|name| {
+                    Path::new("BepInEx").join("plugins").join(&folder).join(name)
+                })
+            }
+        } else if let Some(pack_root) = &pack_root {
             route_framework(&rel, pack_root)
         } else if framework {
             route_framework_fallback(&rel)
@@ -1498,6 +1570,73 @@ where
     Ok(installed)
 }
 
+/// 递归清理 BepInEx / mods 下真正为空的目录。
+/// 只删空目录；含有其它文件或子目录的目录全部保留。
+fn prune_empty_dirs(base: &Path) {
+    fn collect(path: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(path) else { return };
+        for entry in entries.flatten() {
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                let child = entry.path();
+                collect(&child, out);
+                out.push(child);
+            }
+        }
+    }
+    if !base.is_dir() {
+        return;
+    }
+    let mut dirs = Vec::new();
+    collect(base, &mut dirs);
+    for dir in dirs {
+        if std::fs::read_dir(&dir).map(|mut it| it.next().is_none()).unwrap_or(false) {
+            let _ = std::fs::remove_dir(&dir);
+        }
+    }
+}
+
+/// 读取本地列表时顺手清掉遗留空目录，修复前卸载残留的目录下次启动即消失。
+pub fn cleanup_empty_dirs(game_root: &str) {
+    if game_root.trim().is_empty() {
+        return;
+    }
+    let root = Path::new(game_root);
+    prune_empty_dirs(&root.join("BepInEx"));
+    prune_empty_dirs(&root.join("mods"));
+}
+
+/// 卸载时按记录删除整个包目录树，而不只是记录里列出的文件。
+/// 框架包直接移除整个 BepInEx；普通包移除 plugins / patchers / core / monomod / mods 下的同名目录。
+fn remove_record_dirs(root: &Path, record: &InstalledRecord) {
+    if record.framework {
+        for rel in ["BepInEx", "mods", "winhttp.dll", "doorstop_config.ini"] {
+            let path = root.join(rel);
+            if path.exists() {
+                let _ = fsutil::remove_path(&path);
+            }
+        }
+        return;
+    }
+    let folder = if record.folder.is_empty() {
+        record.key.as_str()
+    } else {
+        record.folder.as_str()
+    };
+    if folder.is_empty() || folder.starts_with('(') {
+        return;
+    }
+    for sub in ["plugins", "patchers", "core", "monomod"] {
+        let path = root.join("BepInEx").join(sub).join(folder);
+        if path.exists() {
+            let _ = fsutil::remove_path(&path);
+        }
+    }
+    let mod_path = root.join("mods").join(folder);
+    if mod_path.exists() {
+        let _ = fsutil::remove_path(&mod_path);
+    }
+}
+
 pub fn uninstall(game_root: &str, key: &str) -> Result<(), String> {
     if game_root.trim().is_empty() {
         return Err("还没有选择游戏目录".to_string());
@@ -1507,12 +1646,8 @@ pub fn uninstall(game_root: &str, key: &str) -> Result<(), String> {
     let Some(record) = list.iter().find(|r| r.key.eq_ignore_ascii_case(key)) else {
         return Ok(());
     };
-    let mut empty_dirs = Vec::new();
     for file in &record.files {
         let path = root.join(&file.rel);
-        if let Some(parent) = path.parent() {
-            empty_dirs.push(parent.to_path_buf());
-        }
         if !path.is_file() {
             continue;
         }
@@ -1528,26 +1663,21 @@ pub fn uninstall(game_root: &str, key: &str) -> Result<(), String> {
         }
         let _ = std::fs::remove_file(&path);
     }
-    empty_dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
-    for dir in empty_dirs {
-        if !dir.starts_with(root) || dir == root {
-            continue;
-        }
-        if std::fs::read_dir(&dir).map(|mut it| it.next().is_none()).unwrap_or(false) {
-            let _ = std::fs::remove_dir(&dir);
-        }
-    }
-    // 兼容旧版只有目录名的记录。
-    if record.files.is_empty() && !record.folder.is_empty() && !record.folder.starts_with('(') {
-        let target = root.join("BepInEx").join("plugins").join(&record.folder);
-        if target.is_dir() {
-            let _ = fsutil::remove_path(&target);
-        }
-    }
+    // 整个包目录树一起删；框架包连 BepInEx 本体一起移除。
+    remove_record_dirs(root, &record);
+    cleanup_empty_dirs(game_root);
     let remain: Vec<_> = list
         .into_iter()
         .filter(|r| !r.key.eq_ignore_ascii_case(key))
         .collect();
+    if remain.is_empty() {
+        // 全部卸完时不要再写回元数据，否则会把刚删空的 BepInEx 又创建出来。
+        let _ = std::fs::remove_file(metadata_path(root));
+        let _ = std::fs::remove_file(legacy_metadata_path(root));
+        let _ = std::fs::remove_dir(root.join("BepInEx"));
+        let _ = std::fs::remove_dir(root.join("mods"));
+        return Ok(());
+    }
     save_installed(root, &remain)
 }
 
@@ -1610,6 +1740,26 @@ where
     Ok(())
 }
 
+/// UI 传入的详情可能来自旧缓存；安装时一律先拿线上最新详情，避免依赖树停留在旧版本。
+/// 只有当前信息本身完整时，联网失败才允许退回，保证离线仍能安装已缓存的包。
+fn resolve_install_target<F>(item: &ThunderMod, mut fetch: F) -> Result<ThunderMod, String>
+where
+    F: FnMut(&str, &str) -> Result<ThunderMod, String>,
+{
+    let mut target = match fetch(&item.namespace, &item.name) {
+        Ok(fresh) => fresh,
+        Err(e) if item.download_url.is_empty() || item.version.is_empty() => return Err(e),
+        Err(_) => item.clone(),
+    };
+    if target.namespace.is_empty() {
+        target.namespace = item.namespace.clone();
+    }
+    if target.name.is_empty() {
+        target.name = item.name.clone();
+    }
+    Ok(target)
+}
+
 /// 下载目标包及其缺失依赖，按「依赖在前、目标在后」安装。
 /// 已安装的 BepInEx 框架不会重复平铺，避免多份 winhttp.dll / doorstop_config.ini。
 pub fn install_from_thunderstore<F>(
@@ -1624,17 +1774,8 @@ where
     if game_root.trim().is_empty() {
         return Err("还没有选择游戏目录".to_string());
     }
-    let mut target = item.clone();
-    if target.download_url.is_empty() || target.version.is_empty() {
-        report(Msg::info(format!("正在读取 {} 的最新版本信息…", target.name)));
-        target = fetch_detail(&item.namespace, &item.name)?;
-        if target.namespace.is_empty() {
-            target.namespace = item.namespace.clone();
-        }
-        if target.name.is_empty() {
-            target.name = item.name.clone();
-        }
-    }
+    report(Msg::info(format!("正在读取 {} 的最新版本信息…", item.name)));
+    let target = resolve_install_target(item, fetch_detail)?;
 
     let installed_list = load_installed(game_root);
     let installed: HashSet<String> = installed_list
@@ -1844,6 +1985,101 @@ mod tests {
     }
 
     #[test]
+    fn uninstall_removes_leftover_empty_directories() {
+        let root = temp_root("prune-empty-dirs");
+        let nested = root.join("BepInEx/plugins/Demo/nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("Demo.dll"), b"dll").unwrap();
+        std::fs::create_dir_all(root.join("BepInEx/config/Stitchwork/Profiles")).unwrap();
+        std::fs::create_dir_all(root.join("BepInEx/patchers")).unwrap();
+        std::fs::create_dir_all(root.join("BepInEx/cache/Keep")).unwrap();
+        std::fs::write(root.join("BepInEx/cache/Keep/data.bin"), b"keep").unwrap();
+        let record = InstalledRecord {
+            key: "team-Demo".into(),
+            name: "Demo".into(),
+            namespace: "team".into(),
+            version: "1.0".into(),
+            folder: "Demo".into(),
+            installed_at: "2026-12-09".into(),
+            framework: false,
+            files: vec![InstalledFile {
+                rel: "BepInEx/plugins/Demo/nested/Demo.dll".into(),
+                sha256: String::new(),
+            }],
+            description: String::new(),
+            readme: String::new(),
+            enabled: true,
+        };
+        save_installed(&root, &[record.clone()]).unwrap();
+
+        uninstall(&root.to_string_lossy(), &record.key).unwrap();
+        assert!(!root.join("BepInEx/plugins/Demo").exists());
+        assert!(!root.join("BepInEx/config/Stitchwork").exists());
+        assert!(!root.join("BepInEx/patchers").exists());
+        assert!(root.join("BepInEx/cache/Keep/data.bin").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn uninstall_removes_whole_package_and_framework_trees() {
+        let root = temp_root("full-tree-uninstall");
+        for sub in ["plugins", "core", "patchers", "monomod"] {
+            let dir = root.join("BepInEx").join(sub).join("team-Demo");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("{sub}.dll")), b"dll").unwrap();
+        }
+        std::fs::create_dir_all(root.join("mods/team-Demo")).unwrap();
+        let record = InstalledRecord {
+            key: "team-Demo".into(),
+            name: "Demo".into(),
+            namespace: "team".into(),
+            version: "1.0".into(),
+            folder: "team-Demo".into(),
+            installed_at: "2026-12-09".into(),
+            framework: false,
+            files: vec![InstalledFile {
+                rel: "BepInEx/plugins/team-Demo/plugins.dll".into(),
+                sha256: String::new(),
+            }],
+            description: String::new(),
+            readme: String::new(),
+            enabled: true,
+        };
+        save_installed(&root, &[record.clone()]).unwrap();
+        uninstall(&root.to_string_lossy(), &record.key).unwrap();
+        for sub in ["plugins", "core", "patchers", "monomod"] {
+            assert!(!root.join("BepInEx").join(sub).join("team-Demo").exists());
+        }
+        assert!(!root.join("mods/team-Demo").exists());
+
+        std::fs::create_dir_all(root.join("BepInEx/config")).unwrap();
+        std::fs::write(root.join("BepInEx/config/game.cfg"), b"cfg").unwrap();
+        std::fs::create_dir_all(root.join("mods")).unwrap();
+        std::fs::write(root.join("winhttp.dll"), b"dll").unwrap();
+        std::fs::write(root.join("doorstop_config.ini"), b"ini").unwrap();
+        let framework = InstalledRecord {
+            key: "silksong_modding-BepInExPack_Silksong".into(),
+            name: "BepInExPack_Silksong".into(),
+            namespace: "silksong_modding".into(),
+            version: "1.0.3".into(),
+            folder: "BepInExPack".into(),
+            installed_at: "2026-12-09".into(),
+            framework: true,
+            files: vec![],
+            description: String::new(),
+            readme: String::new(),
+            enabled: true,
+        };
+        save_installed(&root, &[framework.clone()]).unwrap();
+        uninstall(&root.to_string_lossy(), &framework.key).unwrap();
+        assert!(!root.join("BepInEx").exists());
+        assert!(!root.join("mods").exists());
+        assert!(!root.join("winhttp.dll").exists());
+        assert!(!root.join("doorstop_config.ini").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn local_dll_install_generates_description_without_readme() {
         let root = temp_root("local-dll");
         let dll = root.join("SoloMod.dll");
@@ -1983,6 +2219,61 @@ mod tests {
     }
 
     #[test]
+    fn cyberstorm_missing_dependency_is_filled_from_experimental() {
+        let cyberstorm = vec![
+            "silksong_modding-AssetHelper-1.3.2".to_string(),
+            "silksong_modding-BepInExPack_Silksong-1.0.3".to_string(),
+            "silksong_modding-FsmUtil-0.3.16".to_string(),
+            "silksong_modding-UnityHelper-1.2.0".to_string(),
+        ];
+        let experimental = vec![
+            "silksong_modding-BepInExPack_Silksong-1.0.3".to_string(),
+            "Voidlings-Needleforge-0.10.0".to_string(),
+            "silksong_modding-FsmUtil-0.3.16".to_string(),
+            "silksong_modding-AssetHelper-1.3.2".to_string(),
+            "silksong_modding-UnityHelper-1.2.0".to_string(),
+        ];
+
+        let merged = reconcile_dependencies(cyberstorm.clone(), Some(5), experimental.clone());
+        assert_eq!(merged.len(), 5);
+        assert!(merged.iter().any(|dep| dep.contains("Needleforge")));
+
+        let unchanged = reconcile_dependencies(cyberstorm.clone(), Some(4), experimental);
+        assert_eq!(unchanged, cyberstorm);
+    }
+
+    #[test]
+    fn install_target_refreshes_stale_but_complete_detail() {
+        let stale = ThunderMod {
+            namespace: "watersaying".into(),
+            name: "SilkLegacy".into(),
+            version: "0.1.1".into(),
+            download_url: "https://old.example/SilkLegacy.zip".into(),
+            dependencies: vec!["silksong_modding-FsmUtil-0.3.16".into()],
+            ..Default::default()
+        };
+        let fresh = ThunderMod {
+            version: "0.1.2".into(),
+            download_url: "https://new.example/SilkLegacy.zip".into(),
+            dependencies: vec!["Voidlings-Needleforge-0.10.0".into()],
+            ..Default::default()
+        };
+
+        let target = resolve_install_target(&stale, |namespace, name| {
+            assert_eq!(namespace, "watersaying");
+            assert_eq!(name, "SilkLegacy");
+            Ok(fresh.clone())
+        })
+        .unwrap();
+        assert_eq!(target.version, "0.1.2");
+        assert_eq!(target.download_url, "https://new.example/SilkLegacy.zip");
+        assert!(target.dependencies.iter().any(|dep| dep.contains("Needleforge")));
+
+        let offline = resolve_install_target(&stale, |_, _| Err("离线".into())).unwrap();
+        assert_eq!(offline.version, "0.1.1");
+    }
+
+    #[test]
     fn parses_community_listing() {
         let raw = r#"{"count":471,"results":[{"namespace":"ebkr","name":"r2modman","description":"mod manager","icon_url":"https://cdn/a.png","download_count":10943454,"rating_count":1502,"size":363970040,"last_updated":"2026-10-29T00:53:41Z","is_pinned":true,"categories":[{"name":"Utility"}]}]}"#;
         let value: Value = serde_json::from_str(raw).unwrap();
@@ -2063,6 +2354,43 @@ mod tests {
     }
 
     #[test]
+    fn metadata_only_plugin_folder_matches_r2modman_layout() {
+        let root = temp_root("metadata-plugin-folder");
+        let package = root.join("MonoDetour_BepInEx_5.zip");
+        {
+            let file = std::fs::File::create(&package).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let options: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file("README.md", options).unwrap();
+            zip.write_all(b"# MonoDetour").unwrap();
+            zip.start_file("manifest.json", options).unwrap();
+            zip.write_all(br#"{"name":"MonoDetour_BepInEx_5"}"#).unwrap();
+            zip.start_file("core/Core.dll", options).unwrap();
+            zip.write_all(b"core dll").unwrap();
+            zip.start_file("patchers/Patcher.dll", options).unwrap();
+            zip.write_all(b"patcher dll").unwrap();
+            zip.finish().unwrap();
+        }
+        let item = ThunderMod {
+            namespace: "MonoDetour".into(),
+            name: "MonoDetour_BepInEx_5".into(),
+            version: "0.7.1900".into(),
+            ..Default::default()
+        };
+
+        let record = install_package(&package, &root.to_string_lossy(), &item).unwrap();
+        let plugin = root.join("BepInEx/plugins/MonoDetour-MonoDetour_BepInEx_5");
+        assert!(plugin.join("README.md").is_file());
+        assert!(plugin.join("manifest.json").is_file());
+        assert!(!plugin.join("Core.dll").exists());
+        assert!(root.join("BepInEx/core/MonoDetour-MonoDetour_BepInEx_5/Core.dll").is_file());
+        assert!(root.join("BepInEx/patchers/MonoDetour-MonoDetour_BepInEx_5/Patcher.dll").is_file());
+        assert!(record.files.iter().any(|f| f.rel.ends_with("MonoDetour_BepInEx_5/README.md")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn disable_mod_appends_old_and_enable_restores_it() {
         let root = temp_root("toggle-mod");
         let plugin = root.join("BepInEx/plugins/DemoMod");
@@ -2107,6 +2435,44 @@ mod tests {
         let saved = load_installed(&root.to_string_lossy());
         assert!(saved[0].enabled);
         assert!(saved[0].files.iter().all(|f| !f.rel.ends_with(".old")));
+    }
+
+    #[test]
+    fn disable_mod_without_plugins_dir_still_toggles_patcher_files() {
+        let root = temp_root("toggle-patcher-only");
+        let patcher = root.join("BepInEx/patchers/OnlyPatcher");
+        std::fs::create_dir_all(&patcher).unwrap();
+        std::fs::write(patcher.join("Patcher.dll"), b"dll").unwrap();
+        let record = InstalledRecord {
+            key: "team-OnlyPatcher".into(),
+            name: "OnlyPatcher".into(),
+            namespace: "team".into(),
+            version: "1.0".into(),
+            folder: "OnlyPatcher".into(),
+            installed_at: "2026-12-09".into(),
+            framework: false,
+            files: vec![InstalledFile {
+                rel: "BepInEx/patchers/OnlyPatcher/Patcher.dll".into(),
+                sha256: String::new(),
+            }],
+            description: String::new(),
+            readme: String::new(),
+            enabled: true,
+        };
+        save_installed(&root, &[record]).unwrap();
+
+        set_mod_enabled(&root.to_string_lossy(), "team-OnlyPatcher", false).unwrap();
+        assert!(!patcher.join("Patcher.dll").exists());
+        assert!(patcher.join("Patcher.dll.old").exists());
+        let saved = load_installed(&root.to_string_lossy());
+        assert!(!saved[0].enabled);
+        assert!(saved[0].files[0].rel.ends_with(".old"));
+
+        set_mod_enabled(&root.to_string_lossy(), "team-OnlyPatcher", true).unwrap();
+        assert!(patcher.join("Patcher.dll").exists());
+        let saved = load_installed(&root.to_string_lossy());
+        assert!(saved[0].enabled);
+        assert!(!saved[0].files[0].rel.ends_with(".old"));
     }
 
     #[test]
