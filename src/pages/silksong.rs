@@ -10,7 +10,7 @@ use gpui::{
 
 use crate::app::AppRoot;
 use crate::backend::{config, launch, thunderstore};
-use crate::state::{Dialog, DialogAction, Page, SilkViewMode};
+use crate::state::{Dialog, DialogAction, SilkViewMode};
 use crate::theme::*;
 use crate::widgets::*;
 
@@ -88,39 +88,6 @@ impl AppRoot {
                             )
                             .child(divider())
                             .child(faint(format!("插件目录：{plugins}"))),
-                    )
-                    .child(
-                        card()
-                            .p(px(16.))
-                            .gap(px(10.))
-                            .child(section_head("download", "在线模组"))
-                            .child(description_box(
-                                "从 Thunderstore 丝之歌社区挑选 BepInEx Mod，点详情里的「安装」即可放进 BepInEx 目录。",
-                            ))
-                            .child(
-                                row()
-                                    .gap(px(8.))
-                                    .child(
-                                        btn_icon("去在线模组", "cloud", Btn::Primary)
-                                            .id("silk-btn-online")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.state.page = Page::Online;
-                                                this.ensure_silk_list(cx);
-                                                this.ensure_silk_detail(cx);
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        btn_icon("打开 Thunderstore 社区", "external", Btn::Subtle)
-                                            .id("silk-btn-community")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if let Err(e) = launch::open_url(COMMUNITY_URL) {
-                                                    this.state.log_error(e);
-                                                }
-                                                cx.notify();
-                                            })),
-                                    ),
-                            ),
                     )
                     .child(
                         card()
@@ -571,55 +538,59 @@ impl AppRoot {
                 )))
                 .child(divider())
                 .child(
-                    row()
-                        .gap(px(6.))
+                    col()
+                        .gap(px(8.))
                         .w_full()
                         .child(
-                            btn_icon(if enabled { "停用" } else { "启用" }, "power", Btn::Subtle)
-                                .flex_1()
-                                .min_w(px(0.))
-                                .id("silk-local-toggle")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let path = this.state.silksong_game_path.clone();
-                                    let enabled_now = this
-                                        .state
-                                        .silk
-                                        .installed
-                                        .iter()
-                                        .find(|r| r.key == key_for_toggle)
-                                        .map(|r| r.enabled)
-                                        .unwrap_or(enabled);
-                                    match thunderstore::set_mod_enabled(&path, &key_for_toggle, !enabled_now) {
-                                        Ok(()) => {
-                                            if enabled_now {
-                                                this.state.log_warning(format!(
-                                                    "已停用：{key_for_toggle}"
-                                                ));
-                                            } else {
-                                                this.state.log_success(format!(
-                                                    "已启用：{key_for_toggle}"
-                                                ));
+                            row()
+                                .gap(px(10.))
+                                .w_full()
+                                .child(
+                                    btn_icon(if enabled { "停用" } else { "启用" }, "power", Btn::Subtle)
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .id("silk-local-toggle")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let path = this.state.silksong_game_path.clone();
+                                            let enabled_now = this
+                                                .state
+                                                .silk
+                                                .installed
+                                                .iter()
+                                                .find(|r| r.key == key_for_toggle)
+                                                .map(|r| r.enabled)
+                                                .unwrap_or(enabled);
+                                            match thunderstore::set_mod_enabled(&path, &key_for_toggle, !enabled_now) {
+                                                Ok(()) => {
+                                                    if enabled_now {
+                                                        this.state.log_warning(format!(
+                                                            "已停用：{key_for_toggle}"
+                                                        ));
+                                                    } else {
+                                                        this.state.log_success(format!(
+                                                            "已启用：{key_for_toggle}"
+                                                        ));
+                                                    }
+                                                    this.state.refresh_silk_installed();
+                                                }
+                                                Err(e) => this.state.show_error("操作失败", e),
                                             }
-                                            this.state.refresh_silk_installed();
-                                        }
-                                        Err(e) => this.state.show_error("操作失败", e),
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            btn_icon("打开插件文件夹", "folder", Btn::Subtle)
-                                .flex_1()
-                                .min_w(px(0.))
-                                .id("silk-local-open")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_silk_folder(folder.clone(), cx);
-                                })),
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    btn_icon("打开插件文件夹", "folder", Btn::Subtle)
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .id("silk-local-open")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_silk_folder(folder.clone(), cx);
+                                        })),
+                                ),
                         )
                         .child(
                             btn_icon("卸载", "trash", Btn::Danger)
-                                .flex_1()
-                                .min_w(px(0.))
+                                .w_full()
                                 .id("silk-local-uninstall")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.uninstall_silk(key.clone(), cx);
@@ -1134,7 +1105,7 @@ impl AppRoot {
                         } else if detail_loading && !detail_ready {
                             btn_disabled("详情加载中…").w_full().id("silk-online-install")
                         } else {
-                            btn_icon("安装到 BepInEx", "download", Btn::Primary)
+                            btn_icon("安装", "download", Btn::Primary)
                                 .w_full()
                                 .id("silk-online-install")
                                 .on_click(cx.listener(move |this, _, _, cx| {

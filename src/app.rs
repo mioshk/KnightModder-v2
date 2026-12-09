@@ -1985,7 +1985,11 @@ impl AppRoot {
                                         .child(div().flex_1())
                                         .child(dot(if version_ok { SUCCESS } else { DANGER })),
                                 )
-                                .child(faint(format!("{} · {}", mode.name(), version_text))),
+                                .child(faint(if mode == Mode::BepInEx {
+                                    version_text.clone()
+                                } else {
+                                    format!("{} · {}", mode.name(), version_text)
+                                })),
                         )
                         .child({
                             // 丝之歌（BepInEx）和 r2modman 一样分成 Mod 版 / 原版两个入口；
@@ -2371,7 +2375,7 @@ impl AppRoot {
                 row()
                     .gap(px(18.))
                     .items_start()
-                    .child(self.game_card(cx, Game::Hollow, "完整支持 1.5.78", true))
+                    .child(self.game_card(cx, Game::Hollow, "请将游戏版本退至1.5.78", true))
                     .child(self.game_card(cx, Game::Silksong, "从 Thunderstore 获取 BepInEx Mod", false)),
             )
             .child(faint(path_hint))
@@ -2392,7 +2396,7 @@ impl AppRoot {
         let mut modes = col().gap(px(8.));
         if hollow {
             modes = modes.child(
-                btn_icon("用 Modding API 进入", "play", Btn::Primary)
+                btn_icon("进入 Mod 版", "play", Btn::Primary)
                     .w_full()
                     .id("mode-api")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2402,7 +2406,7 @@ impl AppRoot {
             );
         } else {
             modes = modes.child(
-                btn_icon("用 BepInEx 进入", "download", Btn::Primary)
+                btn_icon("进入 Mod 版", "play", Btn::Primary)
                     .w_full()
                     .id("mode-bepinex-ss")
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -2440,9 +2444,9 @@ impl AppRoot {
                             )
                             .child(div().flex_1())
                             .child(if hollow {
-                                badge("完整支持", SUCCESS, SUCCESS_SOFT)
+                                badge("目前仅支持Modding API", SUCCESS, SUCCESS_SOFT)
                             } else {
-                                badge("Thunderstore", ACCENT, ACCENT_SOFT)
+                                badge("BepInEx", ACCENT, ACCENT_SOFT)
                             }),
                     )
                     .child(faint(game.desc()))
