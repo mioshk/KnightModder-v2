@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::backend::config;
 use crate::backend::mods::{self, LocalMod};
-use crate::backend::net::{self, OnlineMod};
+use crate::backend::net::{self, DownloadControl, OnlineMod};
 use crate::backend::{Msg, Reporter};
 
 pub struct Installed {
@@ -81,7 +81,11 @@ pub fn install(
     force: bool,
     report: Reporter<'_>,
     progress: &mut dyn FnMut(u64, u64),
+    control: &DownloadControl,
 ) -> Result<Installed, String> {
+    if control.is_canceled() {
+        return Err(net::CANCELLED.to_string());
+    }
     if game_path.trim().is_empty() {
         return Err("还没有选择游戏目录".to_string());
     }
@@ -115,6 +119,9 @@ pub fn install(
     let mut last = Installed { name: target.name.clone(), version: target.version.clone() };
 
     for (index, task) in tasks.iter().enumerate() {
+        if control.is_canceled() {
+            return Err(net::CANCELLED.to_string());
+        }
         if index > 0 {
             report(Msg::info(format!("接着安装依赖：{}", task.display_name())));
         }
@@ -132,7 +139,7 @@ pub fn install(
                 report(Msg::success(format!("命中本地下载缓存：{}", file_name(&path))));
                 path
             }
-            None => download_package(task, &mut *report, &mut *progress)?,
+            None => download_package(task, &mut *report, &mut *progress, control)?,
         };
 
         let package_sha = sha256_of(&package)?;
@@ -210,6 +217,7 @@ fn download_package(
     online: &OnlineMod,
     report: Reporter<'_>,
     progress: &mut dyn FnMut(u64, u64),
+    control: &DownloadControl,
 ) -> Result<PathBuf, String> {
     let link = online.link.trim();
     if link.is_empty() {
@@ -226,8 +234,14 @@ fn download_package(
         online.display_name(),
         online.version
     )));
-    let bytes = net::fetch_bytes_with_progress(link, progress)
-        .map_err(|e| format!("下载 {} 失败：{e}", online.display_name()))?;
+    let bytes = match net::fetch_bytes_with_progress_control(link, progress, control) {
+        Ok(bytes) => bytes,
+        Err(e) if net::is_cancelled(&e) => {
+            let _ = std::fs::remove_file(&part);
+            return Err(e);
+        }
+        Err(e) => return Err(format!("下载 {} 失败：{e}", online.display_name())),
+    };
     std::fs::write(&part, &bytes).map_err(|e| format!("写入下载文件失败：{e}"))?;
     std::fs::rename(&part, &dest).map_err(|e| format!("保存下载文件失败：{e}"))?;
     Ok(dest)

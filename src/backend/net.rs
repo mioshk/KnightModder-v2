@@ -7,7 +7,9 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -17,9 +19,13 @@ use crate::backend::refs;
 
 const MODLINKS_PATH: &str = "ModLinks.xml";
 
-/// 国内可直连的 GitHub 加速前缀。顺序按「raw/release 都可用且较快」优先；
-/// 直连只作为最后一个兜底，避免无代理用户卡在第一个候选上。
+/// GitHub 加速节点。前四个和 gh-proxy 官网当前转换器完全一致，
+/// 官网把 v4.gh-proxy.org 标为推荐节点；老域名留在后面兜底，不删。
 const GITHUB_PROXIES: &[&str] = &[
+    "https://v4.gh-proxy.org/",
+    "https://gh-proxy.org/",
+    "https://v6.gh-proxy.org/",
+    "https://cdn.gh-proxy.org/",
     "https://gh-proxy.com/",
     "https://ghfast.top/",
     "https://ghproxy.net/",
@@ -145,19 +151,50 @@ fn translations_sources() -> Vec<String> {
     modlinks_sources_for(&format!("{owner}/{repo}"), &refs.translations_path())
 }
 
-/// 从系统代理设置里取 HTTP 代理（Clash 之类默认只设 WinINET，不设环境变量）。
+/// 把代理值规范成 ureq 能用的 HTTP 代理。
+/// 当前没开 socks-proxy feature，socks5:// 必须跳过，不能拼成 http://socks5://...。
+fn normalize_proxy(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.to_ascii_lowercase().starts_with("socks") {
+        return None;
+    }
+    if raw.starts_with("http://") || raw.starts_with("https://") {
+        Some(raw.to_string())
+    } else {
+        Some(format!("http://{raw}"))
+    }
+}
+
+/// 环境变量代理。ureq 编译时没开 proxy-from-env，必须自己读，
+/// 否则只在终端/启动器里设了 HTTPS_PROXY 的用户会一直走直连超时。
+fn env_proxy() -> Option<String> {
+    for key in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+        if let Ok(raw) = std::env::var(key) {
+            if let Some(proxy) = normalize_proxy(&raw) {
+                return Some(proxy);
+            }
+        }
+    }
+    None
+}
+
+/// 从 WinINET 设置或环境变量里取 HTTP 代理。
+/// 镜像是否走代理由 DownloadRoute 决定，这里只负责拿到地址。
 fn system_proxy() -> Option<String> {
-    let key = windows_registry::CURRENT_USER
+    let key = match windows_registry::CURRENT_USER
         .open(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings")
-        .ok()?;
+    {
+        Ok(key) => key,
+        Err(_) => return env_proxy(),
+    };
     let enabled = key.get_u32("ProxyEnable").unwrap_or(0);
     if enabled == 0 {
-        return None;
+        return env_proxy();
     }
     let raw = key.get_string("ProxyServer").ok()?;
     let raw = raw.trim().to_string();
     if raw.is_empty() {
-        return None;
+        return env_proxy();
     }
     // 可能是 "127.0.0.1:7890"，也可能是 "http=127.0.0.1:7890;https=127.0.0.1:7890"
     let host = if let Some(rest) = raw.split("https=").nth(1) {
@@ -167,26 +204,75 @@ fn system_proxy() -> Option<String> {
     } else {
         raw
     };
-    let host = host.trim().to_string();
-    if host.is_empty() {
-        None
-    } else if host.starts_with("http://") || host.starts_with("https://") {
-        Some(host)
-    } else {
-        Some(format!("http://{host}"))
-    }
+    normalize_proxy(&host).or_else(env_proxy)
 }
 
 /// XML / JSON 等元数据请求：失败要快，别让用户等。
 const METADATA_TIMEOUT: Duration = Duration::from_secs(15);
-/// 安装包动辄几十 MB，15 秒会在下载途中被掐断，报出误导性的 os error 10060。
+/// 小文件一次性下载的总超时；大文件不再用它，改用读空闲超时 + Range 续传。
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
+/// 单个下载源连续多少秒没有新数据就判定卡死，立刻续传或换源。
+const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(12);
+/// 单个下载源（含续传）最多占用的时间，避免候选多时整体等太久。
+const DOWNLOAD_CANDIDATE_BUDGET: Duration = Duration::from_secs(75);
+/// 同一个源拿到部分数据后最多续传几次。
+const MAX_RESUME_ATTEMPTS: usize = 3;
+pub(crate) const CANCELLED: &str = "下载已取消";
 
-fn agent_builder(timeout: Duration) -> ureq::AgentBuilder {
-    let mut builder = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(6))
-        .timeout(timeout);
+/// 单个下载任务的暂停/取消开关。UI 和后台线程各持一个克隆。
+#[derive(Clone, Default)]
+pub(crate) struct DownloadControl {
+    inner: Arc<DownloadControlInner>,
+}
 
+#[derive(Default)]
+struct DownloadControlInner {
+    canceled: AtomicBool,
+    paused: AtomicBool,
+}
+
+impl DownloadControl {
+    pub(crate) fn cancel(&self) {
+        self.inner.canceled.store(true, Ordering::Relaxed);
+        // 取消时顺手解除暂停，避免后台线程卡在暂停等待里收不到取消事件。
+        self.inner.paused.store(false, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_canceled(&self) -> bool {
+        self.inner.canceled.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_paused(&self, paused: bool) {
+        if !self.is_canceled() {
+            self.inner.paused.store(paused, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn is_paused(&self) -> bool {
+        self.inner.paused.load(Ordering::Relaxed)
+    }
+
+    /// 暂停期间就地等待，不关闭连接；用户继续后从当前字节接着读。
+    fn wait_while_paused(&self) -> Result<(), String> {
+        while self.is_paused() {
+            if self.is_canceled() {
+                return Err(CANCELLED.to_string());
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        if self.is_canceled() {
+            Err(CANCELLED.to_string())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn is_cancelled(error: &str) -> bool {
+    error == CANCELLED || error.contains(CANCELLED)
+}
+
+fn with_native_tls(mut builder: ureq::AgentBuilder) -> ureq::AgentBuilder {
     // ureq 2 的 `native-tls` feature 只是允许你自带连接器，不会默认启用；
     // 不显式设置的话所有 https 都会报 "no TLS backend is configured"。
     // Windows 下 native-tls 用系统的 Schannel，顺带用上了系统证书库。
@@ -196,8 +282,56 @@ fn agent_builder(timeout: Duration) -> ureq::AgentBuilder {
     builder
 }
 
-fn agent_with_proxy(timeout: Duration) -> ureq::Agent {
-    let mut builder = agent_builder(timeout);
+fn agent_builder(timeout: Duration) -> ureq::AgentBuilder {
+    with_native_tls(
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(6))
+            .timeout(timeout),
+    )
+}
+
+/// 大文件下载专用：只设读空闲超时，不设 `.timeout()`。
+/// ureq 2 文档明确 `.timeout()` 优先级高于 `.timeout_read()`，
+/// 一旦设了总超时，针对半死连接的空闲检测就会被覆盖掉。
+fn download_agent_builder() -> ureq::AgentBuilder {
+    with_native_tls(
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(6))
+            .timeout_read(DOWNLOAD_STALL_TIMEOUT),
+    )
+}
+
+/// 一次大文件下载尝试使用的出口。镜像两种都试，不再硬编码成只能直连。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DownloadRoute {
+    Direct,
+    SystemProxy,
+}
+
+impl DownloadRoute {
+    fn label(self) -> &'static str {
+        match self {
+            DownloadRoute::Direct => "直连",
+            DownloadRoute::SystemProxy => "系统代理",
+        }
+    }
+}
+
+/// 元数据请求仍按域名判断是否绕代理；大文件请直接用 agent_with_route。
+fn agent_with(builder: ureq::AgentBuilder, url: &str) -> ureq::Agent {
+    let route = if bypass_system_proxy(url) {
+        DownloadRoute::Direct
+    } else {
+        DownloadRoute::SystemProxy
+    };
+    agent_with_route(builder, route)
+}
+
+fn agent_with_route(builder: ureq::AgentBuilder, route: DownloadRoute) -> ureq::Agent {
+    if route == DownloadRoute::Direct {
+        return builder.build();
+    }
+    let mut builder = builder;
     if let Some(proxy) = system_proxy() {
         if let Ok(proxy) = ureq::Proxy::new(&proxy) {
             builder = builder.proxy(proxy);
@@ -206,10 +340,19 @@ fn agent_with_proxy(timeout: Duration) -> ureq::Agent {
     builder.build()
 }
 
-/// 国内加速域名必须绕过系统代理：用户的 Clash/VPN 常把这些域名也送去境外节点，
-/// 结果就是 ghfast / gh-proxy / ghproxy 全部 os error 10060，而 curl 直连却是 206。
+fn agent_with_proxy(timeout: Duration) -> ureq::Agent {
+    // 这里只给非国内加速域名用，实际代理由 agent_with 按 URL 决定。
+    agent_with(agent_builder(timeout), "https://github.com/")
+}
+
+/// 判断一个域名是否属于“国内加速”类。
+/// 元数据请求仍优先直连；大文件下载只用这个结果决定先试哪条路，另一条路照样会试。
 fn bypass_system_proxy(url: &str) -> bool {
     const DIRECT_HOSTS: &[&str] = &[
+        "v4.gh-proxy.org",
+        "gh-proxy.org",
+        "v6.gh-proxy.org",
+        "cdn.gh-proxy.org",
         "ghfast.top",
         "gh-proxy.com",
         "ghproxy.net",
@@ -276,19 +419,329 @@ pub(crate) fn fetch_bytes_timeout(url: &str, timeout: Duration) -> Result<Vec<u8
     Err(format!("所有下载源都失败（{}）", errors.join("；")))
 }
 
-/// 带进度回调的字节下载：GitHub 地址自动走多个国内代理，全部失败才退到直连。
+/// 单次下载拿到的片段。`replace=true` 表示服务端忽略了 Range，从头重发了整包。
+#[derive(Debug)]
+struct FetchPiece {
+    bytes: Vec<u8>,
+    total: u64,
+    replace: bool,
+}
+
+/// 下载失败时也可能已经拿到一部分数据，交给上层决定是否从断点续传。
+#[derive(Debug)]
+struct FetchFailure {
+    partial: Vec<u8>,
+    error: String,
+    replace: bool,
+}
+
+/// 同一个 URL 的一次尝试，带明确的出口类型。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FetchTarget {
+    url: String,
+    route: DownloadRoute,
+}
+
+/// 把每个候选 URL 展开成「直连 + 系统代理」两条路。
+/// 镜像优先直连（避免把国内域名送去境外节点），GitHub 原链优先代理。
+fn download_targets(url: &str, proxy_available: bool) -> Vec<FetchTarget> {
+    let mut targets = Vec::new();
+    for candidate in proxy_candidates(url) {
+        let mirror = bypass_system_proxy(&candidate);
+        let routes: &[DownloadRoute] = if mirror {
+            &[DownloadRoute::Direct, DownloadRoute::SystemProxy]
+        } else {
+            &[DownloadRoute::SystemProxy, DownloadRoute::Direct]
+        };
+        for &route in routes {
+            if route == DownloadRoute::SystemProxy && !proxy_available {
+                continue;
+            }
+            targets.push(FetchTarget { url: candidate.clone(), route });
+        }
+    }
+    targets
+}
+
+/// 把网络请求抽象出来，便于用脚本模拟「下到一半卡住」的回归测试。
+trait ChunkFetcher {
+    fn fetch(
+        &mut self,
+        url: &str,
+        start: u64,
+        route: DownloadRoute,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<FetchPiece, FetchFailure>;
+}
+
+fn content_range_start(header: Option<&str>) -> Option<u64> {
+    let range = header?.split_whitespace().nth(1)?;
+    range.split('-').next()?.parse::<u64>().ok()
+}
+
+fn content_range_total(header: Option<&str>) -> Option<u64> {
+    header?.rsplit('/').next()?.parse::<u64>().ok()
+}
+
+struct UreqChunkFetcher {
+    control: DownloadControl,
+}
+
+impl ChunkFetcher for UreqChunkFetcher {
+    fn fetch(
+        &mut self,
+        url: &str,
+        start: u64,
+        route: DownloadRoute,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<FetchPiece, FetchFailure> {
+        let cancelled = |error: String| FetchFailure {
+            partial: Vec::new(),
+            error,
+            replace: false,
+        };
+        self.control.wait_while_paused().map_err(cancelled)?;
+        let mut request = agent_with_route(download_agent_builder(), route)
+            .get(url)
+            .set("User-Agent", "KnightModder/0.1 (Rust)");
+        if start > 0 {
+            let range = format!("bytes={start}-");
+            request = request.set("Range", &range);
+        }
+        let response = request.call().map_err(|e| FetchFailure {
+            partial: Vec::new(),
+            error: e.to_string(),
+            replace: false,
+        })?;
+        let status = response.status();
+        let resumed = status == 206;
+        let range = response.header("Content-Range");
+
+        // 代理偶尔会返回 200 的错误说明页；把它当成功会污染 sha 校验和安装包缓存。
+        let content_type = response.header("Content-Type").unwrap_or("").to_ascii_lowercase();
+        if is_github_url(url) && content_type.contains("text/html") {
+            return Err(FetchFailure {
+                partial: Vec::new(),
+                error: "代理返回了网页而不是文件内容".to_string(),
+                replace: false,
+            });
+        }
+
+        if resumed && content_range_start(range) != Some(start) {
+            return Err(FetchFailure {
+                partial: Vec::new(),
+                error: format!("Range 响应起点不符（期望 {start}）"),
+                replace: true,
+            });
+        }
+        let replace = start > 0 && !resumed;
+        let base = if replace { 0 } else { start };
+        let total = if resumed {
+            content_range_total(range).unwrap_or(0)
+        } else {
+            response
+                .header("Content-Length")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+
+        let mut reader = response.into_reader();
+        let mut bytes = Vec::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        progress(base, total);
+        loop {
+            if let Err(e) = self.control.wait_while_paused() {
+                return Err(FetchFailure { partial: bytes, error: e, replace });
+            }
+            let read = match reader.read(&mut buf) {
+                Ok(read) => read,
+                Err(e) => {
+                    return Err(FetchFailure {
+                        partial: bytes,
+                        error: e.to_string(),
+                        replace,
+                    })
+                }
+            };
+            if read == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buf[..read]);
+            progress(base + bytes.len() as u64, total);
+        }
+        Ok(FetchPiece { bytes, total, replace })
+    }
+}
+
+/// 列表体积探测：HEAD 或 1 字节 Range 就够，不要把 Mod 包下载下来。
+/// ModLinks 上游没有 size 字段，但 GitHub/CDN 的 Content-Length 是准的。
+const SIZE_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const SIZE_PROBE_TARGET_LIMIT: usize = 6;
+const MAX_REASONABLE_SIZE: u64 = 4 * 1024 * 1024 * 1024;
+
+fn valid_remote_size(size: u64) -> Option<u64> {
+    (size > 0 && size <= MAX_REASONABLE_SIZE).then_some(size)
+}
+
+fn content_length_of(response: &ureq::Response) -> Option<u64> {
+    response
+        .header("Content-Length")
+        .and_then(|value| value.parse::<u64>().ok())
+        .and_then(valid_remote_size)
+}
+
+fn is_html_response(response: &ureq::Response) -> bool {
+    response
+        .header("Content-Type")
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .contains("text/html")
+}
+
+/// 取远端文件体积；HEAD 被拒时退回 `Range: bytes=0-0` 读 Content-Range。
+/// 只试前几条最可能成功的线路，避免 700 个 Mod 全部把八条代理轮流撞一遍。
+pub(crate) fn fetch_remote_size(url: &str) -> Option<u64> {
+    let url = url.trim();
+    if url.is_empty() {
+        return None;
+    }
+    let targets = download_targets(url, system_proxy().is_some());
+    for target in targets.into_iter().take(SIZE_PROBE_TARGET_LIMIT) {
+        let builder = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(6))
+            .timeout_read(SIZE_PROBE_TIMEOUT);
+        let agent = agent_with_route(with_native_tls(builder), target.route);
+
+        if let Ok(response) = agent
+            .head(&target.url)
+            .set("User-Agent", "KnightModder/0.1 (Rust)")
+            .call()
+        {
+            if !is_html_response(&response) {
+                if let Some(size) = content_length_of(&response) {
+                    return Some(size);
+                }
+            }
+        }
+
+        if let Ok(response) = agent
+            .get(&target.url)
+            .set("User-Agent", "KnightModder/0.1 (Rust)")
+            .set("Range", "bytes=0-0")
+            .call()
+        {
+            if is_html_response(&response) {
+                continue;
+            }
+            if let Some(size) = content_range_total(response.header("Content-Range"))
+                .and_then(valid_remote_size)
+            {
+                return Some(size);
+            }
+            if let Some(size) = content_length_of(&response) {
+                return Some(size);
+            }
+        }
+    }
+    None
+}
+
+/// 大文件下载：每个「URL × 出口」先整包试一次，拿到部分数据后改用 Range 续传；
+/// 卡死、内容不完整或续传次数用尽才切下一条路。API 包和 Thunderstore 包都走这里。
+fn download_with_fetcher(
+    targets: &[FetchTarget],
+    fetcher: &mut dyn ChunkFetcher,
+    progress: &mut dyn FnMut(u64, u64),
+    control: &DownloadControl,
+) -> Result<Vec<u8>, String> {
+    let mut errors = Vec::new();
+    for target in targets {
+        if control.is_canceled() {
+            return Err(CANCELLED.to_string());
+        }
+        // 换源/换出口时把进度清零，避免界面停在上一路卡住时的百分比。
+        progress(0, 0);
+        let started = Instant::now();
+        let mut bytes = Vec::new();
+        let mut attempts = 0usize;
+        let label = format!("{}({})", host_of(&target.url), target.route.label());
+        loop {
+            if control.is_canceled() {
+                return Err(CANCELLED.to_string());
+            }
+            if started.elapsed() >= DOWNLOAD_CANDIDATE_BUDGET {
+                errors.push(format!(
+                    "{label}: 下载超过 {} 秒，已切换下一条线路",
+                    DOWNLOAD_CANDIDATE_BUDGET.as_secs()
+                ));
+                break;
+            }
+            let start = bytes.len() as u64;
+            match fetcher.fetch(&target.url, start, target.route, progress) {
+                Ok(piece) => {
+                    if piece.replace {
+                        bytes = piece.bytes;
+                    } else {
+                        bytes.extend_from_slice(&piece.bytes);
+                    }
+                    // 有些源不给 Content-Length；正常读到 EOF 就当完成，交给调用方校验哈希。
+                    if piece.total == 0 || bytes.len() as u64 >= piece.total {
+                        return Ok(bytes);
+                    }
+                    attempts += 1;
+                    if attempts >= MAX_RESUME_ATTEMPTS {
+                        errors.push(format!(
+                            "{label}: 内容不完整（{}/{} 字节）",
+                            bytes.len(),
+                            piece.total
+                        ));
+                        break;
+                    }
+                }
+                Err(failure) => {
+                    if is_cancelled(&failure.error) {
+                        return Err(failure.error);
+                    }
+                    if failure.replace {
+                        bytes.clear();
+                    } else {
+                        bytes.extend(failure.partial);
+                    }
+                    attempts += 1;
+                    // 一个字节都没拿到就别在同一条线路上反复撞连接失败了。
+                    if bytes.is_empty() || attempts >= MAX_RESUME_ATTEMPTS {
+                        errors.push(format!("{label}: {}", failure.error));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Err(format!("所有下载线路都失败（{}）", errors.join("；")))
+}
+
+/// 带进度回调的字节下载：每个候选都尝试直连和系统代理两种出口。
+/// 有的用户直连 gh-proxy 快，有的用户只有走代理才快，这里不再替他们二选一。
 pub(crate) fn fetch_bytes_with_progress(
     url: &str,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<Vec<u8>, String> {
-    let mut errors = Vec::new();
-    for candidate in proxy_candidates(url) {
-        match fetch_once_bytes_with_timeout(&candidate, DOWNLOAD_TIMEOUT, progress) {
-            Ok(bytes) => return Ok(bytes),
-            Err(e) => errors.push(format!("{}: {e}", host_of(&candidate))),
-        }
-    }
-    Err(format!("所有下载源都失败（{}）", errors.join("；")))
+    fetch_bytes_with_progress_control(url, progress, &DownloadControl::default())
+}
+
+/// 可暂停/取消的大文件下载。控制开关由 UI 持有，后台读循环会协作检查。
+pub(crate) fn fetch_bytes_with_progress_control(
+    url: &str,
+    progress: &mut dyn FnMut(u64, u64),
+    control: &DownloadControl,
+) -> Result<Vec<u8>, String> {
+    let targets = download_targets(url, system_proxy().is_some());
+    download_with_fetcher(
+        &targets,
+        &mut UreqChunkFetcher { control: control.clone() },
+        progress,
+        control,
+    )
 }
 
 /// 单次请求。`total` 来自 Content-Length，读不到时用 0 表示未知。
@@ -722,6 +1175,37 @@ pub fn save_cached_modlinks(xml: &str, translations: Option<&str>) {
     }
 }
 
+fn mod_size_cache_path() -> PathBuf {
+    crate::backend::config::download_dir().join("ModLinksCN.sizes.json")
+}
+
+/// 体积探测结果缓存：下次启动列表一开始就带大小，不必再等网络。
+pub fn load_cached_mod_sizes() -> HashMap<String, u64> {
+    let Ok(text) = std::fs::read_to_string(mod_size_cache_path()) else {
+        return HashMap::new();
+    };
+    let Ok(raw) = serde_json::from_str::<HashMap<String, u64>>(&text) else {
+        return HashMap::new();
+    };
+    raw.into_iter()
+        .filter_map(|(name, size)| valid_remote_size(size).map(|size| (name, size)))
+        .collect()
+}
+
+pub fn save_cached_mod_sizes(sizes: &HashMap<String, u64>) {
+    let parent = crate::backend::config::download_dir();
+    let _ = std::fs::create_dir_all(&parent);
+    let clean: HashMap<&str, u64> = sizes
+        .iter()
+        .filter_map(|(name, size)| {
+            valid_remote_size(*size).map(|size| (name.as_str(), size))
+        })
+        .collect();
+    if let Ok(text) = serde_json::to_string_pretty(&clean) {
+        let _ = std::fs::write(mod_size_cache_path(), text);
+    }
+}
+
 /// 在线目录里没有日期字段，本地记录「首次出现 / 版本变化」时间供「最近更新」排序用。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModActivity {
@@ -1079,6 +1563,7 @@ fn child_text(node: &roxmltree::Node<'_, '_>, tag: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
 
     #[test]
     fn modlinks_sources_use_new_repository() {
@@ -1171,10 +1656,12 @@ mod tests {
         assert_eq!(urls.len(), GITHUB_PROXIES.len() + 1);
         assert_eq!(
             urls[0],
-            "https://gh-proxy.com/https://github.com/o/r/releases/download/v1/Mod.zip"
+            "https://v4.gh-proxy.org/https://github.com/o/r/releases/download/v1/Mod.zip"
         );
         assert!(urls.iter().any(|url| url
-            == "https://ghfast.top/https://github.com/o/r/releases/download/v1/Mod.zip"));
+            == "https://gh-proxy.org/https://github.com/o/r/releases/download/v1/Mod.zip"));
+        assert!(urls.iter().any(|url| url
+            == "https://gh-proxy.com/https://github.com/o/r/releases/download/v1/Mod.zip"));
         assert_eq!(urls.last().unwrap(), original);
     }
 
@@ -1253,6 +1740,10 @@ mod tests {
     #[test]
     fn domestic_mirrors_bypass_system_proxy() {
         for url in [
+            "https://v4.gh-proxy.org/https://github.com/o/r/releases/download/v1/x.zip",
+            "https://gh-proxy.org/https://github.com/o/r/releases/download/v1/x.zip",
+            "https://v6.gh-proxy.org/https://github.com/o/r/releases/download/v1/x.zip",
+            "https://cdn.gh-proxy.org/https://github.com/o/r/releases/download/v1/x.zip",
             "https://ghfast.top/https://github.com/o/r/releases/download/v1/x.zip",
             "https://gh-proxy.com/https://github.com/o/r/releases/download/v1/x.zip",
             "https://ghproxy.net/https://raw.githubusercontent.com/o/r/main/x.md",
@@ -1272,6 +1763,199 @@ mod tests {
         assert!(!bypass_system_proxy(
             "https://api.github.com/repos/hk-modding/api/releases/latest"
         ));
+    }
+
+    #[derive(Debug)]
+    enum ScriptStep {
+        Fail { partial: Vec<u8>, error: &'static str },
+        Done { bytes: Vec<u8>, total: u64, replace: bool },
+    }
+
+    struct ScriptedFetcher {
+        steps: VecDeque<ScriptStep>,
+        calls: Vec<(String, u64, DownloadRoute)>,
+    }
+
+    impl ScriptedFetcher {
+        fn new(steps: Vec<ScriptStep>) -> Self {
+            Self { steps: steps.into(), calls: Vec::new() }
+        }
+    }
+
+    impl ChunkFetcher for ScriptedFetcher {
+        fn fetch(
+            &mut self,
+            url: &str,
+            start: u64,
+            route: DownloadRoute,
+            progress: &mut dyn FnMut(u64, u64),
+        ) -> Result<FetchPiece, FetchFailure> {
+            self.calls.push((url.to_string(), start, route));
+            match self.steps.pop_front().expect("scripted fetcher ran out of steps") {
+                ScriptStep::Fail { partial, error } => {
+                    if !partial.is_empty() {
+                        progress(start + partial.len() as u64, partial.len() as u64 * 2);
+                    }
+                    Err(FetchFailure { partial, error: error.to_string(), replace: false })
+                }
+                ScriptStep::Done { bytes, total, replace } => {
+                    let base = if replace { 0 } else { start };
+                    progress(base, total);
+                    progress(base + bytes.len() as u64, total);
+                    Ok(FetchPiece { bytes, total, replace })
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn partial_download_resumes_from_same_candidate() {
+        let targets = vec![FetchTarget {
+            url: "https://gh-proxy.com/https://github.com/o/r/releases/download/v1/x.zip".to_string(),
+            route: DownloadRoute::Direct,
+        }];
+        let mut fetcher = ScriptedFetcher::new(vec![
+            ScriptStep::Fail {
+                partial: b"abc".to_vec(),
+                error: "timed out reading response",
+            },
+            ScriptStep::Done { bytes: b"def".to_vec(), total: 6, replace: false },
+        ]);
+        let mut progress = Vec::new();
+        let bytes = download_with_fetcher(
+            &targets,
+            &mut fetcher,
+            &mut |done, total| progress.push((done, total)),
+            &DownloadControl::default(),
+        )
+        .unwrap();
+
+        assert_eq!(bytes, b"abcdef".to_vec());
+        assert_eq!(
+            fetcher.calls,
+            vec![(targets[0].url.clone(), 0, DownloadRoute::Direct), (targets[0].url.clone(), 3, DownloadRoute::Direct)]
+        );
+        assert_eq!(progress.last(), Some(&(6, 6)));
+    }
+
+    #[test]
+    fn remote_size_bounds_reject_invalid_values() {
+        assert_eq!(valid_remote_size(0), None);
+        assert_eq!(valid_remote_size(4_850), Some(4_850));
+        assert_eq!(valid_remote_size(MAX_REASONABLE_SIZE + 1), None);
+    }
+
+    #[test]
+    fn download_control_pause_and_cancel_are_observed() {
+        let control = DownloadControl::default();
+        assert!(!control.is_paused());
+        assert!(!control.is_canceled());
+
+        control.set_paused(true);
+        assert!(control.is_paused());
+        control.set_paused(false);
+        assert!(!control.is_paused());
+
+        control.cancel();
+        assert!(control.is_canceled());
+        // 取消会顺手解除暂停，避免后台线程卡在暂停等待里。
+        control.set_paused(true);
+        assert!(!control.is_paused());
+        assert!(control.wait_while_paused().is_err());
+    }
+
+    #[test]
+    fn proxy_ignoring_range_replaces_partial_bytes() {
+        let targets = vec![FetchTarget {
+            url: "https://ghproxy.net/https://github.com/o/r/x.zip".to_string(),
+            route: DownloadRoute::SystemProxy,
+        }];
+        let mut fetcher = ScriptedFetcher::new(vec![
+            ScriptStep::Fail { partial: b"junk".to_vec(), error: "stalled" },
+            ScriptStep::Done { bytes: b"good".to_vec(), total: 4, replace: true },
+        ]);
+        let mut progress = Vec::new();
+        let bytes = download_with_fetcher(
+            &targets,
+            &mut fetcher,
+            &mut |done, total| progress.push((done, total)),
+            &DownloadControl::default(),
+        )
+        .unwrap();
+
+        assert_eq!(bytes, b"good".to_vec());
+        assert_eq!(fetcher.calls[1].1, 4);
+        assert!(progress.contains(&(0, 4)));
+    }
+
+    #[test]
+    fn direct_failure_retries_same_mirror_through_system_proxy() {
+        let url = "https://gh-proxy.com/https://github.com/o/r/x.zip".to_string();
+        let targets = vec![
+            FetchTarget { url: url.clone(), route: DownloadRoute::Direct },
+            FetchTarget { url: url.clone(), route: DownloadRoute::SystemProxy },
+        ];
+        let mut fetcher = ScriptedFetcher::new(vec![
+            ScriptStep::Fail { partial: Vec::new(), error: "timed out reading response" },
+            ScriptStep::Done { bytes: b"payload".to_vec(), total: 7, replace: false },
+        ]);
+        let mut progress = Vec::new();
+        let bytes = download_with_fetcher(
+            &targets,
+            &mut fetcher,
+            &mut |done, total| progress.push((done, total)),
+            &DownloadControl::default(),
+        )
+        .unwrap();
+
+        assert_eq!(bytes, b"payload".to_vec());
+        assert_eq!(
+            fetcher.calls,
+            vec![(url.clone(), 0, DownloadRoute::Direct), (url, 0, DownloadRoute::SystemProxy)]
+        );
+        assert_eq!(progress.iter().filter(|(done, total)| *done == 0 && *total == 0).count(), 2);
+    }
+
+    #[test]
+    fn download_targets_try_both_routes_in_the_right_order() {
+        let mirror = download_targets(
+            "https://gh-proxy.com/https://github.com/o/r/x.zip",
+            true,
+        );
+        // 已经是 gh-proxy 的地址不会再叠加前缀，只有这一条 URL，但两种出口都要试。
+        assert_eq!(mirror.len(), 2);
+        assert_eq!(mirror[0].route, DownloadRoute::Direct);
+        assert_eq!(mirror[1].route, DownloadRoute::SystemProxy);
+        assert_eq!(mirror[0].url, mirror[1].url);
+
+        let original = download_targets("https://github.com/o/r/x.zip", true);
+        let github = original
+            .iter()
+            .position(|target| target.url == "https://github.com/o/r/x.zip")
+            .unwrap();
+        assert_eq!(original[github].route, DownloadRoute::SystemProxy);
+        assert_eq!(original[github + 1].route, DownloadRoute::Direct);
+        assert_eq!(original[github].url, original[github + 1].url);
+
+        let no_proxy = download_targets("https://github.com/o/r/x.zip", false);
+        assert!(no_proxy.iter().all(|target| target.route == DownloadRoute::Direct));
+    }
+
+    #[test]
+    fn proxy_values_are_normalized_without_breaking_socks() {
+        assert_eq!(normalize_proxy("127.0.0.1:7890").as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(normalize_proxy(" http://127.0.0.1:7890 ").as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(normalize_proxy("socks5://127.0.0.1:7890"), None);
+        assert_eq!(normalize_proxy("  "), None);
+    }
+
+    #[test]
+    fn content_range_header_is_parsed() {
+        let header = Some("bytes 1048576-2097151/4194304");
+        assert_eq!(content_range_start(header), Some(1048576));
+        assert_eq!(content_range_total(header), Some(4194304));
+        assert_eq!(content_range_start(None), None);
+        assert_eq!(content_range_total(Some("bytes 0-1/*")), None);
     }
 
     #[test]

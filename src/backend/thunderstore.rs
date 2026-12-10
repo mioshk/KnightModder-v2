@@ -8,20 +8,30 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::backend::net::DownloadControl;
 use crate::backend::{config, fsutil, net, Msg};
+
+/// 多个 Mod 并发安装时，`.km-thunderstore.json` 的读-改-写必须串行。
+static RECORD_LOCK: Mutex<()> = Mutex::new(());
+/// r2modman 的做法：整站包索引只在启动时预热一次，安装时依赖树全在本地算。
+static PACKAGE_INDEX: OnceLock<Mutex<Option<Arc<PackageIndex>>>> = OnceLock::new();
 
 pub const COMMUNITY: &str = "hollow-knight-silksong";
 /// 丝之歌社区的 BepInEx 框架包，命名空间和包名都和初代社区的不同。
 const FRAMEWORK_NAMESPACE: &str = "silksong_modding";
 const FRAMEWORK_NAME: &str = "BepInExPack_Silksong";
 const BASE: &str = "https://thunderstore.io";
+/// 这个接口一次给出所有包的所有版本（含 dependencies / download_url），整站索引约 53 MB。
+/// 只在后台刷新，安装路径不再为每个依赖单独请求详情。
+const PACKAGE_INDEX_URL: &str = "https://thunderstore.io/api/v1/package/";
+const PACKAGE_INDEX_TTL_SECS: u64 = 6 * 60 * 60;
 const USER_AGENT: &str = "KnightModder/2.0 (Silksong BepInEx)";
 /// Cyberstorm 社区列表固定每页 20 条，接口忽略 page_size/limit。
 const LIST_PAGE_SIZE: usize = 20;
@@ -64,6 +74,9 @@ pub struct ThunderMod {
     /// 依赖字符串 `Owner-Name-Version`
     #[serde(default)]
     pub dependencies: Vec<String>,
+    /// 依赖是否已完整加载。列表页可能只有版本号，不能拿空依赖数组当“无依赖”。
+    #[serde(default)]
+    pub deps_loaded: bool,
     #[serde(default)]
     pub updated: String,
     /// Thunderstore `datetime_created`，本地“最新发布”排序用。
@@ -95,6 +108,47 @@ impl ThunderMod {
             "未知大小".to_string()
         }
     }
+}
+
+/// v1 包索引里的单个版本。安装只需要版本、依赖串、直链和大小，README 不参与安装。
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct PackageIndexVersion {
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub created: String,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+    #[serde(default)]
+    pub download_url: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub website_url: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub icon_url: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct PackageIndexEntry {
+    #[serde(default)]
+    pub namespace: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub versions: Vec<PackageIndexVersion>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct PackageIndex {
+    #[serde(default)]
+    pub saved_at: u64,
+    #[serde(default)]
+    pub entries: Vec<PackageIndexEntry>,
 }
 
 /// 一次 Cyberstorm 列表请求的结果。全量加载时 `page` 表示已合并的页数。
@@ -374,7 +428,12 @@ fn detail_cache_path(namespace: &str, name: &str) -> PathBuf {
 /// 上次看过的包详情（含 README），用于选中时先显示、后台再刷新。
 pub fn cached_detail(namespace: &str, name: &str) -> Option<ThunderMod> {
     let text = std::fs::read_to_string(detail_cache_path(namespace, name)).ok()?;
-    serde_json::from_str(&text).ok()
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let mut item: ThunderMod = serde_json::from_value(value.clone()).ok()?;
+    if value.get("dependencies").is_some() {
+        item.deps_loaded = true;
+    }
+    Some(item)
 }
 
 fn save_detail_cache(item: &ThunderMod) {
@@ -385,6 +444,172 @@ fn save_detail_cache(item: &ThunderMod) {
     if let Ok(text) = serde_json::to_string(item) {
         let _ = std::fs::write(path, text);
     }
+}
+
+fn package_index_path() -> PathBuf {
+    config::silksong_download_dir()
+        .join("thunderstore")
+        .join("package-index.json")
+}
+
+fn set_cached_package_index(index: PackageIndex) -> Arc<PackageIndex> {
+    let shared = Arc::new(index);
+    let slot = PACKAGE_INDEX.get_or_init(|| Mutex::new(None));
+    *slot.lock().unwrap() = Some(shared.clone());
+    shared
+}
+
+/// 启动时调用：磁盘上有 6 小时内的索引就直接用，否则后台刷新一次。
+pub fn refresh_package_index_if_stale() {
+    if cached_package_index().is_some() {
+        return;
+    }
+    let _ = refresh_package_index();
+}
+
+pub fn cached_package_index() -> Option<Arc<PackageIndex>> {
+    let slot = PACKAGE_INDEX.get_or_init(|| Mutex::new(None));
+    if let Some(index) = slot.lock().unwrap().clone() {
+        return Some(index);
+    }
+    let text = std::fs::read_to_string(package_index_path()).ok()?;
+    let index: PackageIndex = serde_json::from_str(&text).ok()?;
+    if now_secs().saturating_sub(index.saved_at) > PACKAGE_INDEX_TTL_SECS {
+        return None;
+    }
+    Some(set_cached_package_index(index))
+}
+
+fn parse_package_index(value: &Value) -> PackageIndex {
+    let list = value.as_array().cloned().unwrap_or_default();
+    let mut entries = Vec::with_capacity(list.len());
+    for package in list {
+        let namespace = jstr(&package, "owner");
+        let name = jstr(&package, "name");
+        if namespace.is_empty() || name.is_empty() {
+            continue;
+        }
+        let mut versions: Vec<PackageIndexVersion> = package
+            .get("versions")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|v| {
+                let version = jstr(&v, "version_number");
+                let download_url = jstr(&v, "download_url");
+                if version.is_empty() || download_url.is_empty() {
+                    return None;
+                }
+                let dependencies = v
+                    .get("dependencies")
+                    .and_then(Value::as_array)
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(|dep| dep.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Some(PackageIndexVersion {
+                    version,
+                    created: jstr(&v, "date_created"),
+                    active: v
+                        .get("is_active")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
+                    dependencies,
+                    download_url,
+                    size: ju64(&v, "file_size"),
+                    website_url: jstr(&v, "website_url"),
+                    description: jstr(&v, "description"),
+                    icon_url: jstr(&v, "icon"),
+                })
+            })
+            .collect();
+        if versions.is_empty() {
+            continue;
+        }
+        versions.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.version.cmp(&a.version)));
+        entries.push(PackageIndexEntry {
+            namespace,
+            name,
+            versions,
+        });
+    }
+    PackageIndex {
+        saved_at: now_secs(),
+        entries,
+    }
+}
+
+pub fn refresh_package_index() -> Result<(), String> {
+    // 这个响应约 53 MB，不能走元数据的 15 秒总超时；改用下载通道的读空闲超时。
+    // r2modman 也是把整份包目录先落到本地，安装时只在本地查依赖。
+    let bytes = net::fetch_bytes_with_progress_control(
+        PACKAGE_INDEX_URL,
+        &mut |_, _| {},
+        &DownloadControl::default(),
+    )?;
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("解析 Thunderstore 包索引失败：{e}"))?;
+    let index = parse_package_index(&value);
+    if index.entries.is_empty() {
+        return Err("Thunderstore 包索引是空的".to_string());
+    }
+    let path = package_index_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建索引目录失败：{e}"))?;
+    }
+    let text = serde_json::to_string(&index)
+        .map_err(|e| format!("序列化 Thunderstore 包索引失败：{e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("写入索引临时文件失败：{e}"))?;
+    let _ = std::fs::remove_file(&path);
+    std::fs::rename(&tmp, &path).map_err(|e| format!("保存 Thunderstore 包索引失败：{e}"))?;
+    set_cached_package_index(index);
+    Ok(())
+}
+
+fn thunder_mod_from_index(
+    index: &PackageIndex,
+    namespace: &str,
+    name: &str,
+    wanted_version: Option<&str>,
+) -> Option<ThunderMod> {
+    let entry = index.entries.iter().find(|entry| {
+        entry.namespace.eq_ignore_ascii_case(namespace)
+            && entry.name.eq_ignore_ascii_case(name)
+    })?;
+    let version = match wanted_version {
+        Some(wanted) => entry
+            .versions
+            .iter()
+            .find(|v| v.version.eq_ignore_ascii_case(wanted))
+            .or_else(|| entry.versions.iter().find(|v| v.active))
+            .or_else(|| entry.versions.first())?,
+        None => entry
+            .versions
+            .iter()
+            .find(|v| v.active)
+            .or_else(|| entry.versions.first())?,
+    };
+    if version.download_url.is_empty() {
+        return None;
+    }
+    Some(ThunderMod {
+        namespace: entry.namespace.clone(),
+        name: entry.name.clone(),
+        version: version.version.clone(),
+        download_url: version.download_url.clone(),
+        size: version.size,
+        website_url: version.website_url.clone(),
+        description: version.description.clone(),
+        icon_url: version.icon_url.clone(),
+        author: entry.namespace.clone(),
+        dependencies: version.dependencies.clone(),
+        deps_loaded: true,
+        ..Default::default()
+    })
 }
 
 fn icon_cache_path(url: &str) -> PathBuf {
@@ -790,6 +1015,7 @@ pub fn fetch_detail_with_hint(
         size: ju64(data, "size"),
         categories,
         dependencies,
+        deps_loaded: true,
         updated: jstr(data, "version_created"),
         is_pinned: data.get("is_pinned").and_then(Value::as_bool).unwrap_or(false),
         is_deprecated: data.get("is_deprecated").and_then(Value::as_bool).unwrap_or(false),
@@ -831,6 +1057,7 @@ pub fn download_package(
     url: &str,
     file_name: &str,
     progress: &mut dyn FnMut(u64, u64),
+    control: &DownloadControl,
 ) -> Result<PathBuf, String> {
     let dir = config::silksong_download_dir().join("thunderstore");
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建下载目录失败：{e}"))?;
@@ -846,7 +1073,14 @@ pub fn download_package(
         progress(len, len);
         return Ok(target);
     }
-    let bytes = net::fetch_bytes_with_progress(url, progress)?;
+    let bytes = match net::fetch_bytes_with_progress_control(url, progress, control) {
+        Ok(bytes) => bytes,
+        Err(e) if net::is_cancelled(&e) => {
+            let _ = std::fs::remove_file(&part);
+            return Err(e);
+        }
+        Err(e) => return Err(e),
+    };
     if bytes.len() < 128 || bytes.starts_with(b"<") {
         return Err("下载到的不是 Mod 压缩包（服务器返回了网页）".to_string());
     }
@@ -910,8 +1144,18 @@ pub fn load_installed(game_root: &str) -> Vec<InstalledRecord> {
         .filter(|record| record_still_installed(root, record))
         .collect();
     cleanup_empty_dirs(game_root);
-    list.sort_by(|a, b| b.installed_at.cmp(&a.installed_at));
+    sort_installed_records(&mut list);
     list
+}
+
+/// 安装时间相同的包必须再按唯一键排序：记录底层是 HashMap，
+/// 只按 installed_at 排会把同日安装项的相对顺序交给随机哈希，刷新一次就乱一次。
+fn sort_installed_records(list: &mut [InstalledRecord]) {
+    list.sort_by(|a, b| {
+        b.installed_at
+            .cmp(&a.installed_at)
+            .then_with(|| a.key.cmp(&b.key))
+    });
 }
 
 fn load_records_map(game_root: &Path) -> HashMap<String, InstalledRecord> {
@@ -1425,6 +1669,7 @@ pub fn install_package(
         readme: item.readme.clone(),
         enabled: true,
     };
+    let _guard = RECORD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut list = load_installed(game_root);
     list.retain(|r| !r.key.eq_ignore_ascii_case(&record.key));
     list.push(record.clone());
@@ -1682,24 +1927,26 @@ pub fn uninstall(game_root: &str, key: &str) -> Result<(), String> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn collect_dependencies<F>(
+fn collect_dependencies<R, F>(
     item: &ThunderMod,
     game_root: &str,
     visited: &mut HashSet<String>,
     installed: &HashSet<String>,
     framework_installed: &mut bool,
     order: &mut Vec<ThunderMod>,
+    resolver: &mut R,
     report: &mut F,
     depth: usize,
 ) -> Result<(), String>
 where
+    R: FnMut(&str, &str, Option<&str>) -> Result<ThunderMod, String>,
     F: FnMut(Msg),
 {
     if depth > 12 {
         return Err("Thunderstore 依赖层级过深，已停止安装".to_string());
     }
     for dep_text in &item.dependencies {
-        let Some((namespace, name, _version)) = parse_dependency(dep_text) else { continue };
+        let Some((namespace, name, version)) = parse_dependency(dep_text) else { continue };
         let raw_key = format!("{namespace}-{name}");
         // 依赖里可能写的是初代社区的 BepInExPack 别名，统一映射到丝之歌框架包。
         let (namespace, name) = if is_framework_key(&raw_key) {
@@ -1714,8 +1961,15 @@ where
         if is_framework_key(&key) && *framework_installed {
             continue;
         }
-        report(Msg::info(format!("正在解析依赖 {name}…")));
-        let mut dep = fetch_detail(&namespace, &name)?;
+        let wanted = if version.is_empty() { None } else { Some(version.as_str()) };
+        let cached = cached_detail(&namespace, &name).is_some()
+            || cached_package_index().and_then(|idx| {
+                thunder_mod_from_index(idx.as_ref(), &namespace, &name, wanted)
+            }).is_some();
+        if !cached {
+            report(Msg::info(format!("正在解析依赖 {name}…")));
+        }
+        let mut dep = resolver(&namespace, &name, wanted)?;
         if dep.namespace.is_empty() {
             dep.namespace = namespace.clone();
         }
@@ -1729,6 +1983,7 @@ where
             installed,
             framework_installed,
             order,
+            resolver,
             report,
             depth + 1,
         )?;
@@ -1740,16 +1995,62 @@ where
     Ok(())
 }
 
-/// UI 传入的详情可能来自旧缓存；安装时一律先拿线上最新详情，避免依赖树停留在旧版本。
-/// 只有当前信息本身完整时，联网失败才允许退回，保证离线仍能安装已缓存的包。
-fn resolve_install_target<F>(item: &ThunderMod, mut fetch: F) -> Result<ThunderMod, String>
+/// 安装路径的详情解析顺序：本地包索引 → 详情缓存 → 网络。
+/// 网络只在本地两份数据都没有用到时发生；缓存命中时真正做到点击即下载。
+fn resolve_dependency_detail(
+    namespace: &str,
+    name: &str,
+    wanted_version: Option<&str>,
+) -> Result<ThunderMod, String> {
+    if let Some(index) = cached_package_index() {
+        if let Some(found) =
+            thunder_mod_from_index(index.as_ref(), namespace, name, wanted_version)
+        {
+            return Ok(found);
+        }
+    }
+    if let Some(mut cached) = cached_detail(namespace, name) {
+        if !cached.download_url.trim().is_empty() {
+            if cached.namespace.is_empty() {
+                cached.namespace = namespace.to_string();
+            }
+            if cached.name.is_empty() {
+                cached.name = name.to_string();
+            }
+            return Ok(cached);
+        }
+    }
+    fetch_detail(namespace, name)
+}
+
+/// 目标包优先用同版本的详情缓存；列表项若已带完整依赖也能直接用。
+fn resolve_install_target<R>(
+    item: &ThunderMod,
+    resolver: &mut R,
+) -> Result<ThunderMod, String>
 where
-    F: FnMut(&str, &str) -> Result<ThunderMod, String>,
+    R: FnMut(&str, &str, Option<&str>) -> Result<ThunderMod, String>,
 {
-    let mut target = match fetch(&item.namespace, &item.name) {
-        Ok(fresh) => fresh,
-        Err(e) if item.download_url.is_empty() || item.version.is_empty() => return Err(e),
-        Err(_) => item.clone(),
+    let cached = cached_detail(&item.namespace, &item.name)
+        .filter(|m| item.version.is_empty() || m.version.eq_ignore_ascii_case(&item.version))
+        .filter(|m| !m.download_url.trim().is_empty());
+    let mut target = if let Some(mut found) = cached {
+        if found.namespace.is_empty() {
+            found.namespace = item.namespace.clone();
+        }
+        if found.name.is_empty() {
+            found.name = item.name.clone();
+        }
+        found
+    } else if item.deps_loaded && !item.download_url.trim().is_empty() {
+        item.clone()
+    } else {
+        // 目标包永远取最新可用版本；精确版本只用于依赖解析。
+        match resolver(&item.namespace, &item.name, None) {
+            Ok(fresh) => fresh,
+            Err(e) if item.download_url.is_empty() || item.version.is_empty() => return Err(e),
+            Err(_) => item.clone(),
+        }
     };
     if target.namespace.is_empty() {
         target.namespace = item.namespace.clone();
@@ -1767,15 +2068,22 @@ pub fn install_from_thunderstore<F>(
     game_root: &str,
     report: &mut F,
     progress: &mut dyn FnMut(u64, u64),
+    control: &DownloadControl,
 ) -> Result<InstalledRecord, String>
 where
     F: FnMut(Msg),
 {
+    if control.is_canceled() {
+        return Err(net::CANCELLED.to_string());
+    }
     if game_root.trim().is_empty() {
         return Err("还没有选择游戏目录".to_string());
     }
-    report(Msg::info(format!("正在读取 {} 的最新版本信息…", item.name)));
-    let target = resolve_install_target(item, fetch_detail)?;
+    // 安装路径不再同步重建全量索引：它约 53 MB，在弱网下会直接卡住点击后的十秒。
+    // 索引只在启动后台预热；这里能拿到就用，拿不到就走详情缓存。
+    let mut resolver = resolve_dependency_detail;
+    report(Msg::info(format!("正在准备 {}…", item.name)));
+    let target = resolve_install_target(item, &mut resolver)?;
 
     let installed_list = load_installed(game_root);
     let installed: HashSet<String> = installed_list
@@ -1794,7 +2102,7 @@ where
     // 大部分 Mod 的依赖列表并不声明 BepInExPack，但没框架就一个都跑不起来。
     if !is_framework_key(&target_key) && !framework_installed {
         report(Msg::info("正在准备 BepInEx 框架包…"));
-        let framework = fetch_detail(FRAMEWORK_NAMESPACE, FRAMEWORK_NAME)?;
+        let framework = resolver(FRAMEWORK_NAMESPACE, FRAMEWORK_NAME, None)?;
         visited.insert(framework.key().to_ascii_lowercase());
         collect_dependencies(
             &framework,
@@ -1803,6 +2111,7 @@ where
             &installed,
             &mut framework_installed,
             &mut order,
+            &mut resolver,
             report,
             0,
         )?;
@@ -1817,6 +2126,7 @@ where
         &installed,
         &mut framework_installed,
         &mut order,
+        &mut resolver,
         report,
         0,
     )?;
@@ -1824,6 +2134,9 @@ where
 
     let mut installed_target = None;
     for mod_item in order {
+        if control.is_canceled() {
+            return Err(net::CANCELLED.to_string());
+        }
         report(Msg::info(format!(
             "开始下载 {} v{}",
             mod_item.name, mod_item.version
@@ -1834,7 +2147,7 @@ where
             safe_component(&mod_item.name),
             safe_component(&mod_item.version)
         );
-        let package = download_package(&mod_item.download_url, &file_name, progress)?;
+        let package = download_package(&mod_item.download_url, &file_name, progress, control)?;
         report(Msg::info(format!("正在安装 {} 到 BepInEx…", mod_item.name)));
         let record = install_package(&package, game_root, &mod_item)?;
         if mod_item.key().to_ascii_lowercase() == target_key {
@@ -1887,6 +2200,33 @@ mod tests {
         let path = std::env::temp_dir().join(format!("km-{tag}-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn installed_records_have_stable_order_when_timestamps_tie() {
+        let record = |key: &str, installed_at: &str| InstalledRecord {
+            key: key.into(),
+            name: key.into(),
+            namespace: "team".into(),
+            version: "1.0.0".into(),
+            folder: key.into(),
+            installed_at: installed_at.into(),
+            framework: false,
+            files: vec![],
+            description: String::new(),
+            readme: String::new(),
+            enabled: true,
+        };
+        let mut list = vec![
+            record("team-Zulu", "2026-12-08"),
+            record("team-Old", "2026-12-01"),
+            record("team-Alpha", "2026-12-08"),
+        ];
+        sort_installed_records(&mut list);
+        assert_eq!(
+            list.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(),
+            vec!["team-Alpha", "team-Zulu", "team-Old"]
+        );
     }
 
     #[test]
@@ -2243,33 +2583,255 @@ mod tests {
     }
 
     #[test]
-    fn install_target_refreshes_stale_but_complete_detail() {
+    fn package_index_resolves_install_and_dependencies_without_network() {
+        let raw = r#"[
+            {"owner":"km-index","name":"SilkLegacy","versions":[
+                {"version_number":"0.1.2","date_created":"2026-12-09T00:00:00Z","is_active":true,
+                 "dependencies":["ns-Dep-1.2.3"],"download_url":"https://cdn/new.zip","file_size":456},
+                {"version_number":"0.1.1","date_created":"2026-12-01T00:00:00Z","is_active":false,
+                 "dependencies":[],"download_url":"https://cdn/old.zip","file_size":123}
+            ]},
+            {"owner":"ns","name":"Dep","versions":[
+                {"version_number":"1.2.3","date_created":"2026-11-01T00:00:00Z","is_active":true,
+                 "dependencies":[],"download_url":"https://cdn/dep.zip","file_size":789}
+            ]}
+        ]"#;
+        let value: Value = serde_json::from_str(raw).unwrap();
+        let index = parse_package_index(&value);
         let stale = ThunderMod {
-            namespace: "watersaying".into(),
+            namespace: "km-index".into(),
             name: "SilkLegacy".into(),
             version: "0.1.1".into(),
-            download_url: "https://old.example/SilkLegacy.zip".into(),
+            download_url: "https://old.zip".into(),
+            ..Default::default()
+        };
+
+        let mut resolver = |namespace: &str, name: &str, wanted: Option<&str>| {
+            thunder_mod_from_index(&index, namespace, name, wanted)
+                .ok_or_else(|| "本地索引未命中".to_string())
+        };
+        let target = resolve_install_target(&stale, &mut resolver).unwrap();
+        assert_eq!(target.version, "0.1.2");
+        assert_eq!(target.download_url, "https://cdn/new.zip");
+
+        let root = temp_root("package-index-install");
+        let installed = HashSet::new();
+        let mut visited = HashSet::new();
+        let mut framework_installed = false;
+        let mut order = Vec::new();
+        let mut report = |_: Msg| {};
+        collect_dependencies(
+            &target,
+            &root.to_string_lossy(),
+            &mut visited,
+            &installed,
+            &mut framework_installed,
+            &mut order,
+            &mut resolver,
+            &mut report,
+            0,
+        )
+        .unwrap();
+        assert_eq!(order.len(), 1);
+        assert_eq!(order[0].key(), "ns-Dep");
+        assert_eq!(order[0].version, "1.2.3");
+    }
+
+    #[test]
+    fn install_uses_package_index_without_cached_detail_or_network() {
+        use std::io::Write;
+
+        let raw = r#"[
+            {"owner":"kmindexinstall","name":"Target","versions":[
+                {"version_number":"1.0.0","date_created":"2026-12-10T00:00:00Z","is_active":true,
+                 "dependencies":["kmindexinstall-Dep-9.9.9"],"download_url":"https://invalid.example/target.zip","file_size":456}
+            ]},
+            {"owner":"kmindexinstall","name":"Dep","versions":[
+                {"version_number":"9.9.9","date_created":"2026-12-10T00:00:00Z","is_active":true,
+                 "dependencies":[],"download_url":"https://invalid.example/dep.zip","file_size":789}
+            ]}
+        ]"#;
+        let value: Value = serde_json::from_str(raw).unwrap();
+        let _index = set_cached_package_index(parse_package_index(&value));
+
+        let root = temp_root("index-install");
+        let cache_dir = config::silksong_download_dir().join("thunderstore");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let target_zip = cache_dir.join("kmindexinstall-Target-1.0.0.zip");
+        let dep_zip = cache_dir.join("kmindexinstall-Dep-9.9.9.zip");
+        for (path, name) in [(&target_zip, "Target"), (&dep_zip, "Dep")] {
+            let file = std::fs::File::create(path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let options: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file("manifest.json", options).unwrap();
+            zip.write_all(format!(r#"{{"name":"{name}","version_number":"1.0.0"}}"#).as_bytes())
+                .unwrap();
+            zip.start_file(format!("plugins/{name}/{name}.dll"), options)
+                .unwrap();
+            zip.write_all(b"dll bytes").unwrap();
+            zip.finish().unwrap();
+        }
+
+        let framework = InstalledRecord {
+            key: "silksong_modding-BepInExPack_Silksong".into(),
+            name: "BepInExPack_Silksong".into(),
+            namespace: "silksong_modding".into(),
+            version: "1.0.3".into(),
+            folder: "BepInExPack_Silksong".into(),
+            installed_at: "2026-12-08".into(),
+            framework: true,
+            files: vec![InstalledFile {
+                rel: "BepInEx/winhttp.dll".into(),
+                sha256: String::new(),
+            }],
+            description: String::new(),
+            readme: String::new(),
+            enabled: true,
+        };
+        save_installed(&root, &[framework]).unwrap();
+        std::fs::create_dir_all(root.join("BepInEx")).unwrap();
+        std::fs::write(root.join("BepInEx/winhttp.dll"), b"doorstop").unwrap();
+
+        let item = ThunderMod {
+            namespace: "kmindexinstall".into(),
+            name: "Target".into(),
+            version: "0.0.1".into(),
+            download_url: String::new(),
+            dependencies: vec![],
+            ..Default::default()
+        };
+        let mut lines = Vec::new();
+        let result = install_from_thunderstore(
+            &item,
+            &root.to_string_lossy(),
+            &mut |msg: Msg| lines.push(msg.text),
+            &mut |_, _| {},
+            &DownloadControl::default(),
+        );
+        assert!(result.is_ok(), "索引命中应可直接安装：{:?}；日志={lines:?}", result.err());
+        assert!(
+            !lines.iter().any(|text| text.contains("正在解析依赖")),
+            "索引命中不应再联网解析依赖：{lines:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_file(&target_zip);
+        let _ = std::fs::remove_file(&dep_zip);
+    }
+
+    #[test]
+    fn install_reuses_cached_details_without_network() {
+        use std::io::Write;
+
+        let root = temp_root("cached-detail-install");
+        let cache_dir = config::silksong_download_dir().join("thunderstore");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let target = ThunderMod {
+            namespace: "km-cacheprobe".into(),
+            name: "Target".into(),
+            version: "1.0.0".into(),
+            download_url: "https://invalid.example/target.zip".into(),
+            dependencies: vec!["km-cacheprobe-Dep-1.0.0".into()],
+            ..Default::default()
+        };
+        let dep = ThunderMod {
+            namespace: "km-cacheprobe".into(),
+            name: "Dep".into(),
+            version: "1.0.0".into(),
+            download_url: "https://invalid.example/dep.zip".into(),
+            ..Default::default()
+        };
+        save_detail_cache(&target);
+        save_detail_cache(&dep);
+
+        let target_zip = cache_dir.join("km-cacheprobe-Target-1.0.0.zip");
+        let dep_zip = cache_dir.join("km-cacheprobe-Dep-1.0.0.zip");
+        for (path, name) in [(&target_zip, "Target"), (&dep_zip, "Dep")] {
+            let file = std::fs::File::create(path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let options: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file("manifest.json", options).unwrap();
+            zip.write_all(format!(r#"{{"name":"{name}","version_number":"1.0.0"}}"#).as_bytes())
+                .unwrap();
+            zip.start_file(format!("plugins/{name}/{name}.dll"), options)
+                .unwrap();
+            zip.write_all(b"dll bytes").unwrap();
+            zip.finish().unwrap();
+        }
+
+        // 假装框架已安装，避免测试被无关的框架包详情请求带偏。
+        let framework = InstalledRecord {
+            key: "silksong_modding-BepInExPack_Silksong".into(),
+            name: "BepInExPack_Silksong".into(),
+            namespace: "silksong_modding".into(),
+            version: "1.0.3".into(),
+            folder: "BepInExPack_Silksong".into(),
+            installed_at: "2026-12-08".into(),
+            framework: true,
+            files: vec![InstalledFile {
+                rel: "BepInEx/winhttp.dll".into(),
+                sha256: String::new(),
+            }],
+            description: String::new(),
+            readme: String::new(),
+            enabled: true,
+        };
+        save_installed(&root, &[framework]).unwrap();
+        std::fs::create_dir_all(root.join("BepInEx")).unwrap();
+        std::fs::write(root.join("BepInEx/winhttp.dll"), b"doorstop").unwrap();
+
+        let mut lines = Vec::new();
+        let result = install_from_thunderstore(
+            &target,
+            &root.to_string_lossy(),
+            &mut |msg: Msg| lines.push(msg.text),
+            &mut |_, _| {},
+            &DownloadControl::default(),
+        );
+        assert!(result.is_ok(), "缓存详情+缓存 zip 应可离线安装：{:?}", result.err());
+        assert!(
+            !lines.iter().any(|text| text.contains("正在解析依赖")),
+            "缓存命中的依赖不应再联网解析：{lines:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_file(detail_cache_path(&target.namespace, &target.name));
+        let _ = std::fs::remove_file(detail_cache_path(&dep.namespace, &dep.name));
+        let _ = std::fs::remove_file(&target_zip);
+        let _ = std::fs::remove_file(&dep_zip);
+    }
+
+    #[test]
+    fn install_target_refreshes_stale_but_complete_detail() {
+        let stale = ThunderMod {
+            namespace: "km-fresh-probe".into(),
+            name: "Missing".into(),
+            version: "0.1.1".into(),
+            download_url: "https://old.example/Missing.zip".into(),
             dependencies: vec!["silksong_modding-FsmUtil-0.3.16".into()],
             ..Default::default()
         };
         let fresh = ThunderMod {
             version: "0.1.2".into(),
-            download_url: "https://new.example/SilkLegacy.zip".into(),
+            download_url: "https://new.example/Missing.zip".into(),
             dependencies: vec!["Voidlings-Needleforge-0.10.0".into()],
             ..Default::default()
         };
 
-        let target = resolve_install_target(&stale, |namespace, name| {
-            assert_eq!(namespace, "watersaying");
-            assert_eq!(name, "SilkLegacy");
+        let target = resolve_install_target(&stale, &mut |namespace, name, wanted| {
+            assert_eq!(namespace, "km-fresh-probe");
+            assert_eq!(name, "Missing");
+            assert_eq!(wanted, None);
             Ok(fresh.clone())
         })
         .unwrap();
         assert_eq!(target.version, "0.1.2");
-        assert_eq!(target.download_url, "https://new.example/SilkLegacy.zip");
+        assert_eq!(target.download_url, "https://new.example/Missing.zip");
         assert!(target.dependencies.iter().any(|dep| dep.contains("Needleforge")));
 
-        let offline = resolve_install_target(&stale, |_, _| Err("离线".into())).unwrap();
+        let offline = resolve_install_target(&stale, &mut |_, _, _| Err("离线".into())).unwrap();
         assert_eq!(offline.version, "0.1.1");
     }
 

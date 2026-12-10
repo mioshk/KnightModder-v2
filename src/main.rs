@@ -78,6 +78,7 @@ fn main() {
             .ok();
 
         text_field::bind_keys(cx);
+        app::bind_ctrl_a(cx, &window);
         cx.activate(true);
     });
     // 主窗口全部关闭后，把还开着的扫码登录窗口一并收掉

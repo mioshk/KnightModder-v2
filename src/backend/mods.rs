@@ -6,6 +6,10 @@
 //! 停用就是移动目录/文件，不做任何压缩或重命名。
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// 并发安装多个 Mod 时，安装元数据是 read-modify-write 的共享文件，必须串行写。
+static RECORD_LOCK: Mutex<()> = Mutex::new(());
 
 use serde_json::Value;
 
@@ -189,6 +193,7 @@ pub fn record_install(
     sha256: &str,
     repository: &str,
 ) {
+    let _guard = RECORD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = Path::new(game_path);
     let file = metadata_file(root);
     let mut map = read_metadata(root);

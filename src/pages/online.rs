@@ -1,9 +1,9 @@
 use gpui::{
-    div, prelude::*, px, rgb, uniform_list, Context, FontWeight, IntoElement,
+    div, prelude::*, px, rgb, uniform_list, AnyElement, Context, FontWeight, IntoElement,
 };
 
 use crate::app::AppRoot;
-use crate::state::OnlineFilter;
+use crate::state::{format_size, OnlineFilter};
 use crate::theme::*;
 use crate::widgets::*;
 
@@ -70,7 +70,7 @@ impl AppRoot {
                         cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                             let mut rows = Vec::with_capacity(range.len());
                             for index in range {
-                                let Some((display, name, name_cn, tags)) =
+                                let Some((_display, name, name_cn, tags)) =
                                     row_source.get(index)
                                 else {
                                     continue;
@@ -81,35 +81,52 @@ impl AppRoot {
                                     name_cn.as_str()
                                 };
                                 let selected = this.state.online.selected == index;
-                                let installing =
-                                    this.state.online.installing.as_deref() == Some(display.as_str());
+                                // 每个 Mod 只认自己的任务：一个在下载时不能挡住另一行安装。
+                                let task = this.state.online.tasks.get(name).cloned();
                                 let installed = this.state.installed_version(name);
                                 let update_to = this.state.online_update_for(name);
-                                let pct = this
-                                    .state
-                                    .online
-                                    .progress
-                                    .map(|(done, total)| {
-                                        if total > 0 {
-                                            (done as f64 / total as f64 * 100.0).round() as u32
-                                        } else {
-                                            0
-                                        }
-                                    })
-                                    .unwrap_or(0);
-                                // 行内动作：装 / 更新 / 进度，和详情卡按钮同一套逻辑。
-                                // 三个分支都返回 Stateful<Div>、共用同一个 id，重渲染时
-                                // 状态连续；按钮与「选中区」是兄弟节点（父子都挂 click 时
+                                // 行内动作：装 / 更新 / 自己的进度和暂停取消按钮。
+                                // 按钮与「选中区」是兄弟节点（父子都挂 click 时
                                 // gpui 的嵌套行为不可靠，实测常只有一层能收到事件）。
                                 let action_id = ("online-row-action", index);
-                                let action = if installing {
-                                    btn_disabled(if pct > 0 {
-                                        format!("{pct}%")
-                                    } else {
-                                        "安装中".to_string()
-                                    })
-                                    .w(px(64.))
-                                    .id(action_id)
+                                let action: AnyElement = if let Some(task) = task {
+                                    let pause_key = name.clone();
+                                    let cancel_key = name.clone();
+                                    row()
+                                        .gap(px(4.))
+                                        .w(px(168.))
+                                        .items_center()
+                                        .child(
+                                            col()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .gap(px(2.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(FS_XS))
+                                                        .text_color(rgb(TEXT_MUTED))
+                                                        .whitespace_nowrap()
+                                                        .child(task.status_text()),
+                                                )
+                                                .child(progress_bar(task.percent())),
+                                        )
+                                        .child(
+                                            btn(if task.paused { "继续" } else { "暂停" }, Btn::Subtle)
+                                                .w(px(48.))
+                                                .id(("online-pause", index))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_online_pause(pause_key.clone(), cx);
+                                                })),
+                                        )
+                                        .child(
+                                            btn("取消", Btn::Subtle)
+                                                .w(px(48.))
+                                                .id(("online-cancel", index))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.cancel_online(cancel_key.clone(), cx);
+                                                })),
+                                        )
+                                        .into_any_element()
                                 } else if update_to.is_some() {
                                     btn("更新", Btn::Subtle)
                                         .w(px(64.))
@@ -118,11 +135,13 @@ impl AppRoot {
                                             this.install_online(index, cx);
                                             cx.notify();
                                         }))
+                                        .into_any_element()
                                 } else if installed.is_some() {
                                     btn_disabled("已安装")
                                         .w(px(64.))
                                         .text_color(rgb(SUCCESS))
                                         .id(action_id)
+                                        .into_any_element()
                                 } else {
                                     btn("安装", Btn::Primary)
                                         .w(px(64.))
@@ -131,6 +150,7 @@ impl AppRoot {
                                             this.install_online(index, cx);
                                             cx.notify();
                                         }))
+                                        .into_any_element()
                                 };
                                 rows.push(
                                     row()
@@ -211,7 +231,7 @@ impl AppRoot {
                                                 })),
                                         )
                                         .child(div().w(px(8.)).flex_shrink_0())
-                                        .child(div().w(px(64.)).flex_shrink_0().child(action))
+                                        .child(action)
                                         .into_any_element(),
                                 );
                             }
@@ -249,14 +269,22 @@ impl AppRoot {
             let repository = item.repository.clone();
             let installed = self.state.installed_version(&item.name);
             let update_to = self.state.online_update_for(&item.name);
-            let installing = self
+            let task = self.state.online.tasks.get(&item.name).cloned();
+            let size = self
                 .state
                 .online
-                .installing
-                .as_deref()
-                .map(|s| s == item.display_label())
-                .unwrap_or(false);
-            let progress = self.state.online.progress;
+                .sizes
+                .get(&item.name)
+                .copied()
+                .or_else(|| task.as_ref().map(|t| t.total).filter(|total| *total > 0))
+                .map(format_size)
+                .unwrap_or_else(|| {
+                    if self.state.online.sizes_loading {
+                        "大小获取中".to_string()
+                    } else {
+                        "未知大小".to_string()
+                    }
+                });
             let can_install =
                 self.state.version.ok && !self.state.game_path.is_empty();
             let install_disabled_hint = if !self.state.version.ok {
@@ -405,7 +433,8 @@ impl AppRoot {
                                         Some(&update),
                                     );
                                     d.child(badge(format!("待更新 {text}"), WARNING, WARNING_SOFT))
-                                }),
+                                })
+                                .child(badge(format!("大小 {size}"), TEAL, TEAL_SOFT)),
                         ),
                 )
                 .child(divider())
@@ -418,29 +447,42 @@ impl AppRoot {
                 .child(integrations_row)
                 .child(div().flex_1())
                 // 详情卡只保留更新入口；未安装的 Mod 从列表行安装
-                .child(if installing {
-                    let pct = progress
-                        .map(|(done, total)| {
-                            if total > 0 {
-                                (done as f64 / total as f64 * 100.0).round() as u32
-                            } else {
-                                0
-                            }
-                        })
-                        .unwrap_or(0);
-                    let stage = if self.state.online.stage.is_empty() {
-                        "安装中".to_string()
-                    } else {
-                        self.state.online.stage.clone()
-                    };
+                .child(if let Some(task) = task {
+                    let pause_key = item.name.clone();
+                    let cancel_key = item.name.clone();
+                    let pct = task.percent();
+                    let status = task.status_text();
+                    let paused = task.paused;
                     col()
                         .gap(px(6.))
                         .child(progress_bar(pct))
                         .child(
-                            div()
-                                .text_size(px(FS_XS))
-                                .text_color(rgb(TEXT_MUTED))
-                                .child(format!("{stage} · {pct}%")),
+                            row()
+                                .gap(px(6.))
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_size(px(FS_XS))
+                                        .text_color(rgb(TEXT_MUTED))
+                                        .child(format!("{status} · {pct}%")),
+                                )
+                                .child(
+                                    btn(if paused { "继续" } else { "暂停" }, Btn::Subtle)
+                                        .w(px(64.))
+                                        .id("online-detail-pause")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_online_pause(pause_key.clone(), cx);
+                                        })),
+                                )
+                                .child(
+                                    btn("取消", Btn::Subtle)
+                                        .w(px(64.))
+                                        .id("online-detail-cancel")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.cancel_online(cancel_key.clone(), cx);
+                                        })),
+                                ),
                         )
                         .into_any_element()
                 } else if installed.is_some() && update_to.is_none() {

@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::backend::config;
 use crate::backend::fsutil;
-use crate::backend::net;
+use crate::backend::net::{self, DownloadControl};
 use crate::backend::paths::{builtin, managed_dir, same_path};
 use crate::backend::refs;
 use crate::backend::version;
@@ -253,13 +253,14 @@ fn download_api_asset(
     asset: &ReleaseAsset,
     report: Reporter<'_>,
     progress: &mut dyn FnMut(u64, u64),
+    control: &DownloadControl,
 ) -> Result<PathBuf, String> {
     report(Msg::info("正在下载 Modding API 安装包…"));
     let fallback_size = asset.size;
     let mut tracked = |done, total| {
         progress(done, if total == 0 { fallback_size } else { total });
     };
-    let bytes = net::fetch_bytes_with_progress(&asset.download_url, &mut tracked)
+    let bytes = net::fetch_bytes_with_progress_control(&asset.download_url, &mut tracked, control)
         .map_err(|e| format!("下载 Modding API 安装包失败：{e}"))?;
     let zip_path = api_zip_path(&asset.name);
     let sha_path = api_sha_path(&zip_path);
@@ -282,6 +283,7 @@ fn download_api_asset(
 fn ensure_api_zip(
     report: Reporter<'_>,
     progress: &mut dyn FnMut(u64, u64),
+    control: &DownloadControl,
 ) -> Result<PathBuf, String> {
     let platform = target_platform();
     let _ = std::fs::create_dir_all(api_cache_dir());
@@ -292,10 +294,16 @@ fn ensure_api_zip(
         return Ok(zip_path);
     }
 
+    // 取消后不要再去查最新地址重试，那是无谓的联网。
+    if control.is_canceled() {
+        return Err(net::CANCELLED.to_string());
+    }
+
     // 没缓存时直接用已知地址开始下载，不先请求 GitHub Releases API 浪费时间。
     let asset = fallback_release_asset(platform);
-    match download_api_asset(&asset, &mut *report, &mut *progress) {
+    match download_api_asset(&asset, &mut *report, &mut *progress, control) {
         Ok(zip_path) => Ok(zip_path),
+        Err(first_error) if net::is_cancelled(&first_error) => Err(first_error),
         Err(first_error) => {
             // 内置地址失败（比如官方发布了新版本）才去查最新资产并重试一次。
             report(Msg::info("内置下载地址不可用，正在查询最新下载地址…"));
@@ -304,7 +312,7 @@ fn ensure_api_zip(
             if latest.name == asset.name && latest.sha256 == asset.sha256 {
                 return Err(first_error);
             }
-            download_api_asset(&latest, &mut *report, &mut *progress)
+            download_api_asset(&latest, &mut *report, &mut *progress, control)
         }
     }
 }
@@ -340,6 +348,7 @@ pub fn install(
     game_path: &str,
     report: Reporter<'_>,
     progress: &mut dyn FnMut(u64, u64),
+    control: &DownloadControl,
 ) -> Result<(), String> {
     let _guard = acquire()?;
 
@@ -362,7 +371,7 @@ pub fn install(
     }
 
     ensure_vanilla_backup(game_path, report)?;
-    let zip_path = ensure_api_zip(report, progress)?;
+    let zip_path = ensure_api_zip(report, progress, control)?;
     if !fsutil::is_zip(&zip_path) {
         return Err("下载的 Modding API 安装包不是有效 zip，请删除后重试".to_string());
     }

@@ -67,6 +67,32 @@ pub fn translate_markdown(markdown: &str) -> Result<String, String> {
     Ok(repair(&restore(out.join("\n"), &store)))
 }
 
+/// 批量翻译短文本（列表简介等）。一次请求送多条，返回顺序与入参一致。
+pub fn translate_texts(texts: &[String]) -> Result<Vec<String>, String> {
+    if texts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (prepared, stores) = prepare_batch(texts);
+    let translated = post_batch(&prepared)?;
+    Ok(translated
+        .into_iter()
+        .zip(stores)
+        .map(|(text, store)| repair(&restore(text, &store)))
+        .collect())
+}
+
+/// 每条短文本各自占位，避免列表里一个包的代码/链接占位符串到另一个包。
+fn prepare_batch(texts: &[String]) -> (Vec<String>, Vec<Vec<String>>) {
+    let mut prepared = Vec::with_capacity(texts.len());
+    let mut stores = Vec::with_capacity(texts.len());
+    for text in texts {
+        let (protected, store) = protect(text);
+        prepared.push(protected);
+        stores.push(store);
+    }
+    (prepared, stores)
+}
+
 fn post_batch(texts: &[String]) -> Result<Vec<String>, String> {
     let url = format!(
         "{TRANSLATE_URL}?from=&to={TARGET}&isEnterpriseClient=false"
@@ -327,5 +353,27 @@ mod tests {
         let chunks = chunk_lines(&lines);
         assert_eq!(chunks.len(), 3);
         assert!(chunks.iter().all(|chunk| chunk.len() <= MAX_BATCH));
+    }
+
+    #[test]
+    fn batch_prepare_keeps_each_description_independent() {
+        let texts = vec![
+            "`first` 和 [链接](https://example.com/a.png)".to_string(),
+            "`second`".to_string(),
+        ];
+        let (prepared, stores) = prepare_batch(&texts);
+        assert_eq!(prepared.len(), texts.len());
+        assert_eq!(stores.len(), texts.len());
+        assert!(!prepared[0].contains("https://example.com"));
+        assert!(!prepared[0].contains("`first`"));
+        assert!(!prepared[1].contains("`second`"));
+        assert!(restore(prepared[0].clone(), &stores[0]).contains("[链接](https://example.com/a.png)"));
+        let second = restore(prepared[1].clone(), &stores[1]);
+        assert_eq!(second, "`second`");
+    }
+
+    #[test]
+    fn translate_texts_empty_is_noop() {
+        assert!(translate_texts(&[]).unwrap().is_empty());
     }
 }

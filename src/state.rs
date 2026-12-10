@@ -3,8 +3,53 @@
 //! 这里不做任何 IO 之外的逻辑判断（版本门禁在 backend::version、安装/还原在
 //! backend::api），只负责持有数据、写日志、弹提示。
 
+use std::collections::{HashMap, HashSet};
+
+use crate::backend::net::DownloadControl;
 use crate::backend::{api, config, mods, net, online_install, thunderstore, version};
 use crate::backend::{MsgLevel, Msg};
+
+/// 一个 Mod 的下载/安装任务。多个任务同时存在时，每行只认自己的 key。
+#[derive(Clone)]
+pub struct DownloadTask {
+    pub label: String,
+    pub stage: String,
+    pub done: u64,
+    pub total: u64,
+    pub paused: bool,
+    pub control: DownloadControl,
+}
+
+impl DownloadTask {
+    pub fn percent(&self) -> u32 {
+        if self.total > 0 {
+            ((self.done as f64 / self.total as f64) * 100.0).round().min(100.0) as u32
+        } else {
+            0
+        }
+    }
+
+    pub fn status_text(&self) -> String {
+        if self.paused {
+            "已暂停".to_string()
+        } else if self.stage == "下载中" && self.total > 0 {
+            format!("{} · {}%", self.stage, self.percent())
+        } else {
+            self.stage.clone()
+        }
+    }
+}
+
+/// 统一的体积文案：上游没给大小时明确写“未知大小”，不要伪造 0 MB。
+pub fn format_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes > 0 {
+        format!("{} KB", bytes / 1024)
+    } else {
+        "未知大小".to_string()
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Game {
@@ -205,8 +250,14 @@ pub struct OnlineState {
     pub installing: Option<String>,
     /// 当前阶段：解析链接 / 转存 / 下载
     pub stage: String,
-    /// 当前文件的下载进度（已下载字节, 总字节）
+    /// 当前文件的下载进度（已下载字节, 总字节）；兼容旧的单任务视图。
     pub progress: Option<(u64, u64)>,
+    /// 按 Mod 名称索引的并发下载任务。
+    pub tasks: HashMap<String, DownloadTask>,
+    /// Mod 体积缓存：启动时从本地读，后台用 HEAD/Range 预取，下载时也会回填。
+    pub sizes: HashMap<String, u64>,
+    /// 体积预取是否仍在进行，详情据此显示“大小获取中”。
+    pub sizes_loading: bool,
 }
 
 pub struct SettingsState {
@@ -215,6 +266,13 @@ pub struct SettingsState {
     /// 丝之歌下载缓存目录（与空洞骑士分开）
     pub silk_downloads: String,
     pub quark_logged_in: bool,
+}
+
+/// 列表一键翻译的两类短文本：Mod 名与简介，共用一次批量请求。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SilkTranslateField {
+    Name,
+    Description,
 }
 
 /// 丝之歌 BepInEx 页面状态：在线包来自 Thunderstore，安装记录在 BepInEx/plugins。
@@ -254,7 +312,21 @@ pub struct SilkState {
     pub installing: Option<String>,
     pub stage: String,
     pub progress: Option<(u64, u64)>,
+    /// 按 `namespace-name` 索引的并发下载任务。
+    pub tasks: HashMap<String, DownloadTask>,
     pub error: String,
+    /// 列表 Mod 名译文缓存：key 为 `namespace-name`，只在当前会话有效。
+    pub translated_names: HashMap<String, String>,
+    /// 列表简介译文缓存：key 为 `namespace-name`，只在当前会话有效。
+    pub translated_descriptions: HashMap<String, String>,
+    /// 正在翻译的列表简介 key，用于按钮显示“翻译中…”。
+    pub translating_descriptions: HashSet<String>,
+    /// 列表是否正在展示译文；关闭后仍保留缓存，可随时切回。
+    pub listing_translated: bool,
+    /// 详情译文缓存：`(包 key, 译文)`，切包后旧译文自动失效。
+    pub detail_translation: Option<(String, String)>,
+    pub detail_showing_translated: bool,
+    pub detail_translating: bool,
 }
 
 impl SilkState {
@@ -278,6 +350,41 @@ impl SilkState {
                     || record.key.to_ascii_lowercase().contains(&q)
             })
             .collect()
+    }
+
+    /// Ctrl+A：全选当前筛选/搜索条件下可见的本地插件，而不是所有安装记录。
+    pub fn select_all_local(&mut self) -> bool {
+        let keys: Vec<String> = self
+            .filtered_installed()
+            .into_iter()
+            .map(|record| record.key.clone())
+            .collect();
+        if keys.is_empty() {
+            return false;
+        }
+        self.local_selected = keys.clone();
+        self.local_anchor = Some(0);
+        self.installed_selected = keys.first().cloned();
+        true
+    }
+
+    /// 启停成功后只改内存里的 enabled，不重新读安装记录。
+    /// 重新 load_installed 会按 HashMap 的随机顺序重建列表，点击一次就乱序一次。
+    /// 框架包共用 Doorstop 开关，所以要跟着一起改。
+    pub fn mark_installed_enabled(&mut self, keys: &[String], enabled: bool) {
+        if keys.is_empty() {
+            return;
+        }
+        let includes_framework = self.installed.iter().any(|record| {
+            record.framework && keys.iter().any(|key| key == &record.key)
+        });
+        for record in &mut self.installed {
+            let touched = keys.iter().any(|key| key == &record.key)
+                || (includes_framework && record.framework);
+            if touched {
+                record.enabled = enabled;
+            }
+        }
     }
 
     /// 自动详情的目标：沿用仍存在的选中项，否则取当前列表第一项。
@@ -376,6 +483,22 @@ impl SilkState {
                 .then_with(|| a.namespace.cmp(&b.namespace).then_with(|| a.name.cmp(&b.name)))
         });
         mods
+    }
+
+    /// 当前筛选下需要翻译的 Mod 名与简介。两条文本可以属于同一个包，
+    /// 但都会进入同一次批量请求，避免列表逐行联网。
+    pub fn pending_list_translations(&self) -> Vec<(String, SilkTranslateField, String)> {
+        let mut pending = Vec::new();
+        for m in self.filtered() {
+            let key = m.key();
+            if !m.name.trim().is_empty() && !self.translated_names.contains_key(&key) {
+                pending.push((key.clone(), SilkTranslateField::Name, m.name.clone()));
+            }
+            if !m.description.trim().is_empty() && !self.translated_descriptions.contains_key(&key) {
+                pending.push((key, SilkTranslateField::Description, m.description.clone()));
+            }
+        }
+        pending
     }
 
     fn matches_query(&self, m: &thunderstore::ThunderMod, query: &str) -> bool {
@@ -494,6 +617,7 @@ pub struct AppState {
     pub api_installing: bool,
     pub api_progress: Option<(u64, u64)>,
     pub api_stage: String,
+    pub api_control: Option<DownloadControl>,
     pub local_mods: Vec<mods::LocalMod>,
     pub local_query: String,
     pub local_filter: Filter,
@@ -570,6 +694,7 @@ impl AppState {
             api_installing: false,
             api_progress: None,
             api_stage: String::new(),
+            api_control: None,
             local_mods,
             local_query: String::new(),
             local_filter: Filter::All,
@@ -591,6 +716,7 @@ impl AppState {
                     online.mods = mods;
                     online.source = "本地缓存".to_string();
                 }
+                online.sizes = net::load_cached_mod_sizes();
                 online
             },
             silk: {
@@ -711,6 +837,32 @@ impl AppState {
         self.silk
             .local_selected
             .retain(|key| self.silk.installed.iter().any(|record| &record.key == key));
+    }
+
+    /// 批量启用/停用丝之歌插件：逐项处理，单项失败不中断其余项。
+    pub fn batch_set_silk_enabled(&mut self, keys: &[String], enabled: bool) {
+        if keys.is_empty() {
+            return;
+        }
+        let path = self.silksong_game_path.clone();
+        let mut changed = Vec::new();
+        let mut errors = Vec::new();
+        for key in keys {
+            match thunderstore::set_mod_enabled(&path, key, enabled) {
+                Ok(()) => changed.push(key.clone()),
+                Err(e) => errors.push(format!("{key}：{e}")),
+            }
+        }
+        self.silk.mark_installed_enabled(&changed, enabled);
+        let ok = changed.len();
+        self.log_info(format!(
+            "批量{} {ok} 个，失败 {} 个",
+            if enabled { "启用" } else { "停用" },
+            errors.len()
+        ));
+        for error in errors {
+            self.log_error(error);
+        }
     }
 
     pub fn refresh_mods(&mut self) {
@@ -871,6 +1023,22 @@ impl AppState {
             }
         }
         result
+    }
+
+    /// Ctrl+A：全选空洞骑士本地列表当前可见项（与 `local_filtered()` 完全同一批）。
+    pub fn select_all_local(&mut self) -> bool {
+        let names: Vec<String> = self
+            .local_filtered()
+            .into_iter()
+            .map(|m| m.name.clone())
+            .collect();
+        if names.is_empty() {
+            return false;
+        }
+        self.local_selected = names.clone();
+        self.local_anchor = Some(0);
+        self.selected_local = names.first().cloned();
+        true
     }
 
     /// 在线目录里出现过的全部 tag（去重、排序），用于 tag 筛选下拉菜单。
@@ -1234,9 +1402,11 @@ pub fn version_transition(local_version: &str, update: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        update_version_for, version_gt, version_transition, AppState, DialogAction, Game, Mode,
-        SilkOrdering, SilkState, MODPACKS_SECTION_UUID,
+        format_size, update_version_for, version_gt, version_transition, AppState, DialogAction,
+        DownloadTask, Filter, Game, LocalSort, Mode, SilkOrdering, SilkState, SilkTranslateField,
+        MODPACKS_SECTION_UUID,
     };
+    use crate::backend::mods::LocalMod;
     use crate::backend::thunderstore::{InstalledRecord, ThunderMod};
 
     #[test]
@@ -1249,6 +1419,27 @@ mod tests {
         assert!(version_gt("v2.0.1", "2.0.0"));
         assert!(version_gt("1.0", ""));
         assert!(!version_gt("", "1.0"));
+    }
+
+    #[test]
+    fn download_task_reports_own_progress_and_size_text() {
+        let mut task = DownloadTask {
+            label: "Alpha".into(),
+            stage: "下载中".into(),
+            done: 50,
+            total: 100,
+            paused: false,
+            control: Default::default(),
+        };
+        assert_eq!(task.percent(), 50);
+        assert_eq!(task.status_text(), "下载中 · 50%");
+
+        task.paused = true;
+        assert_eq!(task.status_text(), "已暂停");
+
+        assert_eq!(format_size(0), "未知大小");
+        assert_eq!(format_size(2 * 1024), "2 KB");
+        assert_eq!(format_size(2 * 1024 * 1024), "2.0 MB");
     }
 
     #[test]
@@ -1430,6 +1621,29 @@ mod tests {
     }
 
     #[test]
+    fn silk_list_translation_pending_includes_names_and_descriptions() {
+        let mut state = SilkState::default();
+        state.mods = vec![silk_test_mod("Alpha", |m| {
+            m.description = "增加背包格子".into()
+        })];
+
+        let pending = state.pending_list_translations();
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].0, "ns-Alpha");
+        assert_eq!(pending[0].1, SilkTranslateField::Name);
+        assert_eq!(pending[0].2, "Alpha");
+        assert_eq!(pending[1].1, SilkTranslateField::Description);
+        assert_eq!(pending[1].2, "增加背包格子");
+
+        state
+            .translated_names
+            .insert("ns-Alpha".into(), "阿尔法".into());
+        let pending = state.pending_list_translations();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].1, SilkTranslateField::Description);
+    }
+
+    #[test]
     fn silk_local_filters_and_sort_match_thunderstore_rules() {
         let mut state = SilkState::default();
         state.mods = vec![
@@ -1520,6 +1734,137 @@ mod tests {
         state.local_kind = 2;
         assert_eq!(state.filtered_installed().len(), 1);
         assert!(!state.filtered_installed()[0].enabled);
+    }
+
+    #[test]
+    fn hollow_ctrl_a_selects_only_visible_local_mods() {
+        let mut state = AppState::load();
+        state.local_mods = vec![
+            LocalMod {
+                name: "Alpha".into(),
+                enabled: true,
+                is_dir: true,
+                version: "1.0.0".into(),
+            },
+            LocalMod {
+                name: "Beta".into(),
+                enabled: false,
+                is_dir: true,
+                version: "2.0.0".into(),
+            },
+        ];
+        state.local_query.clear();
+        state.local_filter = Filter::All;
+        state.local_sort = LocalSort::Name;
+
+        assert!(state.select_all_local());
+        assert_eq!(state.local_selected, vec!["Alpha", "Beta"]);
+        assert_eq!(state.local_anchor, Some(0));
+        assert_eq!(state.selected_local.as_deref(), Some("Alpha"));
+
+        state.local_query = "beta".into();
+        assert!(state.select_all_local());
+        assert_eq!(state.local_selected, vec!["Beta"]);
+
+        state.local_query.clear();
+        state.local_filter = Filter::Disabled;
+        assert!(state.select_all_local());
+        assert_eq!(state.local_selected, vec!["Beta"]);
+
+        state.local_query = "nothing".into();
+        assert!(!state.select_all_local());
+    }
+
+    #[test]
+    fn silk_ctrl_a_selects_only_visible_installed_mods() {
+        let mut state = SilkState::default();
+        state.installed = vec![
+            InstalledRecord {
+                key: "team-Alpha".into(),
+                name: "Alpha".into(),
+                namespace: "team".into(),
+                version: "1.0.0".into(),
+                folder: "Alpha".into(),
+                installed_at: "2026-12-08".into(),
+                framework: false,
+                files: vec![],
+                description: String::new(),
+                readme: String::new(),
+                enabled: true,
+            },
+            InstalledRecord {
+                key: "team-Beta".into(),
+                name: "Beta".into(),
+                namespace: "team".into(),
+                version: "1.0.0".into(),
+                folder: "Beta".into(),
+                installed_at: "2026-12-08".into(),
+                framework: false,
+                files: vec![],
+                description: String::new(),
+                readme: String::new(),
+                enabled: false,
+            },
+        ];
+
+        assert!(state.select_all_local());
+        assert_eq!(state.local_selected, vec!["team-Alpha", "team-Beta"]);
+        assert_eq!(state.local_anchor, Some(0));
+        assert_eq!(state.installed_selected.as_deref(), Some("team-Alpha"));
+
+        state.local_query = "beta".into();
+        assert!(state.select_all_local());
+        assert_eq!(state.local_selected, vec!["team-Beta"]);
+
+        state.local_query.clear();
+        state.local_kind = 2;
+        assert!(state.select_all_local());
+        assert_eq!(state.local_selected, vec!["team-Beta"]);
+
+        state.local_kind = 1;
+        state.local_query = "nothing".into();
+        assert!(!state.select_all_local());
+    }
+
+    #[test]
+    fn silk_toggle_keeps_installed_order() {
+        let mut state = SilkState::default();
+        state.installed = vec![
+            InstalledRecord {
+                key: "team-Zulu".into(),
+                name: "Zulu".into(),
+                namespace: "team".into(),
+                version: "1.0.0".into(),
+                folder: "Zulu".into(),
+                installed_at: "2026-12-08".into(),
+                framework: false,
+                files: vec![],
+                description: String::new(),
+                readme: String::new(),
+                enabled: true,
+            },
+            InstalledRecord {
+                key: "team-Alpha".into(),
+                name: "Alpha".into(),
+                namespace: "team".into(),
+                version: "1.0.0".into(),
+                folder: "Alpha".into(),
+                installed_at: "2026-12-08".into(),
+                framework: false,
+                files: vec![],
+                description: String::new(),
+                readme: String::new(),
+                enabled: false,
+            },
+        ];
+
+        state.mark_installed_enabled(&["team-Alpha".into()], true);
+
+        assert_eq!(
+            state.installed.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(),
+            vec!["team-Zulu", "team-Alpha"]
+        );
+        assert!(state.installed[1].enabled);
     }
 
     #[test]

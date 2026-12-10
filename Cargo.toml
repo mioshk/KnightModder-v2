@@ -21,6 +21,9 @@ roxmltree = "0.20"
 regex = "1"
 unicode-segmentation = "1"
 
+[dev-dependencies]
+gpui = { version = "0.2.2", features = ["test-support"] }
+
 [build-dependencies]
 winres = "0.1"
 

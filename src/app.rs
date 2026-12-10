@@ -1,6 +1,6 @@
 //! 应用根视图：选择页 / 主界面外壳 / 侧边栏 / 顶部工具栏 / 弹窗。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -8,9 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
-    div, ease_out_quint, img, linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba,
-    Animation, AnimationExt, AnyElement, ClipboardItem, Context, Div, Entity, FontWeight,
-    IntoElement, ObjectFit, Render, ScrollHandle, UniformListScrollHandle, Window,
+    div, ease_out_quint, img, linear_color_stop, linear_gradient, prelude::*, px, rgb,
+    rgba, Animation, AnimationExt, AnyElement, App, ClipboardItem, Context, Div, Entity, FocusHandle,
+    Focusable, FontWeight, IntoElement, ObjectFit, Render, ScrollHandle, UniformListScrollHandle,
+    Window, WindowHandle,
 };
 
 use crate::backend::{
@@ -18,9 +19,10 @@ use crate::backend::{
     Msg,
 };
 use crate::log_view::{LogLineData, LogView};
+use crate::backend::net::DownloadControl;
 use crate::state::{
-    AppState, Dialog, DialogAction, Game, LocalSort, LoginStatus, LogLevel, Mode, OnlineSort, Page,
-    SilkOrdering,
+    AppState, Dialog, DialogAction, DownloadTask, Game, LocalSort, LoginStatus, LogLevel, Mode,
+    OnlineSort, Page, SilkOrdering, SilkTranslateField,
 };
 use crate::text_field::TextField;
 use crate::theme::*;
@@ -31,13 +33,48 @@ pub const APP_VERSION: &str = "2.1.0";
 /// 暂时隐藏所有夸克登录入口；以后需要恢复时改成 `true` 即可，登录实现保持原样。
 const QUARK_LOGIN_UI_ENABLED: bool = false;
 
+/// Ctrl+A：用应用级按键监听统一处理两个游戏的本地列表。
+///
+/// 早先的 `key_context("SilkLocalList") + on_action` 依赖列表自身成为焦点节点，
+/// 实际点击列表行并不会把焦点交给列表，所以按键不会走到那个 action。
+/// 这里直接观察按键事件；文本输入框已有 `TextField` 上下文，跳过即可不抢它的全选。
+pub fn bind_ctrl_a(cx: &mut App, window: &WindowHandle<AppRoot>) {
+    let Ok(root) = window.entity(cx) else {
+        return;
+    };
+    let main_window_id = window.window_id();
+    cx.observe_keystrokes(move |event, window, cx| {
+        if window.window_handle().window_id() != main_window_id {
+            return;
+        }
+        let stroke = &event.keystroke;
+        if !stroke.modifiers.control
+            || stroke.modifiers.alt
+            || stroke.modifiers.platform
+            || !stroke.key.eq_ignore_ascii_case("a")
+        {
+            return;
+        }
+        if event
+            .context_stack
+            .iter()
+            .any(|ctx| ctx.contains("TextField") || ctx.contains("LogView"))
+        {
+            return;
+        }
+        let root = root.clone();
+        root.update(cx, |root, cx| root.select_all_visible_local(cx));
+    })
+    .detach();
+}
+
 static DEBUG_PRINTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 后台下载线程 → 界面线程的事件。
 enum InstallEvent {
-    Msg(Msg),
-    Progress(u64, u64),
-    Done(Result<online_install::Installed, String>),
+    Msg(String, Msg),
+    Progress(String, u64, u64),
+    Done(String, Result<online_install::Installed, String>),
 }
 
 /// API 安装后台线程 → 界面线程的事件。
@@ -49,9 +86,15 @@ enum ApiEvent {
 
 /// Thunderstore 下载 / 安装后台线程 → 界面线程的事件。
 enum SilkEvent {
-    Msg(Msg),
-    Progress(u64, u64),
-    Done(Result<thunderstore::InstalledRecord, String>),
+    Msg(String, Msg),
+    Progress(String, u64, u64),
+    Done(String, Result<thunderstore::InstalledRecord, String>),
+}
+
+/// 体积探测线程 → 界面线程的事件。
+enum OnlineSizeEvent {
+    Found(String, u64),
+    WorkerDone,
 }
 
 pub struct AppRoot {
@@ -75,7 +118,7 @@ pub struct AppRoot {
     /// 详情请求序号：自动预取与手动点击交错时，旧响应不能覆盖新选中的包。
     pub silk_detail_seq: u64,
     /// 从本地模组页点“更新”时记下包键，详情加载完成后直接执行安装。
-    pub silk_pending_update: Option<String>,
+    pub silk_pending_update: Vec<String>,
     /// 丝之歌三处滚动位置：在线列表 / 右侧详情 / 本地列表，选中后不跳位
     pub silk_scroll: ScrollHandle,
     pub silk_detail_scroll: ScrollHandle,
@@ -102,6 +145,12 @@ pub struct AppRoot {
     pub online_scroll: UniformListScrollHandle,
     pub local_scrollbar_drag: Arc<Mutex<Option<ScrollbarDrag>>>,
     pub online_scrollbar_drag: Arc<Mutex<Option<ScrollbarDrag>>>,
+    /// 空洞骑士列表体积预取：序号用于丢弃旧批次，cancel 用于中止旧线程。
+    pub online_size_seq: u64,
+    pub online_size_cancel: Arc<AtomicBool>,
+    /// 本地列表的焦点锚点：点列表行/切到本地页时把焦点从搜索框移走，
+    /// 否则全局 Ctrl+A 会按设计让给 TextField，看起来像“全选失效”。
+    pub local_list_focus: FocusHandle,
 }
 
 impl AppRoot {
@@ -157,7 +206,7 @@ impl AppRoot {
             silk_startup_check_done: false,
             silk_list_seq: 0,
             silk_detail_seq: 0,
-            silk_pending_update: None,
+            silk_pending_update: Vec::new(),
             silk_scroll: ScrollHandle::default(),
             silk_detail_scroll: ScrollHandle::default(),
             silk_local_scroll: ScrollHandle::default(),
@@ -176,15 +225,24 @@ impl AppRoot {
             online_scroll: UniformListScrollHandle::default(),
             local_scrollbar_drag: Arc::new(Mutex::new(None)),
             online_scrollbar_drag: Arc::new(Mutex::new(None)),
+            online_size_seq: 0,
+            online_size_cancel: Arc::new(AtomicBool::new(false)),
+            local_list_focus: cx.focus_handle(),
         }
     }
 
     /// 窗口建好后调用（不能在 `new()` 里做——那时实体还没建好，spawn 出来的回调
-    /// 永远不会跑）。启动时三件事并行：拉在线目录、取 Steam 封面、校验夸克账号。
+    /// 永远不会跑）。启动时并行：清残留浏览器配置、预热 Thunderstore 包索引、
+    /// 拉在线目录、取 Steam 封面、校验夸克账号。
     pub fn boot(&mut self, cx: &mut Context<Self>) {
         // 清掉上次异常退出留下的登录用浏览器配置（正常关闭会自己删）
         cx.background_executor()
             .spawn(async { quark_login::clean_profiles() })
+            .detach();
+
+        // 和 r2modman 一样在后台预热整站包索引；安装时就不用逐个依赖联网查详情。
+        cx.background_executor()
+            .spawn(async { thunderstore::refresh_package_index_if_stale() })
             .detach();
 
         // 先刷新云端引用清单，再拉在线目录；失败时用缓存/默认值继续。
@@ -219,6 +277,10 @@ impl AppRoot {
                 }
                 self.ensure_silk_local_readme(cx);
             }
+        }
+        // 有缓存列表就先补体积；刷新到新目录时 fetch_online 会再触发一次。
+        if !self.state.online.mods.is_empty() {
+            self.prefetch_online_sizes(cx);
         }
     }
 
@@ -682,10 +744,129 @@ impl AppRoot {
                 }
                 // 在线目录到手后再跑一次旧目录迁移，启动时就能恢复「已安装」状态。
                 this.state.refresh_mods();
+                if !this.state.online.mods.is_empty() {
+                    this.prefetch_online_sizes(cx);
+                }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// 后台给空洞骑士在线列表补体积：先当前筛选顺序，再补齐其余 Mod。
+    /// 结果逐批写回界面并落盘，下次启动列表一开始就带大小。
+    pub fn prefetch_online_sizes(&mut self, cx: &mut Context<Self>) {
+        fn pending_item(
+            mod_item: &net::OnlineMod,
+            sizes: &HashMap<String, u64>,
+            queued: &mut HashSet<String>,
+        ) -> Option<(String, String)> {
+            let link = mod_item.link.trim();
+            if link.is_empty()
+                || sizes.contains_key(&mod_item.name)
+                || !queued.insert(mod_item.name.clone())
+            {
+                return None;
+            }
+            Some((mod_item.name.clone(), link.to_string()))
+        }
+
+        let mut queued = HashSet::new();
+        let mut pending = Vec::new();
+        for mod_item in self.state.online_filtered() {
+            if let Some(item) = pending_item(mod_item, &self.state.online.sizes, &mut queued) {
+                pending.push(item);
+            }
+        }
+        for mod_item in &self.state.online.mods {
+            if let Some(item) = pending_item(mod_item, &self.state.online.sizes, &mut queued) {
+                pending.push(item);
+            }
+        }
+        if pending.is_empty() {
+            self.state.online.sizes_loading = false;
+            cx.notify();
+            return;
+        }
+
+        self.online_size_cancel.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.online_size_cancel = cancel.clone();
+        let seq = self.online_size_seq.wrapping_add(1);
+        self.online_size_seq = seq;
+        self.state.online.sizes_loading = true;
+
+        const SIZE_WORKERS: usize = 4;
+        let workers = SIZE_WORKERS.min(pending.len());
+        let queue = Arc::new(Mutex::new(VecDeque::from(pending)));
+        let (tx, rx) = mpsc::channel::<OnlineSizeEvent>();
+        for _ in 0..workers {
+            let queue = queue.clone();
+            let tx = tx.clone();
+            let cancel = cancel.clone();
+            cx.background_executor().spawn(async move {
+                loop {
+                    let item = if cancel.load(Ordering::Relaxed) {
+                        None
+                    } else {
+                        queue.lock().unwrap().pop_front()
+                    };
+                    let Some((name, link)) = item else {
+                        let _ = tx.send(OnlineSizeEvent::WorkerDone);
+                        break;
+                    };
+                    if let Some(size) = net::fetch_remote_size(&link) {
+                        if cancel.load(Ordering::Relaxed) {
+                            let _ = tx.send(OnlineSizeEvent::WorkerDone);
+                            break;
+                        }
+                        let _ = tx.send(OnlineSizeEvent::Found(name, size));
+                    }
+                }
+            })
+            .detach();
+        }
+        drop(tx);
+
+        cx.spawn(async move |this, cx| {
+            let mut finished = 0usize;
+            let mut found = Vec::new();
+            while finished < workers {
+                let events: Vec<OnlineSizeEvent> = rx.try_iter().collect();
+                for event in events {
+                    match event {
+                        OnlineSizeEvent::Found(name, size) => found.push((name, size)),
+                        OnlineSizeEvent::WorkerDone => finished += 1,
+                    }
+                }
+                if !found.is_empty() {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.online_size_seq == seq {
+                            for (name, size) in found.drain(..) {
+                                this.state.online.sizes.insert(name, size);
+                            }
+                            cx.notify();
+                        } else {
+                            found.clear();
+                        }
+                    });
+                }
+                if finished < workers {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(200))
+                        .await;
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                if this.online_size_seq == seq {
+                    this.state.online.sizes_loading = false;
+                    net::save_cached_mod_sizes(&this.state.online.sizes);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     // ==================== 丝之歌 BepInEx / Thunderstore ====================
@@ -882,12 +1063,14 @@ impl AppRoot {
                     Err(e) => {
                         this.state.silk.error = e.clone();
                         this.state.log_error(format!("Thunderstore 详情拉取失败：{e}"));
-                        this.silk_pending_update = None;
+                        this.silk_pending_update.retain(|key| key != &selected_key);
                     }
                 }
                 cx.notify();
-                let pending = this.silk_pending_update.take();
-                (pending.as_deref() == Some(selected_key.as_str())).then(|| selected_key.clone())
+                let should_install =
+                    this.silk_pending_update.iter().any(|key| key == &selected_key);
+                this.silk_pending_update.retain(|key| key != &selected_key);
+                should_install.then(|| selected_key.clone())
             });
             if let Ok(Some(key)) = pending {
                 let _ = this.update(cx, |this, cx| this.install_silk(key, cx));
@@ -901,6 +1084,33 @@ impl AppRoot {
         self.state.silk.installed_selected = Some(key);
         self.ensure_silk_local_readme(cx);
         cx.notify();
+    }
+
+    /// Ctrl+A：全选当前游戏本地列表里“当前筛选/搜索条件下可见”的项。
+    /// 输入框的焦点判断已经在全局按键监听里按 `TextField` / `LogView` 上下文做完。
+    pub fn select_all_visible_local(&mut self, cx: &mut Context<Self>) {
+        if self.state.page != Page::Local {
+            return;
+        }
+        match self.state.game {
+            Some(Game::Silksong) => {
+                if self.state.silk.select_all_local() {
+                    self.ensure_silk_local_readme(cx);
+                    cx.notify();
+                }
+            }
+            Some(Game::Hollow) => {
+                if self.state.select_all_local() {
+                    cx.notify();
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// 把焦点从搜索框移到本地列表，让随后的 Ctrl+A 落到列表全选。
+    pub fn focus_local_list(&self, window: &mut Window) {
+        window.focus(&self.local_list_focus);
     }
 
     /// 老安装记录只有摘要时，按 namespace-name 拉完整 README，和在线详情保持同一份说明。
@@ -1058,11 +1268,6 @@ impl AppRoot {
 
     /// 更新丝之歌 Mod：列表项没有下载链接，先确保在线详情就绪，再复用安装流程。
     pub fn update_silk(&mut self, key: String, cx: &mut Context<Self>) {
-        if self.state.silk.installing.is_some() {
-            self.state.log_warning("已有 Thunderstore 安装任务，请等它结束");
-            cx.notify();
-            return;
-        }
         if self.state.silksong_game_path.trim().is_empty() {
             self.state
                 .show_error("未选择游戏路径", "请先在首页选择《丝之歌》游戏目录。");
@@ -1079,7 +1284,7 @@ impl AppRoot {
             .map(|m| !m.download_url.trim().is_empty())
             .unwrap_or(false);
         if ready {
-            self.silk_pending_update = None;
+            self.silk_pending_update.retain(|pending| pending != &key);
             self.install_silk(key, cx);
             return;
         }
@@ -1095,14 +1300,17 @@ impl AppRoot {
         {
             self.state.silk.detail = None;
         }
-        self.silk_pending_update = Some(key.clone());
+        if !self.silk_pending_update.iter().any(|pending| pending == &key) {
+            self.silk_pending_update.push(key.clone());
+        }
         self.select_silk(key, cx);
     }
 
     /// 下载并解压安装 Thunderstore 包到 BepInEx 目录。
+    /// 每个包用自己的 key 建任务，多个包可以同时下载。
     pub fn install_silk(&mut self, key: String, cx: &mut Context<Self>) {
-        if self.state.silk.installing.is_some() {
-            self.state.log_warning("已有 Thunderstore 安装任务，请等它结束");
+        if self.state.silk.tasks.contains_key(&key) {
+            self.state.log_warning("这个 Mod 已经在下载队列里了");
             cx.notify();
             return;
         }
@@ -1128,49 +1336,83 @@ impl AppRoot {
         }
         let game_path = self.state.silksong_game_path.clone();
         let label = format!("{} · {}", item.namespace, item.name);
+        let control = DownloadControl::default();
+        let task = DownloadTask {
+            label: label.clone(),
+            stage: "准备下载…".to_string(),
+            done: 0,
+            total: item.size,
+            paused: false,
+            control: control.clone(),
+        };
+        self.state.silk.tasks.insert(key.clone(), task);
         self.state.silk.installing = Some(label);
         self.state.silk.stage = "准备下载…".to_string();
         self.state.silk.progress = None;
         cx.notify();
 
         let (tx, rx) = mpsc::channel::<SilkEvent>();
+        let report_tx = tx.clone();
         let progress_tx = tx.clone();
+        let task_key = key.clone();
         let worker = cx.background_executor().spawn(async move {
-            let mut report = |msg: Msg| {
-                let _ = tx.send(SilkEvent::Msg(msg));
+            let msg_key = task_key.clone();
+            let mut report = move |msg: Msg| {
+                let _ = report_tx.send(SilkEvent::Msg(msg_key.clone(), msg));
             };
+            let progress_key = task_key.clone();
             let result = thunderstore::install_from_thunderstore(
                 &item,
                 &game_path,
                 &mut report,
                 &mut |done, total| {
-                    let _ = progress_tx.send(SilkEvent::Progress(done, total));
+                    let _ = progress_tx.send(SilkEvent::Progress(progress_key.clone(), done, total));
                 },
+                &control,
             );
-            let _ = tx.send(SilkEvent::Done(result));
+            let _ = tx.send(SilkEvent::Done(task_key, result));
         });
         worker.detach();
 
         cx.spawn(async move |this, cx| loop {
             let events: Vec<SilkEvent> = rx.try_iter().collect();
-            let finished = events.iter().any(|e| matches!(e, SilkEvent::Done(_)));
+            let finished = events.iter().any(|e| matches!(e, SilkEvent::Done(_, _)));
             let applied = this.update(cx, |this, cx| {
                 for event in events {
                     match event {
-                        SilkEvent::Msg(msg) => {
-                            if msg.level == crate::backend::MsgLevel::Info {
-                                this.state.silk.stage = msg.text.clone();
+                        SilkEvent::Msg(task_key, msg) => {
+                            if let Some(task) = this.state.silk.tasks.get_mut(&task_key) {
+                                if msg.level == crate::backend::MsgLevel::Info {
+                                    task.stage = msg.text.clone();
+                                }
                             }
                             this.state.push_msg(msg);
                         }
-                        SilkEvent::Progress(done, total) => {
-                            this.state.silk.progress = Some((done, total));
-                            this.state.silk.stage = "下载中".to_string();
+                        SilkEvent::Progress(task_key, done, total) => {
+                            if let Some(task) = this.state.silk.tasks.get_mut(&task_key) {
+                                task.done = done;
+                                if total > 0 {
+                                    task.total = total;
+                                }
+                                task.stage = "下载中".to_string();
+                            }
+                            if this.state.silk.installing.as_deref()
+                                == this.state.silk.tasks.get(&task_key).map(|t| t.label.as_str())
+                            {
+                                this.state.silk.progress = Some((done, total));
+                                this.state.silk.stage = "下载中".to_string();
+                            }
                         }
-                        SilkEvent::Done(result) => {
-                            this.state.silk.installing = None;
-                            this.state.silk.progress = None;
-                            this.state.silk.stage.clear();
+                        SilkEvent::Done(task_key, result) => {
+                            let label = this.state.silk.tasks.remove(&task_key).map(|t| t.label);
+                            if this.state.silk.tasks.is_empty() {
+                                this.state.silk.installing = None;
+                                this.state.silk.progress = None;
+                                this.state.silk.stage.clear();
+                            } else if this.state.silk.installing == label {
+                                this.state.silk.installing = None;
+                                this.state.silk.progress = None;
+                            }
                             match result {
                                 Ok(record) => {
                                     this.state.silk.installed =
@@ -1179,6 +1421,9 @@ impl AppRoot {
                                         "已安装 Thunderstore 包：{} v{}",
                                         record.name, record.version
                                     ));
+                                }
+                                Err(e) if net::is_cancelled(&e) => {
+                                    this.state.log_info(format!("已取消下载：{task_key}"));
                                 }
                                 Err(e) => this.state.show_error("安装失败", e),
                             }
@@ -1193,6 +1438,29 @@ impl AppRoot {
             cx.background_executor().timer(Duration::from_millis(150)).await;
         })
         .detach();
+    }
+
+    /// 切换单个 Thunderstore 任务的暂停/继续。
+    pub fn toggle_silk_pause(&mut self, key: String, cx: &mut Context<Self>) {
+        if let Some(task) = self.state.silk.tasks.get_mut(&key) {
+            let paused = !task.paused;
+            task.paused = paused;
+            task.control.set_paused(paused);
+            if paused {
+                task.stage = "已暂停".to_string();
+            }
+        }
+        cx.notify();
+    }
+
+    /// 取消单个 Thunderstore 任务；后台读到取消标记后会清理 `.part` 并退出。
+    pub fn cancel_silk(&mut self, key: String, cx: &mut Context<Self>) {
+        if let Some(task) = self.state.silk.tasks.get_mut(&key) {
+            task.control.cancel();
+            task.paused = false;
+            task.stage = "正在取消…".to_string();
+        }
+        cx.notify();
     }
 
     pub fn uninstall_silk(&mut self, key: String, cx: &mut Context<Self>) {
@@ -1228,18 +1496,17 @@ impl AppRoot {
     }
 
     /// 安装在线列表里第 `index` 个 Mod（行内「安装 / 更新」按钮与详情卡共用）。
-    /// 会自动先装缺的在线依赖；`force` 由「本地是否已装」决定，已装即覆盖重装。
+    /// 每个 Mod 独立建任务，可以同时装多个；依赖仍按安装计划串行装完。
     pub fn install_online(&mut self, index: usize, cx: &mut Context<Self>) {
-        if self.state.online.installing.is_some() {
-            self.state
-                .log_warning("已有安装任务在进行，请等它结束");
-            cx.notify();
-            return;
-        }
         self.state.online.selected = index;
         let Some(target) = self.state.selected_online().cloned() else {
             return;
         };
+        if self.state.online.tasks.contains_key(&target.name) {
+            self.state.log_warning("这个 Mod 已经在下载队列里了");
+            cx.notify();
+            return;
+        }
         if self.state.game_path.is_empty() {
             self.state
                 .show_error("未选择游戏路径", "请先在首页选择《空洞骑士》游戏目录。");
@@ -1259,17 +1526,31 @@ impl AppRoot {
         let all = self.state.online.mods.clone();
         let force = self.state.has_installed(&target.name);
         let label = target.display_label();
-        self.state.online.installing = Some(label.clone());
+        let control = DownloadControl::default();
+        let task = DownloadTask {
+            label: label.clone(),
+            stage: "准备中…".to_string(),
+            done: 0,
+            total: *self.state.online.sizes.get(&target.name).unwrap_or(&0),
+            paused: false,
+            control: control.clone(),
+        };
+        self.state.online.tasks.insert(target.name.clone(), task);
+        self.state.online.installing = Some(label);
         self.state.online.stage = "准备中…".to_string();
         self.state.online.progress = None;
         cx.notify();
 
         let (tx, rx) = mpsc::channel::<InstallEvent>();
+        let report_tx = tx.clone();
         let progress_tx = tx.clone();
+        let task_key = target.name.clone();
         let worker = cx.background_executor().spawn(async move {
-            let mut report = |msg: Msg| {
-                let _ = tx.send(InstallEvent::Msg(msg));
+            let msg_key = task_key.clone();
+            let mut report = move |msg: Msg| {
+                let _ = report_tx.send(InstallEvent::Msg(msg_key.clone(), msg));
             };
+            let progress_key = task_key.clone();
             let result = online_install::install(
                 &game,
                 &all,
@@ -1277,30 +1558,54 @@ impl AppRoot {
                 force,
                 &mut report,
                 &mut |done, total| {
-                    let _ = progress_tx.send(InstallEvent::Progress(done, total));
+                    let _ = progress_tx.send(InstallEvent::Progress(progress_key.clone(), done, total));
                 },
+                &control,
             );
-            let _ = tx.send(InstallEvent::Done(result));
+            let _ = tx.send(InstallEvent::Done(task_key, result));
         });
         worker.detach();
 
         cx.spawn(async move |this, cx| loop {
             let events: Vec<InstallEvent> = rx.try_iter().collect();
-            let finished = events
-                .iter()
-                .any(|e| matches!(e, InstallEvent::Done(_)));
+            let finished = events.iter().any(|e| matches!(e, InstallEvent::Done(_, _)));
             let applied = this.update(cx, |this, cx| {
                 for event in events {
                     match event {
-                        InstallEvent::Msg(msg) => this.state.push_msg(msg),
-                        InstallEvent::Progress(done, total) => {
-                            this.state.online.progress = Some((done, total));
-                            this.state.online.stage = "下载中".to_string();
+                        InstallEvent::Msg(task_key, msg) => {
+                            if let Some(task) = this.state.online.tasks.get_mut(&task_key) {
+                                if msg.level == crate::backend::MsgLevel::Info {
+                                    task.stage = msg.text.clone();
+                                }
+                            }
+                            this.state.push_msg(msg);
                         }
-                        InstallEvent::Done(result) => {
-                            this.state.online.installing = None;
-                            this.state.online.progress = None;
-                            this.state.online.stage.clear();
+                        InstallEvent::Progress(task_key, done, total) => {
+                            if let Some(task) = this.state.online.tasks.get_mut(&task_key) {
+                                task.done = done;
+                                if total > 0 {
+                                    task.total = total;
+                                    this.state.online.sizes.insert(task_key.clone(), total);
+                                }
+                                task.stage = "下载中".to_string();
+                            }
+                            if this.state.online.installing.as_deref()
+                                == this.state.online.tasks.get(&task_key).map(|t| t.label.as_str())
+                            {
+                                this.state.online.progress = Some((done, total));
+                                this.state.online.stage = "下载中".to_string();
+                            }
+                        }
+                        InstallEvent::Done(task_key, result) => {
+                            let label = this.state.online.tasks.remove(&task_key).map(|t| t.label);
+                            if this.state.online.tasks.is_empty() {
+                                this.state.online.installing = None;
+                                this.state.online.progress = None;
+                                this.state.online.stage.clear();
+                            } else if this.state.online.installing == label {
+                                this.state.online.installing = None;
+                                this.state.online.progress = None;
+                            }
                             match result {
                                 Ok(installed) => {
                                     this.state.refresh_mods();
@@ -1308,6 +1613,9 @@ impl AppRoot {
                                         "已安装 {} v{}",
                                         installed.name, installed.version
                                     ));
+                                }
+                                Err(e) if net::is_cancelled(&e) => {
+                                    this.state.log_info(format!("已取消下载：{task_key}"));
                                 }
                                 Err(e) => {
                                     this.state.online.error = String::new();
@@ -1327,6 +1635,29 @@ impl AppRoot {
                 .await;
         })
         .detach();
+    }
+
+    /// 切换单个空洞骑士在线 Mod 任务的暂停/继续。
+    pub fn toggle_online_pause(&mut self, key: String, cx: &mut Context<Self>) {
+        if let Some(task) = self.state.online.tasks.get_mut(&key) {
+            let paused = !task.paused;
+            task.paused = paused;
+            task.control.set_paused(paused);
+            if paused {
+                task.stage = "已暂停".to_string();
+            }
+        }
+        cx.notify();
+    }
+
+    /// 取消单个空洞骑士在线 Mod 任务。
+    pub fn cancel_online(&mut self, key: String, cx: &mut Context<Self>) {
+        if let Some(task) = self.state.online.tasks.get_mut(&key) {
+            task.control.cancel();
+            task.paused = false;
+            task.stage = "正在取消…".to_string();
+        }
+        cx.notify();
     }
 
     /// 后台安装 API：下载阶段会把按钮位置换成进度条，不阻塞界面。
@@ -1350,6 +1681,8 @@ impl AppRoot {
 
         let has_local_api = api::is_enabled(&path) || api::has_cached_zip();
         let needs_download = !has_local_api;
+        let control = DownloadControl::default();
+        self.state.api_control = Some(control.clone());
         self.state.api_installing = true;
         self.state.api_downloading = needs_download;
         self.state.api_progress = None;
@@ -1371,7 +1704,7 @@ impl AppRoot {
                 if needs_download {
                     let _ = progress_tx.send(ApiEvent::Progress(done, total));
                 }
-            });
+            }, &control);
             let _ = tx.send(ApiEvent::Done(result));
         });
         worker.detach();
@@ -1385,11 +1718,13 @@ impl AppRoot {
                         ApiEvent::Msg(msg) => this.state.push_msg(msg),
                         ApiEvent::Progress(done, total) => {
                             if needs_download {
-                                if this.state.api_stage != "下载中" {
+                                if this.state.api_stage != "下载中" && !this.state.api_stage.contains("已暂停") {
                                     this.state.api_stage = "下载中".to_string();
                                     this.state.log_info("正在下载 Modding API 安装包…");
                                 }
-                                this.state.api_progress = Some((done, total));
+                                if !this.state.api_control.as_ref().map_or(false, |c| c.is_paused()) {
+                                    this.state.api_progress = Some((done, total));
+                                }
                             } else {
                                 // 本地已有安装包时不允许任何进度事件把状态改成“下载中”。
                                 this.state.api_progress = None;
@@ -1400,6 +1735,7 @@ impl AppRoot {
                             this.state.api_downloading = false;
                             this.state.api_progress = None;
                             this.state.api_stage.clear();
+                            this.state.api_control = None;
                             match result {
                                 Ok(()) => {
                                     let game_path = this.state.game_path.clone();
@@ -1407,6 +1743,9 @@ impl AppRoot {
                                     this.state.set_api_enabled(api_enabled);
                                     this.state.refresh();
                                     this.state.log_success("Modding API 已安装");
+                                }
+                                Err(e) if net::is_cancelled(&e) => {
+                                    this.state.log_info("已取消下载 Modding API");
                                 }
                                 Err(e) => this.state.show_error("安装 Modding API 失败", e),
                             }
@@ -1423,6 +1762,25 @@ impl AppRoot {
                 .await;
         })
         .detach();
+    }
+
+    /// 暂停 / 继续当前 API 包下载。
+    pub fn toggle_api_pause(&mut self, cx: &mut Context<Self>) {
+        if let Some(control) = &self.state.api_control {
+            let paused = !control.is_paused();
+            control.set_paused(paused);
+            self.state.api_stage = if paused { "已暂停".to_string() } else { "下载中".to_string() };
+        }
+        cx.notify();
+    }
+
+    /// 取消当前 API 包下载；后台读循环清理 `.part` 后退出。
+    pub fn cancel_api(&mut self, cx: &mut Context<Self>) {
+        if let Some(control) = &self.state.api_control {
+            control.cancel();
+            self.state.api_stage = "正在取消…".to_string();
+        }
+        cx.notify();
     }
 
     pub fn check_update(&mut self, cx: &mut Context<Self>) {
@@ -1608,6 +1966,156 @@ impl AppRoot {
                 }
                 if let Some(text) = log {
                     this.state.log_info(text);
+                }
+                if let Some(message) = error {
+                    this.state.show_error("翻译失败", message);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 丝之歌在线列表 Mod 名和简介一键翻译：当前筛选下的短文本一次性批量翻译，结果按包键缓存。
+    pub fn toggle_silk_list_translate(&mut self, cx: &mut Context<Self>) {
+        if self.state.silk.listing_translated {
+            self.state.silk.listing_translated = false;
+            cx.notify();
+            return;
+        }
+        if !self.state.silk.translating_descriptions.is_empty() {
+            return;
+        }
+        let pending = self.state.silk.pending_list_translations();
+        let mut seen = HashSet::new();
+        let keys: Vec<String> = pending
+            .iter()
+            .filter_map(|(key, _, _)| seen.insert(key.clone()).then(|| key.clone()))
+            .collect();
+        for key in &keys {
+            self.state.silk.translating_descriptions.insert(key.clone());
+        }
+        self.state.silk.listing_translated = true;
+        cx.notify();
+        if pending.is_empty() {
+            return;
+        }
+
+        let texts: Vec<String> = pending.iter().map(|(_, _, text)| text.clone()).collect();
+        let exec = cx.background_executor().clone();
+        let task = exec.spawn(async move {
+            crate::backend::translate::translate_texts(&texts)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let (log, error) = {
+                    let silk = &mut this.state.silk;
+                    for key in &keys {
+                        silk.translating_descriptions.remove(key);
+                    }
+                    let mut log = None;
+                    let mut error = None;
+                    match result {
+                        Ok(values) => {
+                            for ((key, field, _), text) in pending.into_iter().zip(values) {
+                                match field {
+                                    SilkTranslateField::Name => {
+                                        silk.translated_names.insert(key, text);
+                                    }
+                                    SilkTranslateField::Description => {
+                                        silk.translated_descriptions.insert(key, text);
+                                    }
+                                }
+                            }
+                            log = Some("列表 Mod 名和简介已翻译成中文".to_string());
+                        }
+                        Err(e) => {
+                            silk.listing_translated = false;
+                            error = Some(format!("未能完成列表翻译：{e}\n请检查网络后重试。"));
+                        }
+                    }
+                    (log, error)
+                };
+                if let Some(message) = log {
+                    this.state.log_info(message);
+                }
+                if let Some(message) = error {
+                    this.state.show_error("翻译失败", message);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 丝之歌详情说明一键翻译：README（或简短描述）译中/原文切换，按包键缓存。
+    pub fn toggle_silk_detail_translate(&mut self, cx: &mut Context<Self>) {
+        if self.state.silk.detail_translating {
+            return;
+        }
+        let Some(item) = self.state.silk.detail.clone() else {
+            return;
+        };
+        let key = item.key();
+        let body = if item.readme.trim().is_empty() {
+            item.description.clone()
+        } else {
+            item.readme.clone()
+        };
+        if body.trim().is_empty() {
+            return;
+        }
+        let cached = self
+            .state
+            .silk
+            .detail_translation
+            .as_ref()
+            .filter(|(cached_key, _)| cached_key == &key)
+            .map(|(_, text)| text.clone());
+        if self.state.silk.detail_showing_translated && cached.is_some() {
+            self.state.silk.detail_showing_translated = false;
+            cx.notify();
+            return;
+        }
+        if let Some(_text) = cached {
+            self.state.silk.detail_showing_translated = true;
+            cx.notify();
+            return;
+        }
+
+        self.state.silk.detail_translating = true;
+        cx.notify();
+        let exec = cx.background_executor().clone();
+        let task = exec.spawn(async move {
+            crate::backend::translate::translate_markdown(&body)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let (log, error) = {
+                    let silk = &mut this.state.silk;
+                    silk.detail_translating = false;
+                    let still_same =
+                        silk.detail.as_ref().map(|item| item.key()) == Some(key.clone());
+                    let mut log = None;
+                    let mut error = None;
+                    if still_same {
+                        match result {
+                            Ok(text) => {
+                                silk.detail_translation = Some((key.clone(), text));
+                                silk.detail_showing_translated = true;
+                                log = Some("详情说明已翻译成中文".to_string());
+                            }
+                            Err(e) => {
+                                error = Some(format!("未能完成翻译：{e}\n请检查网络后重试。"));
+                            }
+                        }
+                    }
+                    (log, error)
+                };
+                if let Some(message) = log {
+                    this.state.log_info(message);
                 }
                 if let Some(message) = error {
                     this.state.show_error("翻译失败", message);
@@ -1957,7 +2465,7 @@ impl AppRoot {
             };
             let mut item = nav_item(icon_name, page.title(), active)
                 .id(("nav", page as usize))
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     if page == Page::Local {
                         // 丝之歌的「本地模组」来自 BepInEx 插件目录，不扫空洞骑士的 Mods。
                         if this.state.is_silksong() {
@@ -1979,6 +2487,9 @@ impl AppRoot {
                     }
                     this.state.close_dropdowns();
                     this.state.page = page;
+                    if page == Page::Local {
+                        this.focus_local_list(window);
+                    }
                     if page == Page::Local && this.state.is_silksong() {
                         if this.state.silk.installed_selected.is_none() {
                             this.state.silk.installed_selected =
@@ -2176,40 +2687,77 @@ impl AppRoot {
                 .unwrap_or(0)
                 .min(100);
             let ratio = (pct.max(3) as f32) / 100.0;
-            return div()
-                .h(px(38.))
+            let paused = self
+                .state
+                .api_control
+                .as_ref()
+                .map_or(false, |control| control.is_paused());
+            let stage = if self.state.api_stage.is_empty() {
+                "下载中"
+            } else {
+                self.state.api_stage.as_str()
+            };
+            return col()
+                .gap(px(5.))
                 .w_full()
-                .rounded(px(R_LG))
-                .bg(rgb(ACCENT_SOFT))
-                .border_1()
-                .border_color(rgb(ACCENT))
-                .relative()
-                .overflow_hidden()
                 .child(
                     div()
-                        .absolute()
-                        .inset(px(0.))
-                        .w(gpui::relative(ratio))
-                        .bg(linear_gradient(
-                            90.,
-                            linear_color_stop(rgb(ACCENT_DEEP), 0.),
-                            linear_color_stop(rgb(VIOLET), 1.),
-                        ))
-                        .opacity(0.42),
+                        .h(px(38.))
+                        .w_full()
+                        .rounded(px(R_LG))
+                        .bg(rgb(ACCENT_SOFT))
+                        .border_1()
+                        .border_color(rgb(ACCENT))
+                        .relative()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .absolute()
+                                .inset(px(0.))
+                                .w(gpui::relative(ratio))
+                                .bg(linear_gradient(
+                                    90.,
+                                    linear_color_stop(rgb(ACCENT_DEEP), 0.),
+                                    linear_color_stop(rgb(VIOLET), 1.),
+                                ))
+                                .opacity(0.42),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .h(px(38.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(6.))
+                                .text_size(px(FS_BASE))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xFFFFFF))
+                                .child(icon("download", 14., 0xFFFFFF))
+                                .child(format!("{stage} · {pct}%")),
+                        ),
                 )
                 .child(
-                    div()
-                        .relative()
-                        .h(px(38.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
+                    row()
                         .gap(px(6.))
-                        .text_size(px(FS_BASE))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(0xFFFFFF))
-                        .child(icon("download", 14., 0xFFFFFF))
-                        .child(format!("下载中 · {pct}%")),
+                        .child(
+                            btn(if paused { "继续" } else { "暂停" }, Btn::Subtle)
+                                .h(px(28.))
+                                .w(px(72.))
+                                .id("api-pause")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_api_pause(cx);
+                                })),
+                        )
+                        .child(
+                            btn("取消", Btn::Subtle)
+                                .h(px(28.))
+                                .w(px(72.))
+                                .id("api-cancel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_api(cx);
+                                })),
+                        ),
                 )
                 .into_any_element();
         }
@@ -3909,6 +4457,12 @@ fn cover(appid: u32, height: f32) -> Div {
     block
 }
 
+impl Focusable for AppRoot {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.local_list_focus.clone()
+    }
+}
+
 impl Render for AppRoot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !DEBUG_PRINTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -4036,7 +4590,11 @@ mod win32_dpi {
 
 #[cfg(test)]
 mod tests {
-    use super::{silk_category_mark, silk_filter_label, SilkCategoryMark, SILK_FILTER_LABELS};
+    use super::*;
+    use crate::backend::mods::LocalMod;
+    use crate::backend::thunderstore::InstalledRecord;
+    use crate::state::Filter;
+    use gpui::{Keystroke, TestAppContext};
     use std::collections::HashSet;
 
     #[test]
@@ -4066,5 +4624,126 @@ mod tests {
         assert_eq!(silk_category_mark(&[], &[7], 7), SilkCategoryMark::Excluded);
         // 排除状态优先，左侧复选框绝不能被算作选中。
         assert_eq!(silk_category_mark(&[7], &[7], 7), SilkCategoryMark::Excluded);
+    }
+
+    #[gpui::test]
+    fn ctrl_a_dispatch_selects_visible_local_mods_and_skips_text_fields(
+        cx: &mut TestAppContext,
+    ) {
+        // TestWindow 没有真实平台窗口；跳过仅用于真实高 DPI 屏幕的一次性物理尺寸修正。
+        DEBUG_PRINTED.store(true, std::sync::atomic::Ordering::Relaxed);
+        let window = cx.add_window(|_, cx| AppRoot::new(cx));
+        cx.update(|cx| bind_ctrl_a(cx, &window));
+
+        window
+            .update(cx, |root, _, _| {
+                root.state.local_mods = vec![
+                    LocalMod {
+                        name: "Alpha".into(),
+                        enabled: true,
+                        is_dir: true,
+                        version: "1.0.0".into(),
+                    },
+                    LocalMod {
+                        name: "Beta".into(),
+                        enabled: false,
+                        is_dir: true,
+                        version: "2.0.0".into(),
+                    },
+                ];
+                root.state.silk.installed = vec![
+                    InstalledRecord {
+                        key: "team-Alpha".into(),
+                        name: "Alpha".into(),
+                        namespace: "team".into(),
+                        version: "1.0.0".into(),
+                        folder: "Alpha".into(),
+                        installed_at: "2026-12-08".into(),
+                        framework: false,
+                        files: vec![],
+                        description: String::new(),
+                        readme: String::new(),
+                        enabled: true,
+                    },
+                    InstalledRecord {
+                        key: "team-Beta".into(),
+                        name: "Beta".into(),
+                        namespace: "team".into(),
+                        version: "2.0.0".into(),
+                        folder: "Beta".into(),
+                        installed_at: "2026-12-08".into(),
+                        framework: false,
+                        files: vec![],
+                        description: String::new(),
+                        readme: String::new(),
+                        enabled: false,
+                    },
+                ];
+            })
+            .unwrap();
+
+        for game in [Game::Hollow, Game::Silksong] {
+            window
+                .update(cx, |root, _, _| {
+                    root.state.game = Some(game);
+                    root.state.page = Page::Local;
+                    root.state.local_query.clear();
+                    root.state.local_filter = Filter::All;
+                    root.state.silk.local_query.clear();
+                    root.state.silk.local_kind = 0;
+                    root.state.local_selected.clear();
+                    root.state.silk.local_selected.clear();
+                })
+                .unwrap();
+
+            cx.dispatch_keystroke(window.into(), Keystroke::parse("ctrl-a").unwrap());
+
+            if game == Game::Hollow {
+                window
+                    .update(cx, |root, _, _| {
+                        assert_eq!(root.state.local_selected, vec!["Alpha", "Beta"]);
+                        assert!(root.state.silk.local_selected.is_empty());
+                    })
+                    .unwrap();
+            } else {
+                window
+                    .update(cx, |root, _, _| {
+                        assert_eq!(
+                            root.state.silk.local_selected,
+                            vec!["team-Alpha", "team-Beta"]
+                        );
+                        assert!(root.state.local_selected.is_empty());
+                    })
+                    .unwrap();
+            }
+        }
+
+        // 文本输入框聚焦时，Ctrl+A 应留给输入框自己，不改列表多选。
+        window
+            .update(cx, |root, window, cx| {
+                root.state.game = Some(Game::Hollow);
+                root.state.page = Page::Local;
+                root.state.local_selected.clear();
+                let handle = root.local_search.read(cx).focus_handle().clone();
+                window.focus(&handle);
+            })
+            .unwrap();
+        cx.dispatch_keystroke(window.into(), Keystroke::parse("ctrl-a").unwrap());
+        window
+            .update(cx, |root, _, _| {
+                assert!(root.state.local_selected.is_empty());
+            })
+            .unwrap();
+
+        // 点击列表行/切到本地页会把焦点移回列表，此后 Ctrl+A 必须恢复全选。
+        window
+            .update(cx, |root, window, _| root.focus_local_list(window))
+            .unwrap();
+        cx.dispatch_keystroke(window.into(), Keystroke::parse("ctrl-a").unwrap());
+        window
+            .update(cx, |root, _, _| {
+                assert_eq!(root.state.local_selected, vec!["Alpha", "Beta"]);
+            })
+            .unwrap();
     }
 }

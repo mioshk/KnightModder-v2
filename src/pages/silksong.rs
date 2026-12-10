@@ -1,6 +1,7 @@
 //! 丝之歌 BepInEx 页面：与 Modding API 一样是 首页 / 本地模组 / 在线模组 三页，
 //! 数据换成 Thunderstore 社区包。
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use gpui::{
@@ -9,12 +10,41 @@ use gpui::{
 };
 
 use crate::app::AppRoot;
-use crate::backend::{config, launch, thunderstore};
+use crate::backend::thunderstore::{self, ThunderMod};
+use crate::backend::{config, launch};
 use crate::state::{version_transition, Dialog, DialogAction, SilkViewMode};
 use crate::theme::*;
 use crate::widgets::*;
 
 const COMMUNITY_URL: &str = "https://thunderstore.io/c/hollow-knight-silksong/";
+
+/// 批量按钮只在真正多选时出现；单选时仍保留右侧详情里的单项启停/卸载。
+fn batch_controls_visible(selected_count: usize) -> bool {
+    selected_count > 1
+}
+
+/// 列表行/卡片共用的显示文本：开启译文时优先取包键对应的 Mod 名与简介译文。
+fn silk_list_display_texts(
+    m: &ThunderMod,
+    showing_translated: bool,
+    translated_names: &HashMap<String, String>,
+    translated_descriptions: &HashMap<String, String>,
+) -> (String, String) {
+    if !showing_translated {
+        return (m.name.clone(), m.description.clone());
+    }
+    let key = m.key();
+    (
+        translated_names
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| m.name.clone()),
+        translated_descriptions
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| m.description.clone()),
+    )
+}
 
 impl AppRoot {
     pub(crate) fn silk_home_view(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -271,7 +301,8 @@ impl AppRoot {
                     .child(icon("chevron", 14., TEXT_FAINT).flex_shrink_0())
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            this.focus_local_list(window);
                             this.state.silk.local_dragging = true;
                             apply_silk_local_selection(
                                 &mut this.state,
@@ -307,7 +338,8 @@ impl AppRoot {
                     }))
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |this, _, _, cx| {
+                        cx.listener(move |this, _, window, cx| {
+                            this.focus_local_list(window);
                             if !this.state.silk.local_selected.contains(&key_for_right) {
                                 this.state.silk.local_selected = vec![key_for_right.clone()];
                                 this.state.silk.local_anchor = None;
@@ -322,7 +354,8 @@ impl AppRoot {
                                 .find(|r| r.key == key_for_right)
                                 .map(|r| r.enabled)
                                 .unwrap_or(enabled);
-                            match thunderstore::set_mod_enabled(&path, &key_for_right, !enabled_now) {
+                            let target = !enabled_now;
+                            match thunderstore::set_mod_enabled(&path, &key_for_right, target) {
                                 Ok(()) => {
                                     if enabled_now {
                                         this.state.log_warning(format!(
@@ -333,7 +366,10 @@ impl AppRoot {
                                             "已快速启用：{key_for_right}"
                                         ));
                                     }
-                                    this.state.refresh_silk_installed();
+                                    this.state.silk.mark_installed_enabled(
+                                        &[key_for_right.clone()],
+                                        target,
+                                    );
                                 }
                                 Err(e) => this.state.show_error("操作失败", e),
                             }
@@ -565,7 +601,8 @@ impl AppRoot {
                                                 .find(|r| r.key == key_for_toggle)
                                                 .map(|r| r.enabled)
                                                 .unwrap_or(enabled);
-                                            match thunderstore::set_mod_enabled(&path, &key_for_toggle, !enabled_now) {
+                                            let target = !enabled_now;
+                                            match thunderstore::set_mod_enabled(&path, &key_for_toggle, target) {
                                                 Ok(()) => {
                                                     if enabled_now {
                                                         this.state.log_warning(format!(
@@ -576,7 +613,10 @@ impl AppRoot {
                                                             "已启用：{key_for_toggle}"
                                                         ));
                                                     }
-                                                    this.state.refresh_silk_installed();
+                                                    this.state.silk.mark_installed_enabled(
+                                                        &[key_for_toggle.clone()],
+                                                        target,
+                                                    );
                                                 }
                                                 Err(e) => this.state.show_error("操作失败", e),
                                             }
@@ -738,6 +778,14 @@ impl AppRoot {
             .flex_shrink_0()
             .child(chips)
             .child(div().flex_1())
+            .child(
+                btn("全选 (Ctrl+A)", Btn::Ghost)
+                    .id("silk-local-select-all")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.silk.select_all_local();
+                        cx.notify();
+                    })),
+            )
             .child(faint(format!(
                 "显示 {} / {} 个插件",
                 visible_count,
@@ -754,11 +802,29 @@ impl AppRoot {
             .border_t_1()
             .border_color(rgb(BORDER))
             .child(faint(format!("共 {} 个插件", installed.len())));
-        if self.state.silk.local_selected.len() > 1 {
+        if batch_controls_visible(self.state.silk.local_selected.len()) {
             let keys = self.state.silk.local_selected.clone();
+            let for_enable = keys.clone();
+            let for_disable = keys.clone();
             let for_uninstall = keys.clone();
             bottom_bar = bottom_bar
                 .child(div().w(px(1.)).h(px(20.)).bg(rgb(BORDER)))
+                .child(
+                    btn_icon("批量启用", "power", Btn::Subtle)
+                        .id("silk-batch-enable")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.batch_set_silk_enabled(&for_enable, true);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    btn_icon("批量停用", "power", Btn::Subtle)
+                        .id("silk-batch-disable")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.batch_set_silk_enabled(&for_disable, false);
+                            cx.notify();
+                        })),
+                )
                 .child(
                     btn_icon("批量卸载", "trash", Btn::Danger)
                         .id("silk-batch-uninstall")
@@ -818,25 +884,54 @@ impl AppRoot {
         let total = self.state.silk.total;
         let query = self.state.silk.query.clone();
         let error = self.state.silk.error.clone();
-        let installing = self.state.silk.installing.clone();
+        let list_translating = !self.state.silk.translating_descriptions.is_empty();
         let silk_scroll = self.silk_scroll.clone();
         let silk_detail_scroll = self.silk_detail_scroll.clone();
-        let stage = self.state.silk.stage.clone();
-        let progress = self.state.silk.progress;
-        let rows: Vec<(String, String, String, String, String, u64, bool, Option<String>)> = self
+        // 底部汇总条显示所有并发任务，不再只跟着最后点的一个走。
+        let active_tasks: Vec<_> = self.state.silk.tasks.values().cloned().collect();
+        let installing = if active_tasks.is_empty() {
+            None
+        } else if active_tasks.len() == 1 {
+            Some(active_tasks[0].label.clone())
+        } else {
+            Some(format!("{} 个下载任务", active_tasks.len()))
+        };
+        let stage = if active_tasks.len() == 1 {
+            active_tasks[0].status_text()
+        } else {
+            format!("{} 个任务进行中", active_tasks.len())
+        };
+        let progress = if active_tasks.is_empty() {
+            None
+        } else {
+            let done = active_tasks.iter().map(|task| task.done).sum();
+            let total = active_tasks.iter().map(|task| task.total).sum();
+            Some((done, total))
+        };
+        let showing_translated = self.state.silk.listing_translated;
+        let translated_names = self.state.silk.translated_names.clone();
+        let translated_descriptions = self.state.silk.translated_descriptions.clone();
+        let rows: Vec<(String, String, String, String, String, u64, String, bool, Option<String>)> = self
             .state
             .silk
             .filtered()
             .into_iter()
             .map(|m| {
                 let installed = self.state.silk_installed_version(&m.key());
+                let (name, description) = silk_list_display_texts(
+                    m,
+                    showing_translated,
+                    &translated_names,
+                    &translated_descriptions,
+                );
                 (
                     m.key(),
-                    m.name.clone(),
+                    name,
                     m.namespace.clone(),
-                    m.description.clone(),
+                    description,
                     m.icon_url.clone(),
                     m.download_count,
+                    m.size_text(),
                     m.is_pinned,
                     installed,
                 )
@@ -871,10 +966,11 @@ impl AppRoot {
         }
         if view_mode == SilkViewMode::Cards {
             let mut grid = row().gap(px(10.)).flex_wrap();
-            for (index, (key, name, namespace, description, icon_url, downloads, pinned, installed)) in
+            for (index, (key, name, namespace, description, icon_url, downloads, size, pinned, installed)) in
                 rows.iter().enumerate()
             {
                 let active = self.state.silk.selected.as_deref() == Some(key.as_str());
+                let task = self.state.silk.tasks.get(key).cloned();
                 let k = key.clone();
                 grid = grid.child(
                     card()
@@ -930,11 +1026,16 @@ impl AppRoot {
                                 .gap(px(6.))
                                 .items_center()
                                 .child(badge(format!("{} 下载", downloads), ACCENT, ACCENT_SOFT))
+                                .child(badge(size.clone(), TEAL, TEAL_SOFT))
                                 .when(*pinned, |r| r.child(badge("置顶", SUCCESS, SUCCESS_SOFT)))
                                 .when(installed.is_some(), |r| {
                                     r.child(badge("已安装", SUCCESS, SUCCESS_SOFT))
                                 }),
                         )
+                        .when_some(task, |c, task| {
+                            c.child(progress_bar(task.percent()))
+                                .child(faint(task.status_text()))
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.select_silk(k.clone(), cx);
                         })),
@@ -942,11 +1043,56 @@ impl AppRoot {
             }
             list = list.child(grid);
         } else {
-            for (index, (key, name, namespace, description, icon_url, downloads, pinned, installed)) in
+            for (index, (key, name, namespace, description, icon_url, downloads, size, pinned, installed)) in
                 rows.iter().enumerate()
             {
                 let active = self.state.silk.selected.as_deref() == Some(key.as_str());
-                let k = key.clone();
+                let task = self.state.silk.tasks.get(key).cloned();
+                let pick_key = key.clone();
+                // 按钮和选中区是兄弟节点：嵌套 click 在 gpui 下常只有一层收到事件。
+                let action: AnyElement = if let Some(task) = task {
+                    let pause_key = key.clone();
+                    let cancel_key = key.clone();
+                    let status = task.status_text();
+                    let paused = task.paused;
+                    row()
+                        .gap(px(4.))
+                        .w(px(168.))
+                        .items_center()
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(FS_XS))
+                                        .text_color(rgb(TEXT_MUTED))
+                                        .whitespace_nowrap()
+                                        .child(status),
+                                )
+                                .child(progress_bar(task.percent())),
+                        )
+                        .child(
+                            btn(if paused { "继续" } else { "暂停" }, Btn::Subtle)
+                                .w(px(48.))
+                                .id(("silk-pause", index))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_silk_pause(pause_key.clone(), cx);
+                                })),
+                        )
+                        .child(
+                            btn("取消", Btn::Subtle)
+                                .w(px(48.))
+                                .id(("silk-cancel", index))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cancel_silk(cancel_key.clone(), cx);
+                                })),
+                        )
+                        .into_any_element()
+                } else {
+                    div().into_any_element()
+                };
                 list = list.child(
                     row()
                         .id(("silk-online-row", index))
@@ -961,41 +1107,52 @@ impl AppRoot {
                         .when(!active, |d| d.hover(|s| s.bg(rgb(PANEL_HOVER))))
                         .child(silk_image(icon_url, 52., 44., &self.silk_images))
                         .child(
-                            col()
+                            row()
+                                .id(("silk-online-pick", index))
                                 .flex_1()
                                 .min_w(px(0.))
-                                .gap(px(3.))
+                                .gap(px(10.))
+                                .items_center()
                                 .child(
-                                    row()
-                                        .gap(px(6.))
+                                    col()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .gap(px(3.))
+                                        .child(
+                                            row()
+                                                .gap(px(6.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(FS_BASE))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(TEXT))
+                                                        .whitespace_nowrap()
+                                                        .text_ellipsis()
+                                                        .overflow_hidden()
+                                                        .child(name.clone()),
+                                                )
+                                                .when(*pinned, |r| r.child(badge("置顶", SUCCESS, SUCCESS_SOFT)))
+                                                .when(installed.is_some(), |r| {
+                                                    r.child(badge("已安装", SUCCESS, SUCCESS_SOFT))
+                                                }),
+                                        )
                                         .child(
                                             div()
-                                                .text_size(px(FS_BASE))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(rgb(TEXT))
+                                                .text_size(px(FS_XS))
+                                                .text_color(rgb(TEXT_MUTED))
                                                 .whitespace_nowrap()
                                                 .text_ellipsis()
                                                 .overflow_hidden()
-                                                .child(name.clone()),
-                                        )
-                                        .when(*pinned, |r| r.child(badge("置顶", SUCCESS, SUCCESS_SOFT)))
-                                        .when(installed.is_some(), |r| {
-                                            r.child(badge("已安装", SUCCESS, SUCCESS_SOFT))
-                                        }),
+                                                .child(format!(
+                                                    "{namespace} · {downloads} 下载 · {size} · {description}"
+                                                )),
+                                        ),
                                 )
-                                .child(
-                                    div()
-                                        .text_size(px(FS_XS))
-                                        .text_color(rgb(TEXT_MUTED))
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .overflow_hidden()
-                                        .child(format!("{namespace} · {downloads} 下载 · {description}")),
-                                ),
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_silk(pick_key.clone(), cx);
+                                })),
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_silk(k.clone(), cx);
-                        })),
+                        .child(action),
                 );
             }
         }
@@ -1013,6 +1170,7 @@ impl AppRoot {
             .gap(px(10.));
         if let Some(item) = detail {
             let key = item.key();
+            let detail_task = self.state.silk.tasks.get(&key).cloned();
             let installed_version = self.state.silk_installed_version(&key);
             let update_to = self.state.silk_update_for(&key);
             let page_url = item.page_url();
@@ -1021,6 +1179,21 @@ impl AppRoot {
             } else {
                 item.readme.clone()
             };
+            let detail_translation = self
+                .state
+                .silk
+                .detail_translation
+                .as_ref()
+                .filter(|(cached_key, _)| cached_key == &key)
+                .map(|(_, text)| text.clone());
+            let showing_detail_translated =
+                self.state.silk.detail_showing_translated && detail_translation.is_some();
+            let display_body = if showing_detail_translated {
+                detail_translation.clone().unwrap_or_else(|| body.clone())
+            } else {
+                body.clone()
+            };
+            let detail_translating = self.state.silk.detail_translating;
             // 先用列表项/缓存把头部显示出来：小图标完整展示，标题与简介在右侧，
             // 版本、命名空间和项目链接排成一行，和 Thunderstore 详情页同一套信息层级。
             let detail_ready = !item.download_url.is_empty();
@@ -1111,8 +1284,43 @@ impl AppRoot {
                 .child(
                     col()
                         .gap(px(8.))
-                        .child(if installing.is_some() {
-                            btn_disabled("安装中…").w_full().id("silk-online-install")
+                        .child(if let Some(task) = detail_task {
+                            let pause_key = key.clone();
+                            let cancel_key = key.clone();
+                            let status = task.status_text();
+                            let paused = task.paused;
+                            col()
+                                .gap(px(6.))
+                                .child(progress_bar(task.percent()))
+                                .child(
+                                    row()
+                                        .gap(px(6.))
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .text_size(px(FS_XS))
+                                                .text_color(rgb(TEXT_MUTED))
+                                                .child(status),
+                                        )
+                                        .child(
+                                            btn(if paused { "继续" } else { "暂停" }, Btn::Subtle)
+                                                .w(px(72.))
+                                                .id("silk-detail-pause")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_silk_pause(pause_key.clone(), cx);
+                                                })),
+                                        )
+                                        .child(
+                                            btn("取消", Btn::Subtle)
+                                                .w(px(72.))
+                                                .id("silk-detail-cancel")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.cancel_silk(cancel_key.clone(), cx);
+                                                })),
+                                        ),
+                                )
+                                .into_any_element()
                         } else if let Some(update) = update_to.clone() {
                             btn_icon(format!("更新到 v{update}"), "download", Btn::Primary)
                                 .w_full()
@@ -1120,13 +1328,18 @@ impl AppRoot {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.update_silk(key.clone(), cx);
                                 }))
+                                .into_any_element()
                         } else if installed_version.is_some() {
                             btn_disabled("已安装")
                                 .w_full()
                                 .text_color(rgb(SUCCESS))
                                 .id("silk-online-install")
+                                .into_any_element()
                         } else if detail_loading && !detail_ready {
-                            btn_disabled("详情加载中…").w_full().id("silk-online-install")
+                            btn_disabled("详情加载中…")
+                                .w_full()
+                                .id("silk-online-install")
+                                .into_any_element()
                         } else {
                             btn_icon("安装", "download", Btn::Primary)
                                 .w_full()
@@ -1135,6 +1348,7 @@ impl AppRoot {
                                     this.install_silk(key.clone(), cx);
                                     cx.notify();
                                 }))
+                                .into_any_element()
                         })
                         .child(
                             btn_icon("在 Thunderstore 打开", "external", Btn::Subtle)
@@ -1149,8 +1363,31 @@ impl AppRoot {
                         ),
                 )
                 .child(divider())
-                .child(section_head("book", "说明（README）"))
-                .child(readme_view(&body));
+                .child(
+                    row()
+                        .gap(px(8.))
+                        .items_center()
+                        .child(section_head("book", "说明（README）"))
+                        .child(div().flex_1())
+                        .child(
+                            btn_icon(
+                                if detail_translating {
+                                    "翻译中…".to_string()
+                                } else if showing_detail_translated {
+                                    "显示原文".to_string()
+                                } else {
+                                    "一键翻译".to_string()
+                                },
+                                "sparkle",
+                                Btn::Subtle,
+                            )
+                            .id("silk-detail-translate")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_silk_detail_translate(cx);
+                            })),
+                        ),
+                )
+                .child(readme_view(&display_body));
             if !item.dependencies.is_empty() {
                 let mut deps = row().gap(px(5.)).flex_wrap();
                 for dep in &item.dependencies {
@@ -1251,6 +1488,23 @@ impl AppRoot {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.state.silk.view_mode = SilkViewMode::Cards;
                                     cx.notify();
+                                })),
+                            )
+                            .child(
+                                btn_icon(
+                                    if list_translating {
+                                        "翻译中…".to_string()
+                                    } else if showing_translated {
+                                        "显示原文".to_string()
+                                    } else {
+                                        "一键翻译".to_string()
+                                    },
+                                    "sparkle",
+                                    Btn::Subtle,
+                                )
+                                .id("silk-list-translate")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_silk_list_translate(cx);
                                 })),
                             )
                             .child(
@@ -1640,4 +1894,42 @@ fn apply_silk_local_selection(
         state.silk.local_anchor = Some(index);
     }
     state.silk.installed_selected = Some(key);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::{batch_controls_visible, silk_list_display_texts};
+    use crate::backend::thunderstore::ThunderMod;
+
+    #[test]
+    fn batch_controls_only_show_for_multi_select() {
+        assert!(!batch_controls_visible(0));
+        assert!(!batch_controls_visible(1));
+        assert!(batch_controls_visible(2));
+    }
+
+    #[test]
+    fn list_translation_displays_translated_mod_name() {
+        let m = ThunderMod {
+            namespace: "ns".into(),
+            name: "Cool Mod".into(),
+            description: "Does things".into(),
+            ..Default::default()
+        };
+        let mut names = HashMap::new();
+        names.insert(m.key(), "酷炫模组".into());
+        let mut descriptions = HashMap::new();
+        descriptions.insert(m.key(), "做点事情".into());
+
+        assert_eq!(
+            silk_list_display_texts(&m, false, &names, &descriptions),
+            ("Cool Mod".to_string(), "Does things".to_string())
+        );
+        assert_eq!(
+            silk_list_display_texts(&m, true, &names, &descriptions),
+            ("酷炫模组".to_string(), "做点事情".to_string())
+        );
+    }
 }

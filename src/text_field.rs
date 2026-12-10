@@ -81,6 +81,11 @@ impl TextField {
         }
     }
 
+    /// 供全局快捷键判断焦点是否仍在输入框里，避免 Ctrl+A 抢走列表全选。
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus_handle
+    }
+
     pub fn content(&self) -> String {
         self.content.to_string()
     }
