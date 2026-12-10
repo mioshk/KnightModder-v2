@@ -28,7 +28,7 @@ use crate::text_field::TextField;
 use crate::theme::*;
 use crate::widgets::*;
 
-pub const APP_VERSION: &str = "2.1.0";
+pub const APP_VERSION: &str = "2.1.1";
 
 /// 暂时隐藏所有夸克登录入口；以后需要恢复时改成 `true` 即可，登录实现保持原样。
 const QUARK_LOGIN_UI_ENABLED: bool = false;

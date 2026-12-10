@@ -1523,11 +1523,11 @@ mod tests {
         assert!(matches!(dialog.action, DialogAction::CheckUpdate));
         assert_eq!(dialog.body, "正在检查更新…");
 
-        state.finish_update_check_info(id, "检查更新", "当前已是最新版本 v2.1.0。");
+        state.finish_update_check_info(id, "检查更新", "当前已是最新版本 v2.1.1。");
         assert!(!state.is_update_dialog(id));
         let dialog = state.dialog.as_ref().unwrap();
         assert_eq!(dialog.id, id);
-        assert_eq!(dialog.body, "当前已是最新版本 v2.1.0。");
+        assert_eq!(dialog.body, "当前已是最新版本 v2.1.1。");
         assert!(matches!(dialog.action, DialogAction::Dismiss));
     }
 

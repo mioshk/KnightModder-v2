@@ -1,6 +1,6 @@
 {
-  "version": "2.1.0",
-  "release_date": "2026-12-08",
-  "changelog": "增加了对丝之歌的支持，现在丝之歌也可以一键安装Mod啦！mod来源：雷霆商店",
+  "version": "2.1.1",
+  "release_date": "2026-12-10",
+  "changelog": "修好了空洞骑士 API 和 Mod 下载不了的问题。\n丝之歌装Mod速度优化，现在不用等待解析了。\n丝之歌列表和详情能一键翻译成中文。\n丝之歌本地 Mod 可以 Ctrl+A 全选，也能批量启用、停用。\n下载支持多任务并行，也能暂停和取消。\n空洞骑士的 Mod 大小在详情里显示。",
   "download_url": "https://pan.quark.cn/s/c81e42a30c29"
 }
