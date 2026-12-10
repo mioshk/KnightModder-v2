@@ -326,11 +326,11 @@ fn ju64(value: &Value, key: &str) -> u64 {
 }
 
 fn cache_path() -> PathBuf {
-    config::silksong_download_dir().join(format!("thunderstore-{COMMUNITY}.cache.json"))
+    config::silksong_cache_dir().join(format!("thunderstore-{COMMUNITY}.cache.json"))
 }
 
 fn filters_cache_path() -> PathBuf {
-    config::silksong_download_dir().join(format!("thunderstore-{COMMUNITY}.filters.json"))
+    config::silksong_cache_dir().join(format!("thunderstore-{COMMUNITY}.filters.json"))
 }
 
 pub fn load_filters_cache() -> ThunderFilters {
@@ -364,7 +364,7 @@ fn save_cache(mods: &[ThunderMod]) {
 }
 
 fn cache_meta_path() -> PathBuf {
-    config::silksong_download_dir().join(format!("thunderstore-{COMMUNITY}.meta.json"))
+    config::silksong_cache_dir().join(format!("thunderstore-{COMMUNITY}.meta.json"))
 }
 
 pub fn load_cache_meta() -> ThunderListMeta {
@@ -419,7 +419,7 @@ fn detail_cache_path(namespace: &str, name: &str) -> PathBuf {
             .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
             .collect()
     };
-    config::silksong_download_dir()
+    config::silksong_cache_dir()
         .join("thunderstore")
         .join("details")
         .join(format!("{}-{}.json", safe(namespace), safe(name)))
@@ -447,7 +447,7 @@ fn save_detail_cache(item: &ThunderMod) {
 }
 
 fn package_index_path() -> PathBuf {
-    config::silksong_download_dir()
+    config::silksong_cache_dir()
         .join("thunderstore")
         .join("package-index.json")
 }
@@ -613,7 +613,7 @@ fn thunder_mod_from_index(
 }
 
 fn icon_cache_path(url: &str) -> PathBuf {
-    config::silksong_download_dir()
+    config::silksong_cache_dir()
         .join("thunderstore")
         .join("icons")
         .join(format!("{}.png", sha256_hex(url.as_bytes())))
@@ -1148,6 +1148,28 @@ pub fn load_installed(game_root: &str) -> Vec<InstalledRecord> {
     list
 }
 
+/// 只读的已安装快照：给实时刷新判断“外部是否删了 Mod”用。
+/// 不调用 `cleanup_empty_dirs`，避免后台轮询替用户删掉刚建好还没放文件的空目录。
+pub fn installed_snapshot(game_root: &str) -> Vec<(String, String, String, bool)> {
+    if game_root.trim().is_empty() {
+        return Vec::new();
+    }
+    let root = Path::new(game_root);
+    let new_path = metadata_path(root);
+    let map = if new_path.is_file() {
+        read_records(&new_path)
+    } else {
+        read_records(&legacy_metadata_path(root))
+    };
+    let mut list: Vec<(String, String, String, bool)> = map
+        .into_values()
+        .filter(|record| record_still_installed(root, record))
+        .map(|record| (record.key, record.name, record.version, record.enabled))
+        .collect();
+    list.sort();
+    list
+}
+
 /// 安装时间相同的包必须再按唯一键排序：记录底层是 HashMap，
 /// 只按 installed_at 排会把同日安装项的相对顺序交给随机哈希，刷新一次就乱一次。
 fn sort_installed_records(list: &mut [InstalledRecord]) {
@@ -1266,6 +1288,85 @@ pub fn set_mod_enabled(game_root: &str, key: &str, enabled: bool) -> Result<(), 
     }
     let list: Vec<InstalledRecord> = map.into_values().collect();
     save_installed(root, &list)
+}
+
+/// 找到某个已安装 Mod 在 `BepInEx/config` 下的 `.cfg` 配置文件。
+///
+/// 优先用安装记录里真实落地的相对路径——停用后的文件会变成 `*.cfg.old`；
+/// 老记录没有 `files` 时再按插件目录名 / 包名扫描配置目录。框架包没有自己的配置，直接返回 None。
+pub fn find_config_file(game_root: &str, record: &InstalledRecord) -> Option<PathBuf> {
+    if record.framework || game_root.trim().is_empty() {
+        return None;
+    }
+    let root = Path::new(game_root);
+    let config_dir = root.join("BepInEx").join("config");
+
+    for file in &record.files {
+        let rel = file.rel.replace('\\', "/");
+        let Some(inside) = rel.strip_prefix("BepInEx/config/") else {
+            continue;
+        };
+        let plain = inside.strip_suffix(".old").unwrap_or(inside);
+        if !plain.to_ascii_lowercase().ends_with(".cfg") {
+            continue;
+        }
+        let recorded = root.join(&rel);
+        if recorded.is_file() {
+            return Some(recorded);
+        }
+        let fallback = config_dir.join(plain);
+        if fallback.is_file() {
+            return Some(fallback);
+        }
+    }
+
+    let entries = std::fs::read_dir(&config_dir).ok()?;
+    let mut candidates: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| {
+                    let lower = name.to_ascii_lowercase();
+                    lower.ends_with(".cfg") || lower.ends_with(".cfg.old")
+                })
+                .unwrap_or(false)
+        })
+        .collect();
+    candidates.sort();
+
+    let mut wanted: Vec<String> = Vec::new();
+    if !record.folder.trim().is_empty() {
+        wanted.push(record.folder.trim().to_ascii_lowercase());
+    }
+    if let Some((_, mod_part)) = record.key.split_once('-') {
+        if !mod_part.trim().is_empty() {
+            wanted.push(mod_part.trim().to_ascii_lowercase());
+        }
+    }
+    if !record.name.trim().is_empty() {
+        wanted.push(record.name.trim().to_ascii_lowercase());
+    }
+
+    for name in wanted {
+        if let Some(path) = candidates.iter().find(|path| {
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                return false;
+            };
+            let lower = file_name.to_ascii_lowercase();
+            let stem = lower.strip_suffix(".old").unwrap_or(&lower);
+            let stem = stem.strip_suffix(".cfg").unwrap_or(stem);
+            stem == name || stem.contains(name.as_str()) || name.contains(stem)
+        }) {
+            return Some(path.clone());
+        }
+    }
+
+    if candidates.len() == 1 {
+        return Some(candidates[0].clone());
+    }
+    None
 }
 
 fn path_to_rel(root: &Path, path: &Path) -> Option<String> {
@@ -2202,6 +2303,103 @@ mod tests {
         path
     }
 
+    fn cfg_record(
+        key: &str,
+        name: &str,
+        folder: &str,
+        files: Vec<InstalledFile>,
+        framework: bool,
+    ) -> InstalledRecord {
+        InstalledRecord {
+            key: key.into(),
+            name: name.into(),
+            namespace: "team".into(),
+            version: "1.0.0".into(),
+            folder: folder.into(),
+            installed_at: "2026-12-10".into(),
+            framework,
+            files,
+            description: String::new(),
+            readme: String::new(),
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn find_config_file_prefers_recorded_bepinex_config_path() {
+        let root = temp_root("cfg-record");
+        let dir = root.join("BepInEx").join("config");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("other.cfg"), "other").unwrap();
+        let wanted = dir.join("CoolMod.cfg");
+        std::fs::write(&wanted, "enabled = true").unwrap();
+        let record = cfg_record(
+            "team-CoolMod",
+            "Cool Mod",
+            "team-CoolMod",
+            vec![
+                InstalledFile {
+                    rel: "BepInEx/plugins/CoolMod/CoolMod.dll".into(),
+                    sha256: String::new(),
+                },
+                InstalledFile {
+                    rel: "BepInEx/config/CoolMod.cfg".into(),
+                    sha256: String::new(),
+                },
+            ],
+            false,
+        );
+        assert_eq!(find_config_file(&root.to_string_lossy(), &record), Some(wanted));
+    }
+
+    #[test]
+    fn find_config_file_matches_disabled_cfg_old_from_record() {
+        let root = temp_root("cfg-old");
+        let dir = root.join("BepInEx").join("config");
+        std::fs::create_dir_all(&dir).unwrap();
+        let wanted = dir.join("CoolMod.cfg.old");
+        std::fs::write(&wanted, "enabled = true").unwrap();
+        let record = cfg_record(
+            "team-CoolMod",
+            "Cool Mod",
+            "team-CoolMod",
+            vec![InstalledFile {
+                rel: "BepInEx/config/CoolMod.cfg.old".into(),
+                sha256: String::new(),
+            }],
+            false,
+        );
+        assert_eq!(find_config_file(&root.to_string_lossy(), &record), Some(wanted));
+    }
+
+    #[test]
+    fn find_config_file_falls_back_to_stem_for_old_records() {
+        let root = temp_root("cfg-stem");
+        let dir = root.join("BepInEx").join("config");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("unrelated.cfg"), "x").unwrap();
+        let wanted = dir.join("cool_mod.cfg");
+        std::fs::write(&wanted, "x").unwrap();
+        let record = cfg_record("team-CoolMod", "Cool Mod", "cool_mod", vec![], false);
+        assert_eq!(find_config_file(&root.to_string_lossy(), &record), Some(wanted));
+    }
+
+    #[test]
+    fn find_config_file_skips_framework_packages() {
+        let root = temp_root("cfg-framework");
+        let dir = root.join("BepInEx").join("config");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("only.cfg"), "x").unwrap();
+        let record = cfg_record(
+            "silksong_modding-BepInExPack_Silksong",
+            "BepInExPack",
+            "BepInExPack",
+            vec![],
+            true,
+        );
+        assert_eq!(find_config_file(&root.to_string_lossy(), &record), None);
+    }
+
     #[test]
     fn installed_records_have_stable_order_when_timestamps_tie() {
         let record = |key: &str, installed_at: &str| InstalledRecord {
@@ -2272,6 +2470,42 @@ mod tests {
         let loaded = load_installed(&root.to_string_lossy());
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].key, "team-Alive");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn installed_snapshot_tracks_manual_deletion_without_cleaning_dirs() {
+        let root = temp_root("snapshot-mods");
+        let record = InstalledRecord {
+            key: "team-Snapshot".into(),
+            name: "Snapshot".into(),
+            namespace: "team".into(),
+            version: "1.0".into(),
+            folder: "Snapshot".into(),
+            installed_at: "2026-12-10".into(),
+            framework: false,
+            files: vec![InstalledFile {
+                rel: "BepInEx/plugins/Snapshot/Snapshot.dll".into(),
+                sha256: String::new(),
+            }],
+            description: String::new(),
+            readme: String::new(),
+            enabled: true,
+        };
+        save_installed(&root, &[record]).unwrap();
+        let dll = root.join("BepInEx/plugins/Snapshot/Snapshot.dll");
+        std::fs::create_dir_all(dll.parent().unwrap()).unwrap();
+        std::fs::write(&dll, b"dll").unwrap();
+        let empty_dir = root.join("BepInEx/plugins/MyEmptyFolder");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+
+        assert_eq!(installed_snapshot(&root.to_string_lossy()).len(), 1);
+        std::fs::remove_file(&dll).unwrap();
+        assert!(installed_snapshot(&root.to_string_lossy()).is_empty());
+        assert!(
+            empty_dir.is_dir(),
+            "后台快照不能替用户删掉还没放 Mod 的空目录"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

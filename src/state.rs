@@ -73,10 +73,19 @@ impl Game {
         }
     }
 
-    pub fn desc(self) -> &'static str {
+    /// 切换按钮上的短名：完整名「空洞骑士：丝之歌」在侧边栏放不下。
+    pub fn short_cn(self) -> &'static str {
         match self {
-            Game::Hollow => "Hollow Knight · 1.5.78",
-            Game::Silksong => "Hollow Knight: Silksong",
+            Game::Hollow => "空洞骑士",
+            Game::Silksong => "丝之歌",
+        }
+    }
+
+    /// 写进 config.json 的 `last_game` 值。
+    pub fn config_key(self) -> &'static str {
+        match self {
+            Game::Hollow => "hollow",
+            Game::Silksong => "silksong",
         }
     }
 }
@@ -138,6 +147,12 @@ pub enum LocalSort {
     InstalledAt,
 }
 
+impl Default for LocalSort {
+    fn default() -> Self {
+        Self::Name
+    }
+}
+
 impl LocalSort {
     pub fn label(self) -> &'static str {
         match self {
@@ -147,19 +162,23 @@ impl LocalSort {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum OnlineFilter {
-    All,
-    Installed,
-    Update,
+/// 右侧详情抽屉当前展示的对象。只存稳定的名字 / 包键，
+/// 不用列表下标，筛选和搜索后仍能对回原来的 Mod。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum DetailTarget {
+    HollowLocal(String),
+    HollowOnline(String),
+    SilkLocal(String),
+    SilkOnline(String),
 }
 
-impl OnlineFilter {
-    pub fn label(self) -> &'static str {
+impl DetailTarget {
+    pub fn key(&self) -> &str {
         match self {
-            OnlineFilter::All => "全部",
-            OnlineFilter::Installed => "已安装",
-            OnlineFilter::Update => "待更新",
+            DetailTarget::HollowLocal(key)
+            | DetailTarget::HollowOnline(key)
+            | DetailTarget::SilkLocal(key)
+            | DetailTarget::SilkOnline(key) => key,
         }
     }
 }
@@ -171,11 +190,17 @@ pub enum OnlineSort {
 }
 
 impl OnlineSort {
+    pub const ALL: [(Self, &'static str); 2] = [
+        (Self::Recent, "最新更新"),
+        (Self::Name, "按字母顺序"),
+    ];
+
     pub fn label(self) -> &'static str {
-        match self {
-            OnlineSort::Name => "名称",
-            OnlineSort::Recent => "最近更新",
-        }
+        Self::ALL
+            .iter()
+            .find(|(value, _)| *value == self)
+            .map(|(_, label)| *label)
+            .unwrap_or("最新更新")
     }
 }
 
@@ -215,14 +240,6 @@ impl SilkOrdering {
 /// 列表结果里不带 section 字段；Thunderstore 的 Modpacks 分区等价于 Modpacks 分类。
 const MODPACKS_SECTION_UUID: &str = "01990e7b-a39b-3809-2285-98b03b90cf08";
 const MODPACKS_CATEGORY_ID: u32 = 1613;
-
-/// 在线模组列表的展示方式：紧凑列表或 Thunderstore 风格卡片网格。
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum SilkViewMode {
-    #[default]
-    List,
-    Cards,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LogLevel {
@@ -266,6 +283,8 @@ pub struct SettingsState {
     /// 丝之歌下载缓存目录（与空洞骑士分开）
     pub silk_downloads: String,
     pub quark_logged_in: bool,
+    /// 丝之歌在线详情展开时自动执行一键翻译
+    pub silk_detail_auto_translate: bool,
 }
 
 /// 列表一键翻译的两类短文本：Mod 名与简介，共用一次批量请求。
@@ -282,8 +301,6 @@ pub struct SilkState {
     pub installed: Vec<thunderstore::InstalledRecord>,
     pub total: usize,
     pub query: String,
-    /// 在线列表展示方式：列表 / Thunderstore 风格卡片。
-    pub view_mode: SilkViewMode,
     /// 服务端排序与筛选条件，搜索走 Thunderstore `q` 参数而不是本地过滤。
     pub ordering: SilkOrdering,
     pub included_categories: Vec<u32>,
@@ -305,6 +322,8 @@ pub struct SilkState {
     pub local_query: String,
     /// 本地模组页状态筛选（与空洞骑士一致）：0 全部 / 1 已启用 / 2 已停用
     pub local_kind: u8,
+    /// 本地模组页排序（与空洞骑士共用同一组：名称 / 安装时间）
+    pub local_sort: LocalSort,
     /// 选中包的详情（含 README 原文）
     pub detail: Option<thunderstore::ThunderMod>,
     pub loading: bool,
@@ -334,7 +353,8 @@ impl SilkState {
     /// 第二行筛选与空洞骑士一致：全部 / 已启用 / 已停用。
     pub fn filtered_installed(&self) -> Vec<&thunderstore::InstalledRecord> {
         let q = self.local_query.trim().to_ascii_lowercase();
-        self.installed
+        let mut result: Vec<&thunderstore::InstalledRecord> = self
+            .installed
             .iter()
             .filter(|record| match self.local_kind {
                 1 => record.enabled,
@@ -349,7 +369,21 @@ impl SilkState {
                     || record.namespace.to_ascii_lowercase().contains(&q)
                     || record.key.to_ascii_lowercase().contains(&q)
             })
-            .collect()
+            .collect();
+        match self.local_sort {
+            LocalSort::Name => result.sort_by(|a, b| {
+                a.name
+                    .to_lowercase()
+                    .cmp(&b.name.to_lowercase())
+                    .then_with(|| a.key.cmp(&b.key))
+            }),
+            LocalSort::InstalledAt => result.sort_by(|a, b| {
+                b.installed_at
+                    .cmp(&a.installed_at)
+                    .then_with(|| a.key.cmp(&b.key))
+            }),
+        }
+        result
     }
 
     /// Ctrl+A：全选当前筛选/搜索条件下可见的本地插件，而不是所有安装记录。
@@ -545,6 +579,7 @@ impl SilkState {
 }
 
 /// 弹窗上按钮要做的事。用枚举而不是闭包，状态才好存、好比较。
+#[derive(Clone)]
 pub enum DialogAction {
     Dismiss,
     DeleteMod(String),
@@ -554,6 +589,8 @@ pub enum DialogAction {
     ShowQr(String),
     /// 检查更新进行中；结果回来时按 id 原地替换，用户提前关闭则不复活。
     CheckUpdate,
+    /// 自动检测到的游戏目录：每个候选都有独立按钮，点了才写入路径。
+    UseDetectedDir { game: Game, path: String },
 }
 
 pub struct Dialog {
@@ -565,6 +602,8 @@ pub struct Dialog {
     /// 有确认按钮时用这个文案；None 表示只有「知道了」。
     pub confirm_label: Option<String>,
     pub action: DialogAction,
+    /// 多个候选结果时逐条列出，每项自带“选它”按钮。
+    pub choices: Vec<(String, DialogAction)>,
 }
 
 pub struct DocState {
@@ -609,11 +648,7 @@ pub struct AppState {
     pub api_enabled: bool,
     /// 本次安装是否真的在下载（本地已有包时安装不显示下载状态）
     pub api_downloading: bool,
-    /// API 按钮状态切换序号，用变化后的 ElementId 触发淡入动画
-    pub api_toggle_seq: u64,
-    /// 正在做的耗时操作名（按钮据此禁用）
-    pub busy: Option<&'static str>,
-    /// API 安装任务：界面把按钮位置换成进度条
+    /// API 安装任务：界面把启动按钮位置换成进度条
     pub api_installing: bool,
     pub api_progress: Option<(u64, u64)>,
     pub api_stage: String,
@@ -623,12 +658,15 @@ pub struct AppState {
     pub local_filter: Filter,
     pub local_sort: LocalSort,
     pub local_sort_open: bool,
-    pub online_filter: OnlineFilter,
     pub online_sort: OnlineSort,
     pub online_sort_open: bool,
-    pub online_tag: Option<String>,
-    pub online_tag_open: bool,
+    /// 空洞骑士在线筛选：左侧勾选“包含”，右侧 ⊘ 是“排除”，与丝之歌三态一致。
+    pub online_included_tags: Vec<String>,
+    pub online_excluded_tags: Vec<String>,
+    pub online_filter_open: bool,
     pub silk_sort_open: bool,
+    /// 丝之歌本地模组页的排序下拉（与在线页的 silk_sort_open 分开）
+    pub silk_local_sort_open: bool,
     pub silk_filter_open: bool,
     pub account_open: bool,
     /// 下拉菜单在窗口中的落点（点击触发按钮时记录）
@@ -655,6 +693,10 @@ pub struct AppState {
     pub qr_running: bool,
     /// 本地模组页当前选中的 Mod 名
     pub selected_local: Option<String>,
+    /// 右侧详情抽屉：None 表示列表占满宽度，点同一项会再次置 None
+    pub detail_target: Option<DetailTarget>,
+    /// 本地模组页「多选」复选框：开启后单击只加选，不打开详情抽屉
+    pub multi_select_mode: bool,
     /// 本地模组多选集合（Ctrl / Shift / 拖拽框选）
     pub local_selected: Vec<String>,
     /// Shift 连选的锚点（当前过滤列表下标）
@@ -664,12 +706,8 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// 统一改 API 状态：只有真正变化时才推进按钮动画序号。
     pub fn set_api_enabled(&mut self, enabled: bool) {
-        if self.api_enabled != enabled {
-            self.api_enabled = enabled;
-            self.api_toggle_seq = self.api_toggle_seq.wrapping_add(1);
-        }
+        self.api_enabled = enabled;
     }
 
     pub fn load() -> Self {
@@ -680,17 +718,26 @@ impl AppState {
         let local_mods = mods::scan(&game_path);
         let silk_installed = thunderstore::load_installed(&silksong_game_path);
 
+        // 没有首页选游戏页了：启动直接进入上次使用的游戏，默认空洞骑士。
+        let last_game = if config::last_game().eq_ignore_ascii_case("silksong") {
+            Game::Silksong
+        } else {
+            Game::Hollow
+        };
+        let last_mode = match last_game {
+            Game::Hollow => Mode::ModdingApi,
+            Game::Silksong => Mode::BepInEx,
+        };
+
         let mut state = Self {
-            game: None,
-            mode: None,
+            game: Some(last_game),
+            mode: Some(last_mode),
             page: Page::Home,
             game_path,
             silksong_game_path,
             version,
             api_enabled,
             api_downloading: false,
-            api_toggle_seq: 0,
-            busy: None,
             api_installing: false,
             api_progress: None,
             api_stage: String::new(),
@@ -700,12 +747,13 @@ impl AppState {
             local_filter: Filter::All,
             local_sort: LocalSort::Name,
             local_sort_open: false,
-            online_filter: OnlineFilter::All,
             online_sort: OnlineSort::Name,
             online_sort_open: false,
-            online_tag: None,
-            online_tag_open: false,
+            online_included_tags: Vec::new(),
+            online_excluded_tags: Vec::new(),
+            online_filter_open: false,
             silk_sort_open: false,
+            silk_local_sort_open: false,
             silk_filter_open: false,
             account_open: false,
             dropdown_origin: None,
@@ -735,9 +783,10 @@ impl AppState {
                 downloads: config::download_dir().to_string_lossy().to_string(),
                 silk_downloads: config::silksong_download_dir().to_string_lossy().to_string(),
                 quark_logged_in: config::quark_logged_in(),
+                silk_detail_auto_translate: config::silk_detail_auto_translate(),
             },
             log: Vec::new(),
-            log_open: true,
+            log_open: false,
             toast: None,
             dialog_seq: 0,
             dialog: None,
@@ -747,6 +796,8 @@ impl AppState {
             login_status: LoginStatus::Idle,
             qr_running: false,
             selected_local: None,
+            detail_target: None,
+            multi_select_mode: false,
             local_selected: Vec::new(),
             local_anchor: None,
             local_dragging: false,
@@ -837,6 +888,18 @@ impl AppState {
         self.silk
             .local_selected
             .retain(|key| self.silk.installed.iter().any(|record| &record.key == key));
+        if let Some(target) = self.detail_target.clone() {
+            let still_there = match target {
+                DetailTarget::SilkLocal(key) => {
+                    self.silk.installed.iter().any(|record| record.key == key)
+                }
+                DetailTarget::SilkOnline(_) => true,
+                _ => false,
+            };
+            if !still_there {
+                self.detail_target = None;
+            }
+        }
     }
 
     /// 批量启用/停用丝之歌插件：逐项处理，单项失败不中断其余项。
@@ -871,7 +934,7 @@ impl AppState {
             self.log_success(format!("已修正 {migrated} 个旧版 Mod 目录名"));
         }
         self.local_mods = mods::scan(&self.game_path);
-        // 列表变了以后保持选中项有效，否则自动落到第一个
+        // 列表变了以后保持已有选区有效；启动时绝不能自动造出一个高亮项。
         let keep = self
             .selected_local
             .as_ref()
@@ -880,17 +943,11 @@ impl AppState {
         self.selected_local = keep.or_else(|| self.local_mods.first().map(|m| m.name.clone()));
         self.local_selected
             .retain(|name| self.local_mods.iter().any(|m| &m.name == name));
-        if self.local_selected.is_empty() {
-            if let Some(name) = self.selected_local.clone() {
-                self.local_selected.push(name);
+        if let Some(DetailTarget::HollowLocal(name)) = self.detail_target.clone() {
+            if !self.local_mods.iter().any(|m| m.name == name) {
+                self.detail_target = None;
             }
         }
-    }
-
-    /// 当前选中的本地 Mod（列表刷新后可能已经不存在）。
-    pub fn selected_mod(&self) -> Option<&mods::LocalMod> {
-        let name = self.selected_local.as_ref()?;
-        self.local_mods.iter().find(|m| &m.name == name)
     }
 
     /// 当前正在管理的游戏对应的目录。
@@ -969,20 +1026,105 @@ impl AppState {
         self.game == Some(Game::Silksong) && self.mode == Some(Mode::BepInEx)
     }
 
-    pub fn back_to_select(&mut self) {
-        self.game = None;
-        self.mode = None;
-        self.dialog = None;
+    /// 封面按钮切换游戏：空洞骑士（Modding API）↔ 丝之歌（BepInEx）。
+    /// 页签保持不变——在「在线模组」页切换后仍是「在线模组」，只是换了数据源。
+    pub fn switch_game(&mut self, game: Game) {
+        if self.game == Some(game) {
+            return;
+        }
+        self.game = Some(game);
+        self.mode = Some(match game {
+            Game::Hollow => Mode::ModdingApi,
+            Game::Silksong => Mode::BepInEx,
+        });
+        self.close_dropdowns();
+        self.close_detail();
+        self.refresh();
+        self.log_info(format!("切换到 {} · {}", game.name(), self.mode.unwrap().name()));
+        if self.current_game_path().is_empty() {
+            self.log_warning("尚未选择该游戏的目录");
+        } else if game == Game::Hollow && !self.version.ok {
+            self.log_error(version::FAIL_LOG);
+        }
     }
 
     pub fn close_dropdowns(&mut self) {
         self.local_sort_open = false;
         self.online_sort_open = false;
-        self.online_tag_open = false;
+        self.online_filter_open = false;
         self.silk_sort_open = false;
+        self.silk_local_sort_open = false;
         self.silk_filter_open = false;
         self.account_open = false;
         self.dropdown_origin = None;
+    }
+
+    /// 普通单击列表项：点开详情，再点同一项收起；修饰键多选不动抽屉。
+    pub fn toggle_detail(&mut self, target: DetailTarget) {
+        if self.detail_target.as_ref() == Some(&target) {
+            self.detail_target = None;
+        } else {
+            self.detail_target = Some(target);
+        }
+    }
+
+    pub fn close_detail(&mut self) {
+        self.detail_target = None;
+    }
+
+    /// 「多选」复选框切换：进入多选时关掉详情，退出时清掉批量选区。
+    pub fn set_multi_select_mode(&mut self, enabled: bool) {
+        self.multi_select_mode = enabled;
+        self.close_detail();
+        if !enabled {
+            self.local_selected.clear();
+            self.local_anchor = None;
+            self.selected_local = None;
+            self.silk.local_selected.clear();
+            self.silk.local_anchor = None;
+            self.silk.installed_selected = None;
+        }
+    }
+
+    pub fn is_detail_target(&self, target: &DetailTarget) -> bool {
+        self.detail_target.as_ref() == Some(target)
+    }
+
+    pub fn detail_title(&self) -> String {
+        let Some(target) = self.detail_target.as_ref() else {
+            return String::new();
+        };
+        let key = target.key();
+        match target {
+            DetailTarget::HollowLocal(_) | DetailTarget::HollowOnline(_) => self
+                .local_mods
+                .iter()
+                .find(|m| m.name == key)
+                .map(|m| self.local_cn_name(&m.name))
+                .filter(|cn| !cn.is_empty())
+                .unwrap_or_else(|| key.to_string()),
+            DetailTarget::SilkLocal(_) => self
+                .silk
+                .installed
+                .iter()
+                .find(|r| r.key == key)
+                .map(|r| r.name.clone())
+                .unwrap_or_else(|| key.to_string()),
+            DetailTarget::SilkOnline(_) => self
+                .silk
+                .mods
+                .iter()
+                .find(|m| m.key() == key)
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| key.to_string()),
+        }
+    }
+
+    /// 抽屉里的安装按钮要拿到过滤后列表的下标；行点击时也用同一套顺序。
+    pub fn online_filtered_index_of(&self, name: &str) -> Option<usize> {
+        self.online_filtered()
+            .iter()
+            .position(|m| crate::state::name_key(&m.name) == crate::state::name_key(name))
     }
 
     pub fn local_filtered(&self) -> Vec<&mods::LocalMod> {
@@ -1068,15 +1210,20 @@ impl AppState {
                     || m.summary().to_lowercase().contains(&query)
             })
             .collect();
-        if let Some(tag) = &self.online_tag {
-            result.retain(|m| m.tags.split(';').any(|t| t.trim() == tag));
+        if !self.online_included_tags.is_empty() {
+            result.retain(|m| {
+                self.online_included_tags
+                    .iter()
+                    .any(|tag| m.tags.split(';').any(|t| t.trim() == tag))
+            });
         }
-        match self.online_filter {
-            OnlineFilter::All => {}
-            OnlineFilter::Installed => result.retain(|m| self.has_installed(&m.name)),
-            OnlineFilter::Update => {
-                result.retain(|m| self.online_update_for(&m.name).is_some())
-            }
+        if !self.online_excluded_tags.is_empty() {
+            result.retain(|m| {
+                !self
+                    .online_excluded_tags
+                    .iter()
+                    .any(|tag| m.tags.split(';').any(|t| t.trim() == tag))
+            });
         }
         match self.online_sort {
             OnlineSort::Name => result
@@ -1245,6 +1392,7 @@ impl AppState {
             danger,
             confirm_label,
             action,
+            choices: Vec::new(),
         });
     }
 
@@ -1359,28 +1507,24 @@ pub fn version_gt(a: &str, b: &str) -> bool {
     false
 }
 
-/// 判断在线是否比本地新。包哈希优先：只要 metadata 里登记的安装包哈希
-/// 与目录里的哈希不同，就认为当前装的不是目录期望的包，应该提示更新。
-/// 没有哈希（老版本 metadata / 目录未登记 sha）时退回版本号比较。
+/// 判断在线是否比本地新：只看版本号是否真的变大。
+///
+/// 以前把「安装包 SHA256 不同」也当成更新，但线上目录换过哈希口径后，
+/// 版本明明一样却会全员显示「待更新」。哈希只保留作调试信息，不参与判定；
+/// 本地没登记版本时也不能凭空判更新。
 pub fn update_version_for(
     local_version: &str,
-    local_sha: &str,
+    _local_sha: &str,
     online_version: &str,
-    online_sha: &str,
+    _online_sha: &str,
 ) -> Option<String> {
-    if online_version.trim().is_empty() {
+    let local = local_version.trim();
+    let online = online_version.trim();
+    if local.is_empty() || online.is_empty() {
         return None;
     }
-    let local_sha = local_sha.trim();
-    let online_sha = online_sha.trim();
-    if !local_sha.is_empty()
-        && !online_sha.is_empty()
-        && !local_sha.eq_ignore_ascii_case(online_sha)
-    {
-        return Some(online_version.trim().to_string());
-    }
-    if version_gt(online_version, local_version) {
-        Some(online_version.trim().to_string())
+    if version_gt(online, local) {
+        Some(online.to_string())
     } else {
         None
     }
@@ -1402,12 +1546,59 @@ pub fn version_transition(local_version: &str, update: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_size, update_version_for, version_gt, version_transition, AppState, DialogAction,
-        DownloadTask, Filter, Game, LocalSort, Mode, SilkOrdering, SilkState, SilkTranslateField,
-        MODPACKS_SECTION_UUID,
+        format_size, update_version_for, version_gt, version_transition, AppState, DetailTarget,
+        DialogAction, DownloadTask, Filter, Game, LocalSort, Mode, Page, SilkOrdering, SilkState,
+        SilkTranslateField, MODPACKS_SECTION_UUID,
     };
     use crate::backend::mods::LocalMod;
     use crate::backend::thunderstore::{InstalledRecord, ThunderMod};
+
+    #[test]
+    fn hollow_online_tags_use_include_and_exclude_sets() {
+        fn online(name: &str, tags: &str) -> crate::backend::net::OnlineMod {
+            crate::backend::net::OnlineMod {
+                name: name.into(),
+                name_cn: String::new(),
+                version: String::new(),
+                desc_cn: String::new(),
+                desc_en: String::new(),
+                tags: tags.into(),
+                link: String::new(),
+                repository: String::new(),
+                dependencies: Vec::new(),
+                integrations: Vec::new(),
+                sha256: String::new(),
+                download_name: String::new(),
+            }
+        }
+
+        let mut state = AppState::load();
+        state.online.mods = vec![
+            online("A", "Boss; Tool"),
+            online("B", "Tool"),
+            online("C", "Cosmetic"),
+        ];
+        let names = |s: &AppState| {
+            let mut names: Vec<String> = s
+                .online_filtered()
+                .iter()
+                .map(|m| m.name.clone())
+                .collect();
+            names.sort();
+            names
+        };
+
+        state.online_included_tags = vec!["Tool".into()];
+        assert_eq!(names(&state), vec!["A".to_string(), "B".to_string()]);
+
+        // 排除优先：同一 Mod 被排除的标签命中后必须消失。
+        state.online_excluded_tags = vec!["Boss".into()];
+        assert_eq!(names(&state), vec!["B".to_string()]);
+
+        state.online_included_tags.clear();
+        state.online_excluded_tags.clear();
+        assert_eq!(names(&state).len(), 3);
+    }
 
     #[test]
     fn version_compare_is_numeric_per_segment() {
@@ -1419,6 +1610,53 @@ mod tests {
         assert!(version_gt("v2.0.1", "2.0.0"));
         assert!(version_gt("1.0", ""));
         assert!(!version_gt("", "1.0"));
+    }
+
+    #[test]
+    fn log_dock_starts_collapsed() {
+        let state = AppState::load();
+        assert!(!state.log_open, "日志坞必须默认收起，由用户手动展开");
+    }
+
+    #[test]
+    fn detail_drawer_starts_closed_and_clicking_same_item_closes_it() {
+        let mut state = AppState::load();
+        assert!(state.detail_target.is_none());
+
+        let alpha = DetailTarget::HollowLocal("Alpha".into());
+        state.toggle_detail(alpha.clone());
+        assert_eq!(state.detail_target, Some(alpha.clone()));
+        assert!(state.is_detail_target(&alpha));
+
+        let beta = DetailTarget::SilkOnline("team-Beta".into());
+        state.toggle_detail(beta.clone());
+        assert_eq!(state.detail_target, Some(beta.clone()));
+        assert!(!state.is_detail_target(&alpha));
+
+        state.toggle_detail(beta.clone());
+        assert!(state.detail_target.is_none());
+
+        state.toggle_detail(alpha.clone());
+        state.close_detail();
+        assert!(state.detail_target.is_none());
+    }
+
+    #[test]
+    fn multi_select_mode_closes_detail_and_clears_selection_on_exit() {
+        let mut state = AppState::load();
+        state.detail_target = Some(DetailTarget::HollowLocal("Alpha".into()));
+        state.local_selected = vec!["Alpha".into()];
+        state.silk.local_selected = vec!["team-Alpha".into()];
+
+        state.set_multi_select_mode(true);
+        assert!(state.multi_select_mode);
+        assert!(state.detail_target.is_none());
+        assert_eq!(state.local_selected, vec!["Alpha".to_string()]);
+
+        state.set_multi_select_mode(false);
+        assert!(!state.multi_select_mode);
+        assert!(state.local_selected.is_empty());
+        assert!(state.silk.local_selected.is_empty());
     }
 
     #[test]
@@ -1458,6 +1696,22 @@ mod tests {
     }
 
     #[test]
+    fn switching_game_keeps_page_and_switches_mode() {
+        let mut state = AppState::load();
+        state.page = Page::Online;
+
+        state.switch_game(Game::Silksong);
+        assert_eq!(state.page, Page::Online);
+        assert!(state.is_silksong());
+        assert_eq!(state.mode, Some(Mode::BepInEx));
+
+        state.switch_game(Game::Hollow);
+        assert_eq!(state.page, Page::Online);
+        assert!(!state.is_silksong());
+        assert_eq!(state.mode, Some(Mode::ModdingApi));
+    }
+
+    #[test]
     fn entering_silksong_preserves_cached_online_filters() {
         let mut state = AppState::load();
         let before = state.silk.mods.len();
@@ -1471,8 +1725,8 @@ mod tests {
     }
 
     #[test]
-    fn update_detection_prefers_package_sha256() {
-        // metadata 版本号和目录一样，但实际装进去的包哈希不对：仍要提示更新。
+    fn update_detection_ignores_package_sha256_when_version_unchanged() {
+        // 线上目录换过哈希口径：版本相同但哈希不同，不能再全员误报待更新。
         assert_eq!(
             update_version_for(
                 "3.42.0.0",
@@ -1480,23 +1734,28 @@ mod tests {
                 "3.42.0.0",
                 "ebcc591798d10f9a4de941573b2ccd56d3e53a98ed4a023a2bc6d01c6b914cfd",
             ),
-            Some("3.42.0.0".to_string())
-        );
-        // 哈希一致且版本不新：不提示。
-        assert_eq!(
-            update_version_for("2.0.1.1", "0C762D92", "2.0.1.1", "0c762d92"),
             None
+        );
+        // 只有版本真的变大才提示。
+        assert_eq!(
+            update_version_for(
+                "3.42.0.0",
+                "C948266DCD1621EE6AC01F14AC22F32ACF8E8F92C6744F232514AA111D316547",
+                "3.43.0.0",
+                "ebcc591798d10f9a4de941573b2ccd56d3e53a98ed4a023a2bc6d01c6b914cfd",
+            ),
+            Some("3.43.0.0".to_string())
         );
     }
 
     #[test]
-    fn update_detection_falls_back_to_version_when_sha_missing() {
+    fn update_detection_does_not_guess_when_local_version_missing() {
         assert_eq!(
             update_version_for("2.0.0.0", "", "2.0.1.1", ""),
             Some("2.0.1.1".to_string())
         );
         assert_eq!(update_version_for("2.0.1.1", "", "2.0.1.1", ""), None);
-        assert_eq!(update_version_for("", "", "2.0.1.1", ""), Some("2.0.1.1".to_string()));
+        assert_eq!(update_version_for("", "", "2.0.1.1", ""), None);
     }
 
     #[test]
@@ -1523,11 +1782,11 @@ mod tests {
         assert!(matches!(dialog.action, DialogAction::CheckUpdate));
         assert_eq!(dialog.body, "正在检查更新…");
 
-        state.finish_update_check_info(id, "检查更新", "当前已是最新版本 v2.1.1。");
+        state.finish_update_check_info(id, "检查更新", "当前已是最新版本 v2.1.2。");
         assert!(!state.is_update_dialog(id));
         let dialog = state.dialog.as_ref().unwrap();
         assert_eq!(dialog.id, id);
-        assert_eq!(dialog.body, "当前已是最新版本 v2.1.1。");
+        assert_eq!(dialog.body, "当前已是最新版本 v2.1.2。");
         assert!(matches!(dialog.action, DialogAction::Dismiss));
     }
 
@@ -1737,6 +1996,49 @@ mod tests {
     }
 
     #[test]
+    fn silk_local_sort_matches_hollow_options() {
+        let mut state = SilkState::default();
+        let record = |key: &str, name: &str, installed_at: &str| InstalledRecord {
+            key: key.into(),
+            name: name.into(),
+            namespace: "team".into(),
+            version: "1.0.0".into(),
+            folder: name.into(),
+            installed_at: installed_at.into(),
+            framework: false,
+            files: vec![],
+            description: String::new(),
+            readme: String::new(),
+            enabled: true,
+        };
+        state.installed = vec![
+            record("team-Zulu", "Zulu", "2026-12-10"),
+            record("team-Alpha", "Alpha", "2026-12-09"),
+            record("team-Beta", "Beta", "2026-12-11"),
+        ];
+
+        assert_eq!(state.local_sort, LocalSort::Name);
+        assert_eq!(
+            state
+                .filtered_installed()
+                .into_iter()
+                .map(|r| r.key.clone())
+                .collect::<Vec<_>>(),
+            ["team-Alpha", "team-Beta", "team-Zulu"]
+        );
+
+        state.local_sort = LocalSort::InstalledAt;
+        assert_eq!(
+            state
+                .filtered_installed()
+                .into_iter()
+                .map(|r| r.key.clone())
+                .collect::<Vec<_>>(),
+            ["team-Beta", "team-Zulu", "team-Alpha"]
+        );
+    }
+
+    #[test]
     fn hollow_ctrl_a_selects_only_visible_local_mods() {
         let mut state = AppState::load();
         state.local_mods = vec![
@@ -1773,6 +2075,41 @@ mod tests {
 
         state.local_query = "nothing".into();
         assert!(!state.select_all_local());
+    }
+
+    #[test]
+    fn refresh_mods_does_not_preselect_first_mod() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "km-hollow-init-selection-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("hollow_knight_Data/Managed/Mods/Alpha")).unwrap();
+
+        let mut state = AppState::load();
+        state.game_path = root.to_string_lossy().into_owned();
+        state.local_selected.clear();
+        state.selected_local = None;
+        state.detail_target = None;
+
+        state.refresh_mods();
+
+        assert_eq!(state.local_mods.len(), 1);
+        assert_eq!(state.local_mods[0].name, "Alpha");
+        assert!(
+            state.local_selected.is_empty(),
+            "启动时首项不能被默认选中"
+        );
+        assert!(state.detail_target.is_none());
+
+        state.local_selected.push("Alpha".into());
+        state.refresh_mods();
+        assert_eq!(state.local_selected, vec!["Alpha".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

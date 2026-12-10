@@ -2,8 +2,8 @@
 //!
 //! 与 Python 版共用同一份文件（仓库根目录 / exe 同级），所以字段名必须完全一致：
 //! `game_path`（空洞骑士）、`silksong_game_path`（丝之歌）、`quark_cookie`、`download_dir`、
-//! `silksong_download_dir`；下载缓存默认分别是 `downloads-hk-mapi` /
-//! `downloads-ss-bepinex`，下载并行数固定为 1。
+//! `silksong_download_dir`、`last_game`（上次使用的游戏，仅本版使用）；下载缓存默认分别是
+//! `downloads-hk-mapi` / `downloads-ss-bepinex`，下载并行数固定为 1。
 //! 读取时永远整份读、整份写，保留未知字段（用户可能用旧版本、或手改过）。
 
 use std::path::PathBuf;
@@ -71,6 +71,28 @@ pub fn silksong_game_path() -> String {
 
 pub fn set_silksong_game_path(path: &str) -> Result<(), String> {
     put("silksong_game_path", Value::String(path.to_string()))
+}
+
+/// 上次使用的游戏："hollow" / "silksong"。去掉首页选择页后，启动直接进入这款游戏。
+pub fn last_game() -> String {
+    get("last_game")
+        .and_then(|v| v.as_str().map(|s| s.to_string()))
+        .unwrap_or_default()
+}
+
+pub fn set_last_game(game: &str) -> Result<(), String> {
+    put("last_game", Value::String(game.to_string()))
+}
+
+/// 丝之歌在线详情是否自动执行一键翻译。默认关闭，开关勾选后写回配置长期保留。
+pub fn silk_detail_auto_translate() -> bool {
+    get("silk_detail_auto_translate")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+pub fn set_silk_detail_auto_translate(enabled: bool) -> Result<(), String> {
+    put("silk_detail_auto_translate", Value::Bool(enabled))
 }
 
 pub fn quark_cookie() -> String {
@@ -223,7 +245,169 @@ pub fn set_silksong_download_dir(path: &str) -> Result<(), String> {
     put("silksong_download_dir", Value::String(value.to_string()))
 }
 
+/// 空洞骑士的非 mod 缓存统一放在下载目录下的 `cache/`。
+pub fn hollow_cache_dir() -> PathBuf {
+    download_dir().join("cache")
+}
+
+/// 丝之歌的非 mod 缓存统一放在下载目录下的 `cache/`。
+pub fn silksong_cache_dir() -> PathBuf {
+    silksong_download_dir().join("cache")
+}
+
+fn move_file_to_cache(src: &std::path::Path, dst: &std::path::Path) {
+    if !src.is_file() || src == dst {
+        return;
+    }
+    if let Some(parent) = dst.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if dst.exists() {
+        let _ = std::fs::remove_file(src);
+        return;
+    }
+    if std::fs::rename(src, dst).is_ok() {
+        return;
+    }
+    if std::fs::copy(src, dst).is_ok() {
+        let _ = std::fs::remove_file(src);
+    }
+}
+
+fn move_dir_files_to_cache(src_dir: &std::path::Path, dst_dir: &std::path::Path) {
+    if !src_dir.is_dir() || src_dir == dst_dir {
+        return;
+    }
+    // 整目录改名是一步操作；大量图标逐文件搬会把启动卡住好几秒。
+    if !dst_dir.exists() {
+        if let Some(parent) = dst_dir.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if std::fs::rename(src_dir, dst_dir).is_ok() {
+            return;
+        }
+    }
+    let _ = std::fs::create_dir_all(dst_dir);
+    let Ok(entries) = std::fs::read_dir(src_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            move_file_to_cache(&path, &dst_dir.join(entry.file_name()));
+        }
+    }
+}
+
+/// 把旧版本散落在下载目录根部的元数据缓存搬进各自的 `cache/`。
+/// 只搬 `.cache` / `.json` / API 安装包和详情、图标缓存，不碰下载的 mod `.zip`。
+pub fn migrate_cache_files() {
+    let hollow_root = download_dir();
+    let hollow_cache = hollow_cache_dir();
+    for name in [
+        "ModLinksCN.activity.json",
+        "ModLinksCN.cache.xml",
+        "ModLinksCN.etag.json",
+        "ModLinksCN.sizes.json",
+        "translations.cache.json",
+        "refs.cache.json",
+        "nexus-hollowknight-mods.cache.json",
+        "nexus-hollowknightsilksong-mods.cache.json",
+    ] {
+        move_file_to_cache(&hollow_root.join(name), &hollow_cache.join(name));
+    }
+    move_dir_files_to_cache(&hollow_root.join("api"), &hollow_cache.join("api"));
+
+    let silk_root = silksong_download_dir();
+    let silk_cache = silksong_cache_dir();
+    for name in [
+        "thunderstore-hollow-knight-silksong.cache.json",
+        "thunderstore-hollow-knight-silksong.filters.json",
+        "thunderstore-hollow-knight-silksong.meta.json",
+        "nexus-hollowknight-mods.cache.json",
+        "nexus-hollowknightsilksong-mods.cache.json",
+    ] {
+        move_file_to_cache(&silk_root.join(name), &silk_cache.join(name));
+    }
+    move_file_to_cache(
+        &silk_root.join("thunderstore").join("package-index.json"),
+        &silk_cache.join("thunderstore").join("package-index.json"),
+    );
+    move_dir_files_to_cache(
+        &silk_root.join("thunderstore").join("details"),
+        &silk_cache.join("thunderstore").join("details"),
+    );
+    move_dir_files_to_cache(
+        &silk_root.join("thunderstore").join("icons"),
+        &silk_cache.join("thunderstore").join("icons"),
+    );
+}
+
 pub fn parallel_downloads() -> u32 {
     // 下载固定单路；旧配置里的 parallel_downloads / parallel_downloads_user_set 一律忽略。
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_dirs_live_under_download_dirs() {
+        assert!(hollow_cache_dir().ends_with("cache"));
+        assert!(hollow_cache_dir().starts_with(download_dir()));
+        assert!(silksong_cache_dir().ends_with("cache"));
+        assert!(silksong_cache_dir().starts_with(silksong_download_dir()));
+    }
+
+    #[test]
+    fn moving_cache_files_keeps_mod_zips_in_place() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("km-cache-move-{nanos}"));
+        let src = root.join("source");
+        let dst = root.join("cache");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("ModLinksCN.cache.xml"), b"xml").unwrap();
+        std::fs::write(src.join("Some Mod.zip"), b"mod").unwrap();
+
+        move_file_to_cache(&src.join("ModLinksCN.cache.xml"), &dst.join("ModLinksCN.cache.xml"));
+
+        assert!(dst.join("ModLinksCN.cache.xml").is_file());
+        assert!(!src.join("ModLinksCN.cache.xml").exists());
+        assert!(src.join("Some Mod.zip").is_file());
+        assert!(!dst.join("Some Mod.zip").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn metadata_cache_paths_use_cache_subdirs() {
+        let net = include_str!("net.rs");
+        let api = include_str!("api.rs");
+        let refs = include_str!("refs.rs");
+        let thunderstore = include_str!("thunderstore.rs");
+        let app = include_str!("../app.rs");
+
+        assert!(net.contains("hollow_cache_dir()"));
+        assert!(!net.contains("download_dir().join(\"ModLinksCN.cache.xml\")"));
+        assert!(api.contains("hollow_cache_dir().join(\"api\")"));
+        assert!(refs.contains("hollow_cache_dir().join(\"refs.cache.json\")"));
+
+        assert!(thunderstore.contains("silksong_cache_dir()"));
+        assert!(thunderstore.contains("config::silksong_download_dir().join(\"thunderstore\")"));
+        assert!(!thunderstore.contains("silksong_download_dir().join(format!(\"thunderstore-"));
+
+        assert!(app.contains("config::migrate_cache_files();"));
+    }
+
+    #[test]
+    fn directory_cache_migration_uses_bulk_rename() {
+        let src = include_str!("config.rs");
+        assert!(
+            src.contains("std::fs::rename(src_dir, dst_dir).is_ok()"),
+            "大量图标缓存必须整目录改名，避免启动时逐文件搬运"
+        );
+    }
 }

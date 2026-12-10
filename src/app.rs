@@ -8,30 +8,65 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
-    div, ease_out_quint, img, linear_color_stop, linear_gradient, prelude::*, px, rgb,
-    rgba, Animation, AnimationExt, AnyElement, App, ClipboardItem, Context, Div, Entity, FocusHandle,
+    div, img, linear_color_stop, linear_gradient, prelude::*, px, rgb,
+    rgba, AnyElement, App, ClipboardItem, Context, Div, Entity, FocusHandle,
     Focusable, FontWeight, IntoElement, ObjectFit, Render, ScrollHandle, UniformListScrollHandle,
     Window, WindowHandle,
 };
 
 use crate::backend::{
-    api, art, config, launch, net, online_install, quark, quark_login, refs, steam, thunderstore,
-    Msg,
+    api, art, config, launch, mods, net, online_install, quark, quark_login, refs, steam,
+    thunderstore, Msg,
 };
 use crate::log_view::{LogLineData, LogView};
+use crate::pages::local_common;
 use crate::backend::net::DownloadControl;
 use crate::state::{
-    AppState, Dialog, DialogAction, DownloadTask, Game, LocalSort, LoginStatus, LogLevel, Mode,
-    OnlineSort, Page, SilkOrdering, SilkTranslateField,
+    AppState, DetailTarget, Dialog, DialogAction, DownloadTask, Game, LocalSort, LoginStatus,
+    LogLevel, OnlineSort, Page, SilkOrdering, SilkTranslateField,
 };
 use crate::text_field::TextField;
 use crate::theme::*;
 use crate::widgets::*;
 
-pub const APP_VERSION: &str = "2.1.1";
+pub const APP_VERSION: &str = "2.1.2";
 
 /// 暂时隐藏所有夸克登录入口；以后需要恢复时改成 `true` 即可，登录实现保持原样。
 const QUARK_LOGIN_UI_ENABLED: bool = false;
+
+const LOCAL_WATCH_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LocalWatchSnapshot {
+    hollow: Vec<(String, bool, String)>,
+    silk: Vec<(String, String, String, bool)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalWatchChange {
+    Hollow,
+    Silk,
+}
+
+impl LocalWatchSnapshot {
+    fn capture() -> Self {
+        Self {
+            hollow: mods::local_snapshot(&config::game_path()),
+            silk: thunderstore::installed_snapshot(&config::silksong_game_path()),
+        }
+    }
+
+    fn diff(before: &Self, after: &Self) -> Vec<LocalWatchChange> {
+        let mut changes = Vec::with_capacity(2);
+        if before.hollow != after.hollow {
+            changes.push(LocalWatchChange::Hollow);
+        }
+        if before.silk != after.silk {
+            changes.push(LocalWatchChange::Silk);
+        }
+        changes
+    }
+}
 
 /// Ctrl+A：用应用级按键监听统一处理两个游戏的本地列表。
 ///
@@ -119,16 +154,27 @@ pub struct AppRoot {
     pub silk_detail_seq: u64,
     /// 从本地模组页点“更新”时记下包键，详情加载完成后直接执行安装。
     pub silk_pending_update: Vec<String>,
+    /// 「开始Mod版游戏」触发的 API 安装：装完后自动启动游戏。
+    pub launch_after_api: bool,
     /// 丝之歌三处滚动位置：在线列表 / 右侧详情 / 本地列表，选中后不跳位
     pub silk_scroll: ScrollHandle,
+    pub silk_scroll_bounds: ScrollHandle,
     pub silk_detail_scroll: ScrollHandle,
+    /// 右侧详情抽屉正文共用一条外置滚动条：几何取自外层 pane，不压正文卡片。
+    pub detail_scroll: ScrollHandle,
+    pub detail_scroll_bounds: ScrollHandle,
+    pub detail_scrollbar_drag: Arc<Mutex<Option<ScrollbarDrag>>>,
+    pub detail_scroll_target: Option<DetailTarget>,
     pub silk_local_scroll: ScrollHandle,
+    pub silk_local_scroll_bounds: ScrollHandle,
     pub silk_scrollbar_drag: Arc<Mutex<Option<ScrollbarDrag>>>,
-    pub silk_detail_scrollbar_drag: Arc<Mutex<Option<ScrollbarDrag>>>,
     pub silk_local_scrollbar_drag: Arc<Mutex<Option<ScrollbarDrag>>>,
     /// 筛选菜单内容的滚动条：三组选项共用一条，可拖动。
     pub silk_filter_scroll: ScrollHandle,
     pub silk_filter_scrollbar_drag: Arc<Mutex<Option<ScrollbarDrag>>>,
+    /// 空洞骑士标签筛选菜单的滚动条：与丝之歌筛选同款。
+    pub online_filter_scroll: ScrollHandle,
+    pub online_filter_scrollbar_drag: Arc<Mutex<Option<ScrollbarDrag>>>,
     /// Thunderstore 图标缓存：URL → gpui 图片字节
     pub silk_images: Arc<Mutex<HashMap<String, Arc<gpui::Image>>>>,
     /// 正在下载中的图标：避免列表刷新/点击详情时同一张图重复入队。
@@ -142,12 +188,20 @@ pub struct AppRoot {
     pub log_scroll_len: usize,
     /// 两个列表的滚动条：handle 读滚动状态，drag 记住拖拽起点。
     pub local_scroll: ScrollHandle,
+    /// 列表卡片外的滚动条轨道几何句柄。
+    pub local_scroll_bounds: ScrollHandle,
     pub online_scroll: UniformListScrollHandle,
+    /// 虚拟列表内部 handle 的边界不含右侧留白；滚动条用它单独取卡片几何。
+    pub online_scroll_bounds: ScrollHandle,
     pub local_scrollbar_drag: Arc<Mutex<Option<ScrollbarDrag>>>,
     pub online_scrollbar_drag: Arc<Mutex<Option<ScrollbarDrag>>>,
     /// 空洞骑士列表体积预取：序号用于丢弃旧批次，cancel 用于中止旧线程。
     pub online_size_seq: u64,
     pub online_size_cancel: Arc<AtomicBool>,
+    /// 自动检测候选缓存：启动时后台预热，点击时直接读，不再同步扫盘。
+    pub detected_dirs: Arc<Mutex<Option<(std::time::Instant, steam::DetectedGames)>>>,
+    pub detected_dirs_inflight: Arc<AtomicBool>,
+    pub pending_detect_game: Option<Game>,
     /// 本地列表的焦点锚点：点列表行/切到本地页时把焦点从搜索框移走，
     /// 否则全局 Ctrl+A 会按设计让给 TextField，看起来像“全选失效”。
     pub local_list_focus: FocusHandle,
@@ -159,6 +213,7 @@ impl AppRoot {
         cx.observe(&local_search, |this, field, cx| {
             this.state.local_query = field.read(cx).content();
             this.state.online.selected = 0;
+            this.state.close_detail();
             cx.notify();
         })
         .detach();
@@ -167,6 +222,7 @@ impl AppRoot {
         cx.observe(&online_search, |this, field, cx| {
             this.state.online.query = field.read(cx).content();
             this.state.online.selected = 0;
+            this.state.close_detail();
             cx.notify();
         })
         .detach();
@@ -177,6 +233,7 @@ impl AppRoot {
         cx.observe(&silk_search, |this, field, cx| {
             // 全量列表已在内存里，搜索即时生效，不再防抖请求服务器。
             this.state.silk.query = field.read(cx).content();
+            this.state.close_detail();
             cx.notify();
         })
         .detach();
@@ -184,10 +241,13 @@ impl AppRoot {
         let silk_local_search = cx.new(|cx| TextField::new("搜索已安装插件…", cx));
         cx.observe(&silk_local_search, |this, field, cx| {
             this.state.silk.local_query = field.read(cx).content();
+            this.state.close_detail();
             cx.notify();
         })
         .detach();
 
+        // 先把旧版散落在下载目录根部的元数据缓存搬进各自的 cache/，再加载缓存。
+        config::migrate_cache_files();
         let mut state = AppState::load();
         state.refresh_mods();
         let log_scroll_len = state.log.len();
@@ -207,14 +267,22 @@ impl AppRoot {
             silk_list_seq: 0,
             silk_detail_seq: 0,
             silk_pending_update: Vec::new(),
+            launch_after_api: false,
             silk_scroll: ScrollHandle::default(),
+            silk_scroll_bounds: ScrollHandle::default(),
             silk_detail_scroll: ScrollHandle::default(),
+            detail_scroll: ScrollHandle::default(),
+            detail_scroll_bounds: ScrollHandle::default(),
+            detail_scrollbar_drag: Arc::new(Mutex::new(None)),
+            detail_scroll_target: None,
             silk_local_scroll: ScrollHandle::default(),
+            silk_local_scroll_bounds: ScrollHandle::default(),
             silk_scrollbar_drag: Arc::new(Mutex::new(None)),
-            silk_detail_scrollbar_drag: Arc::new(Mutex::new(None)),
             silk_local_scrollbar_drag: Arc::new(Mutex::new(None)),
             silk_filter_scroll: ScrollHandle::default(),
             silk_filter_scrollbar_drag: Arc::new(Mutex::new(None)),
+            online_filter_scroll: ScrollHandle::default(),
+            online_filter_scrollbar_drag: Arc::new(Mutex::new(None)),
             silk_images: Arc::new(Mutex::new(HashMap::new())),
             silk_images_inflight: Arc::new(Mutex::new(std::collections::HashSet::new())),
             login_cancel: Arc::new(AtomicBool::new(false)),
@@ -222,11 +290,16 @@ impl AppRoot {
             log_scroll: ScrollHandle::default(),
             log_scroll_len,
             local_scroll: ScrollHandle::default(),
+            local_scroll_bounds: ScrollHandle::default(),
             online_scroll: UniformListScrollHandle::default(),
+            online_scroll_bounds: ScrollHandle::default(),
             local_scrollbar_drag: Arc::new(Mutex::new(None)),
             online_scrollbar_drag: Arc::new(Mutex::new(None)),
             online_size_seq: 0,
             online_size_cancel: Arc::new(AtomicBool::new(false)),
+            detected_dirs: Arc::new(Mutex::new(None)),
+            detected_dirs_inflight: Arc::new(AtomicBool::new(false)),
+            pending_detect_game: None,
             local_list_focus: cx.focus_handle(),
         }
     }
@@ -282,6 +355,136 @@ impl AppRoot {
         if !self.state.online.mods.is_empty() {
             self.prefetch_online_sizes(cx);
         }
+        // 软件内与外部资源管理器的改动都走同一套快照轮询，本地页无需手动刷新。
+        self.start_local_watcher(cx);
+        // 目录检测在后台预热，用户点「自动检测」时直接读缓存。
+        self.start_detection(None, cx);
+    }
+
+    /// 后台只读轮询两款游戏的本地模组目录：外部资源管理器增删 Mod 后自动刷新。
+    /// 只比较界面真正展示的数据，改 README、配置等无关写入不会触发重绘。
+    fn start_local_watcher(&self, cx: &mut Context<Self>) {
+        let (tx, rx) = mpsc::channel::<LocalWatchChange>();
+        // 后台 executor 要求 future 是 Send，不能捕获 UI Context；这里只做文件 IO，
+        // 用独立线程更合适，界面更新仍通过 mpsc 交给下面的 cx.spawn。
+        let mut last = LocalWatchSnapshot::capture();
+        std::thread::Builder::new()
+            .name("km-local-watch".into())
+            .spawn(move || loop {
+                std::thread::sleep(LOCAL_WATCH_INTERVAL);
+                let next = LocalWatchSnapshot::capture();
+                for change in LocalWatchSnapshot::diff(&last, &next) {
+                    let _ = tx.send(change);
+                }
+                last = next;
+            })
+            .ok();
+
+        cx.spawn(async move |this, cx| loop {
+            let changes: Vec<LocalWatchChange> = rx.try_iter().collect();
+            if !changes.is_empty() {
+                let _ = this.update(cx, |this, cx| {
+                    let mut hollow = false;
+                    let mut silk = false;
+                    for change in changes {
+                        match change {
+                            LocalWatchChange::Hollow => hollow = true,
+                            LocalWatchChange::Silk => silk = true,
+                        }
+                    }
+                    if hollow {
+                        this.state.refresh_mods();
+                    }
+                    if silk {
+                        this.state.refresh_silk_installed();
+                    }
+                    cx.notify();
+                });
+            }
+            cx.background_executor().timer(LOCAL_WATCH_INTERVAL).await;
+        })
+        .detach();
+    }
+
+    /// 侧边栏封面图兼作切换按钮：空洞骑士 ↔ 丝之歌。
+    /// 页签不重置，下次启动也直接停在切过去的那款游戏。
+    pub fn switch_game(&mut self, cx: &mut Context<Self>) {
+        let next = if self.state.is_silksong() {
+            Game::Hollow
+        } else {
+            Game::Silksong
+        };
+        self.state.switch_game(next);
+        let _ = config::set_last_game(next.config_key());
+
+        if self.state.is_silksong() {
+            // 首次进入丝之歌时补齐筛选、在线列表和详情；已有缓存就不联网。
+            self.ensure_silk_filters(cx);
+            self.ensure_silk_list(cx);
+            if self.state.page == Page::Local {
+                if self.state.silk.installed_selected.is_none() {
+                    self.state.silk.installed_selected =
+                        self.state.silk.installed.first().map(|r| r.key.clone());
+                }
+                self.ensure_silk_local_readme(cx);
+            } else if self.state.page == Page::Online {
+                self.state.refresh_silk_installed();
+                self.ensure_silk_detail(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 侧边栏两个启动按钮共用的入口：两个游戏、两种模式都走这里。
+    /// `vanilla = true` 启动原版，否则启动 Mod 版；界面上的按钮结构完全一致。
+    pub fn launch_game(&mut self, vanilla: bool, cx: &mut Context<Self>) {
+        let path = self.state.current_game_path().to_string();
+        if path.is_empty() {
+            let name = if self.state.is_silksong() { "丝之歌" } else { "空洞骑士" };
+            self.state.show_error(
+                "未选择游戏路径",
+                format!("请先选择《{name}》游戏目录。"),
+            );
+            cx.notify();
+            return;
+        }
+
+        let result = if self.state.is_silksong() {
+            launch::launch_silksong(&path, vanilla)
+        } else if vanilla {
+            // 空洞骑士的 Modding API 是 dll 替换式：先还原内置原版 dll，再启动。
+            let mut queued = Vec::new();
+            let restored = api::restore(&path, &mut |m| queued.push(m));
+            for m in queued {
+                self.state.push_msg(m);
+            }
+            match restored {
+                Ok(_) => {
+                    self.state.set_api_enabled(api::is_enabled(&path));
+                    self.state.refresh();
+                    launch::launch(&path).map(|msg| format!("已还原原版。{msg}"))
+                }
+                Err(e) => Err(e),
+            }
+        } else if !api::is_enabled(&path) {
+            // 没装 API 时点「开始Mod版游戏」：直接在按钮上装 API，装完自动启动。
+            if self.state.api_installing {
+                cx.notify();
+                return;
+            }
+            self.launch_after_api = true;
+            self.install_api(cx);
+            cx.notify();
+            return;
+        } else {
+            launch::launch(&path)
+        };
+
+        match result {
+            Ok(msg) => self.state.log_success(msg),
+            Err(e) => self.state.show_error("无法启动游戏", e),
+        }
+        cx.notify();
     }
 
     /// 缓存立即可用；启动时只取第一页做指纹检查，数据变了才后台全量刷新。
@@ -571,6 +774,146 @@ impl AppRoot {
         .detach();
     }
 
+    /// 空洞骑士页：只扫描空洞骑士，不混入丝之歌候选。
+    pub fn auto_detect_hollow_dirs(&mut self, cx: &mut Context<Self>) {
+        if let Some(found) = self.cached_detected_dirs() {
+            self.show_detected_dir_picker(Game::Hollow, found.hollow, cx);
+            return;
+        }
+        self.start_detection(Some(Game::Hollow), cx);
+        self.show_detecting(Game::Hollow, cx);
+    }
+
+    /// 丝之歌页：只扫描丝之歌，不混入空洞骑士候选。
+    pub fn auto_detect_silksong_dirs(&mut self, cx: &mut Context<Self>) {
+        if let Some(found) = self.cached_detected_dirs() {
+            self.show_detected_dir_picker(Game::Silksong, found.silksong, cx);
+            return;
+        }
+        self.start_detection(Some(Game::Silksong), cx);
+        self.show_detecting(Game::Silksong, cx);
+    }
+
+    fn cached_detected_dirs(&self) -> Option<steam::DetectedGames> {
+        let guard = self.detected_dirs.lock().ok()?;
+        guard.as_ref().and_then(|(at, games)| {
+            (at.elapsed() < Duration::from_secs(600)).then(|| games.clone())
+        })
+    }
+
+    fn show_detecting(&mut self, game: Game, cx: &mut Context<Self>) {
+        let game_name = game.name();
+        self.state.dialog = Some(Dialog {
+            id: self.state.next_dialog_id(),
+            title: format!("自动检测《{game_name}》目录"),
+            body: format!("正在后台检测《{game_name}》目录，请稍候…"),
+            danger: false,
+            confirm_label: None,
+            action: DialogAction::Dismiss,
+            choices: Vec::new(),
+        });
+        self.state
+            .log_info(format!("正在后台检测《{game_name}》目录…"));
+        cx.notify();
+    }
+
+    /// 后台一次遍历两款游戏；已有任务在跑时只登记待显示的页面。
+    fn start_detection(&mut self, pending: Option<Game>, cx: &mut Context<Self>) {
+        if pending.is_some() {
+            self.pending_detect_game = pending;
+        }
+        if self.detected_dirs_inflight.swap(true, Ordering::SeqCst) {
+            return;
+        }
+
+        let (tx, rx) = mpsc::channel::<steam::DetectedGames>();
+        std::thread::Builder::new()
+            .name("km-dir-detect".into())
+            .spawn(move || {
+                let _ = tx.send(steam::detect_all_once());
+            })
+            .ok();
+        let task = cx.background_executor().spawn(async move { rx.recv() });
+
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.detected_dirs_inflight.store(false, Ordering::SeqCst);
+                let Ok(found) = result else {
+                    this.state.log_error("自动检测失败，请重试或手动浏览。");
+                    cx.notify();
+                    return;
+                };
+                if let Ok(mut cache) = this.detected_dirs.lock() {
+                    *cache = Some((std::time::Instant::now(), found.clone()));
+                }
+                if let Some(game) = this.pending_detect_game.take() {
+                    let installs = match game {
+                        Game::Hollow => found.hollow,
+                        Game::Silksong => found.silksong,
+                    };
+                    this.show_detected_dir_picker(game, installs, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn show_detected_dir_picker(
+        &mut self,
+        game: Game,
+        installs: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let game_name = game.name();
+        if installs.is_empty() {
+            self.state.show_info(
+                "自动检测游戏目录",
+                format!("没有在常见位置检测到《{game_name}》根目录。请点「浏览」手动选择。"),
+            );
+            cx.notify();
+            return;
+        }
+
+        let mut body = format!(
+            "检测到 {} 个《{game_name}》候选，请确认后选择一个：\n\n",
+            installs.len()
+        );
+        let mut choices = Vec::with_capacity(installs.len());
+        for (index, path) in installs.iter().enumerate() {
+            let path = path.to_string_lossy().into_owned();
+            body.push_str(&format!(
+                "{}. {}\n   这个目录是不是你的《{game_name}》目录？\n\n",
+                index + 1,
+                path
+            ));
+            choices.push((
+                format!("使用第 {} 个", index + 1),
+                DialogAction::UseDetectedDir {
+                    game,
+                    path: path.clone(),
+                },
+            ));
+        }
+
+        self.state.dialog = Some(Dialog {
+            id: self.state.next_dialog_id(),
+            title: format!("自动检测《{game_name}》目录"),
+            body,
+            danger: false,
+            confirm_label: None,
+            action: DialogAction::Dismiss,
+            choices,
+        });
+        self.state.log_info(format!(
+            "自动检测到 {} 个《{}》游戏目录候选",
+            installs.len(),
+            game_name
+        ));
+        cx.notify();
+    }
+
     /// 选 Mod 文件（zip / dll，可多选）并安装。
     pub fn pick_mod_files(&mut self, cx: &mut Context<Self>) {
         if self.state.game_path.is_empty() {
@@ -633,6 +976,7 @@ impl AppRoot {
                             this.state.silk.installed_selected = Some(key);
                         }
                         this.state.log_success(format!("共安装 {count} 个本地 Mod"));
+                        this.state.close_detail();
                         this.state.page = Page::Local;
                     }
                     Err(e) => this.state.show_error("安装 Mod 失败", e),
@@ -659,6 +1003,7 @@ impl AppRoot {
                 self.state.log_success(format!("共安装 {count} 个 Mod"));
                 self.state.refresh_mods();
                 self.state.close_dropdowns();
+                self.state.close_detail();
                 self.state.page = Page::Local;
             }
             Err(e) => self.state.show_error("安装 Mod 失败", e),
@@ -951,6 +1296,37 @@ impl AppRoot {
         cx.notify();
     }
 
+    /// 空洞骑士标签筛选左侧复选框：包含 / 取消包含，不影响其他包含项。
+    pub fn toggle_online_tag_include(&mut self, tag: String, cx: &mut Context<Self>) {
+        if let Some(pos) = self.state.online_included_tags.iter().position(|v| v == &tag) {
+            self.state.online_included_tags.remove(pos);
+        } else {
+            self.state.online_excluded_tags.retain(|v| v != &tag);
+            self.state.online_included_tags.push(tag);
+        }
+        self.state.online.selected = 0;
+        cx.notify();
+    }
+
+    /// 右侧禁止符号：排除 / 取消排除，排除优先于包含。
+    pub fn toggle_online_tag_exclude(&mut self, tag: String, cx: &mut Context<Self>) {
+        if let Some(pos) = self.state.online_excluded_tags.iter().position(|v| v == &tag) {
+            self.state.online_excluded_tags.remove(pos);
+        } else {
+            self.state.online_included_tags.retain(|v| v != &tag);
+            self.state.online_excluded_tags.push(tag);
+        }
+        self.state.online.selected = 0;
+        cx.notify();
+    }
+
+    pub fn clear_online_filters(&mut self, cx: &mut Context<Self>) {
+        self.state.online_included_tags.clear();
+        self.state.online_excluded_tags.clear();
+        self.state.online.selected = 0;
+        cx.notify();
+    }
+
     pub fn set_silk_section(&mut self, section: String, cx: &mut Context<Self>) {
         self.state.silk.section = section;
         cx.notify();
@@ -1059,6 +1435,7 @@ impl AppRoot {
                     Ok(detail) => {
                         this.state.silk.detail = Some(detail);
                         this.load_silk_images(cx);
+                        this.maybe_auto_translate_silk_detail(&selected_key, cx);
                     }
                     Err(e) => {
                         this.state.silk.error = e.clone();
@@ -1077,13 +1454,6 @@ impl AppRoot {
             }
         })
         .detach();
-    }
-
-    /// 选中本地模组：老记录没有完整说明时，顺手从缓存 / Thunderstore 补全。
-    pub fn select_silk_local(&mut self, key: String, cx: &mut Context<Self>) {
-        self.state.silk.installed_selected = Some(key);
-        self.ensure_silk_local_readme(cx);
-        cx.notify();
     }
 
     /// Ctrl+A：全选当前游戏本地列表里“当前筛选/搜索条件下可见”的项。
@@ -1736,6 +2106,8 @@ impl AppRoot {
                             this.state.api_progress = None;
                             this.state.api_stage.clear();
                             this.state.api_control = None;
+                            let auto_launch = this.launch_after_api;
+                            this.launch_after_api = false;
                             match result {
                                 Ok(()) => {
                                     let game_path = this.state.game_path.clone();
@@ -1743,6 +2115,9 @@ impl AppRoot {
                                     this.state.set_api_enabled(api_enabled);
                                     this.state.refresh();
                                     this.state.log_success("Modding API 已安装");
+                                    if auto_launch {
+                                        this.launch_game(false, cx);
+                                    }
                                 }
                                 Err(e) if net::is_cancelled(&e) => {
                                     this.state.log_info("已取消下载 Modding API");
@@ -2126,6 +2501,61 @@ impl AppRoot {
         .detach();
     }
 
+    /// 丝之歌在线详情“总是打开一键翻译”开关：写回 config，下次启动仍生效。
+    pub fn toggle_silk_detail_auto_translate(&mut self, cx: &mut Context<Self>) {
+        let enabled = !self.state.settings.silk_detail_auto_translate;
+        if let Err(e) = config::set_silk_detail_auto_translate(enabled) {
+            self.state.log_error(format!("保存自动翻译设置失败：{e}"));
+            cx.notify();
+            return;
+        }
+        self.state.settings.silk_detail_auto_translate = enabled;
+        if enabled {
+            if let Some(DetailTarget::SilkOnline(key)) = self.state.detail_target.clone() {
+                self.maybe_auto_translate_silk_detail(&key, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 打开丝之歌在线详情时按开关自动翻译；已有译文或正在翻译时不重复触发。
+    pub fn maybe_auto_translate_silk_detail(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.state.settings.silk_detail_auto_translate
+            || self.state.silk.detail_translating
+            || !matches!(
+                self.state.detail_target.as_ref(),
+                Some(DetailTarget::SilkOnline(k)) if k == key
+            )
+        {
+            return;
+        }
+        let Some(item) = self.state.silk.detail.as_ref() else {
+            return;
+        };
+        if item.key() != key {
+            return;
+        }
+        let body = if item.readme.trim().is_empty() {
+            item.description.clone()
+        } else {
+            item.readme.clone()
+        };
+        if body.trim().is_empty() {
+            return;
+        }
+        let already_showing = self.state.silk.detail_showing_translated
+            && self
+                .state
+                .silk
+                .detail_translation
+                .as_ref()
+                .map_or(false, |(cached_key, _)| cached_key == key);
+        if already_showing {
+            return;
+        }
+        self.toggle_silk_detail_translate(cx);
+    }
+
     pub fn about(&mut self, cx: &mut Context<Self>) {
         let doc = refs::load().doc("about");
         self.open_document("关于 KnightModder".to_string(), doc.path, doc.repo, cx);
@@ -2220,6 +2650,10 @@ impl AppRoot {
             }
             DialogAction::ShowQr(_) => {}
             DialogAction::CheckUpdate => {}
+            DialogAction::UseDetectedDir { game, path } => match game {
+                Game::Hollow => self.state.set_game_path(&path),
+                Game::Silksong => self.state.set_silksong_game_path(&path),
+            },
         }
         cx.notify();
     }
@@ -2227,7 +2661,14 @@ impl AppRoot {
     // ==================== 布局 ====================
 
     fn shell(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
-        // 侧栏是固定宽度，传给页面的是真正可用的内容宽度，用来决定两栏还是上下布局。
+        // 抽屉参与布局、横向挤压列表；但页面宽度只按侧栏后的完整内容区算，
+        // 这样打开抽屉不会切换 compact / padding，纵向位置保持不变。
+        let drawer_open = self.state.detail_target.is_some();
+        if !drawer_open {
+            self.detail_scroll_target = None;
+            self.detail_scroll = ScrollHandle::default();
+            self.detail_scroll_bounds = ScrollHandle::default();
+        }
         let page_width = (f32::from(window.viewport_size().width) - SIDEBAR_W).max(0.);
         let body = if self.state.is_silksong() {
             match self.state.page {
@@ -2243,28 +2684,47 @@ impl AppRoot {
             }
         };
 
+        // 日志坞放在「侧栏 + 中间页」这个整体的下方，左边缘贴到软件最左侧；
+        // 右侧详情抽屉作为一列参与布局，只改变左半边的水平宽度。
         div()
             .flex()
-            .flex_col()
+            .flex_row()
             .size_full()
+            .min_h(px(0.))
             .child(
                 div()
                     .flex()
-                    .flex_row()
+                    .flex_col()
                     .flex_1()
+                    .min_w(px(0.))
                     .min_h(px(0.))
-                    .child(self.sidebar(cx))
                     .child(
                         div()
                             .flex()
-                            .flex_col()
+                            .flex_row()
                             .flex_1()
-                            .min_w(px(0.))
-                            .child(self.header(cx))
-                            .child(div().flex_1().min_h(px(0.)).overflow_hidden().child(body)),
-                    ),
+                            .min_h(px(0.))
+                            .child(self.sidebar(cx))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .min_h(px(0.))
+                                    .child(self.header(cx))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_h(px(0.))
+                                            .overflow_hidden()
+                                            .child(body),
+                                    ),
+                            ),
+                    )
+                    .child(self.log_dock(cx)),
             )
-            .child(self.log_dock(cx))
+            .when(drawer_open, |d| d.child(self.detail_drawer(cx)))
     }
 
     /// 所有页面共用的底部日志坞：可折叠、可清空。
@@ -2335,7 +2795,7 @@ impl AppRoot {
             .bg(rgb(BG_SOFT))
             .border_t_1()
             .border_color(rgb(BORDER))
-            .when(open, |d| d.h(px(168.)))
+            .when(open, |d| d.h(px(152.)))
             .when(!open, |d| d.h(px(32.)))
             .child(
                 row()
@@ -2344,6 +2804,7 @@ impl AppRoot {
                     .items_center()
                     .gap(px(8.))
                     .px(px(12.))
+                    .overflow_hidden()
                     .child(icon("file", 13., ACCENT))
                     .child(
                         div()
@@ -2377,7 +2838,7 @@ impl AppRoot {
                                 )
                             })
                             .child(
-                                btn("一键复制", Btn::Ghost)
+                                btn_icon("一键复制", "copy", Btn::Ghost)
                                     .id("btn-copy-log")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(log_text.clone()));
@@ -2396,7 +2857,7 @@ impl AppRoot {
                             ),
                     )
                     .child(
-                        btn("清空", Btn::Ghost)
+                        btn_icon("清空", "trash", Btn::Ghost)
                             .id("btn-clear-log")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.log.clear();
@@ -2404,7 +2865,11 @@ impl AppRoot {
                             })),
                     )
                     .child(
-                        btn(if open { "收起" } else { "展开" }, Btn::Ghost)
+                        btn_icon(
+                            if open { "收起" } else { "展开" },
+                            if open { "chevron-down" } else { "chevron-up" },
+                            Btn::Ghost,
+                        )
                             .id("btn-log-toggle")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.log_open = !this.state.log_open;
@@ -2427,7 +2892,11 @@ impl AppRoot {
 
     fn sidebar(&mut self, cx: &mut Context<Self>) -> Div {
         let game = self.state.game.unwrap_or(Game::Hollow);
-        let mode = self.state.mode.unwrap_or(Mode::ModdingApi);
+        let target_game = if game == Game::Silksong {
+            Game::Hollow
+        } else {
+            Game::Silksong
+        };
         let is_silk = self.state.is_silksong();
         let version_ok = if is_silk {
             !self.state.silksong_game_path.is_empty()
@@ -2443,6 +2912,12 @@ impl AppRoot {
         } else {
             "版本未通过校验".to_string()
         };
+        // 侧边栏对两款游戏使用完全相同的结构；这里只替换必须变化的文字。
+        let subtitle = if is_silk {
+            version_text.clone()
+        } else {
+            format!("Modding API · {version_text}")
+        };
         let mods_count = if is_silk {
             self.state.silk.installed.len()
         } else {
@@ -2453,7 +2928,6 @@ impl AppRoot {
         } else {
             self.state.online.mods.len()
         };
-        let api_ready = version_ok && self.state.busy.is_none();
 
         let mut nav = col().gap(px(3.)).px(px(8.));
         for page in Page::all() {
@@ -2486,6 +2960,7 @@ impl AppRoot {
                         this.fetch_online(cx);
                     }
                     this.state.close_dropdowns();
+                    this.state.close_detail();
                     this.state.page = page;
                     if page == Page::Local {
                         this.focus_local_list(window);
@@ -2531,14 +3006,44 @@ impl AppRoot {
                         .bg(rgb(PANEL))
                         .border_1()
                         .border_color(rgb(BORDER))
-                        .child(cover(
-                            if game == Game::Silksong {
-                                art::SILKSONG_APPID
-                            } else {
-                                art::HOLLOW_APPID
-                            },
-                            88.,
-                        ))
+                        // 封面本身就是游戏切换按钮：常驻提示胶囊 + 悬停描边。
+                        .child(
+                            div()
+                                .id("btn-game-switch")
+                                .relative()
+                                .rounded(px(R_MD))
+                                .border_1()
+                                .border_color(rgb(BORDER))
+                                .cursor_pointer()
+                                .hover(|s| s.border_color(rgb(ACCENT)))
+                                .on_click(cx.listener(|this, _, _, cx| this.switch_game(cx)))
+                                .child(cover(
+                                    if game == Game::Silksong {
+                                        art::SILKSONG_APPID
+                                    } else {
+                                        art::HOLLOW_APPID
+                                    },
+                                    88.,
+                                ))
+                                .child(
+                                    row()
+                                        .absolute()
+                                        .bottom(px(6.))
+                                        .right(px(6.))
+                                        .h(px(22.))
+                                        .gap(px(4.))
+                                        .px(px(7.))
+                                        .rounded_full()
+                                        .bg(rgba(0x05070CD9))
+                                        .border_1()
+                                        .border_color(rgba(0xFFFFFF33))
+                                        .text_size(px(FS_XS))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(0xFFFFFF))
+                                        .child(icon("grid", 11., 0xFFFFFF))
+                                        .child(format!("切换为{}", target_game.short_cn())),
+                                ),
+                        )
                         .child(
                             col()
                                 .gap(px(1.))
@@ -2555,271 +3060,147 @@ impl AppRoot {
                                         .child(div().flex_1())
                                         .child(dot(if version_ok { SUCCESS } else { DANGER })),
                                 )
-                                .child(faint(if mode == Mode::BepInEx {
-                                    version_text.clone()
-                                } else {
-                                    format!("{} · {}", mode.name(), version_text)
-                                })),
+                                .child(faint(subtitle.clone())),
                         )
                         .child({
-                            // 丝之歌（BepInEx）和 r2modman 一样分成 Mod 版 / 原版两个入口；
-                            // 空洞骑士仍是原来的 Modding API 单一入口。
-                            let mut buttons = col().gap(px(8.));
-                            if mode == Mode::BepInEx {
-                                buttons = buttons
-                                    .child(
-                                        btn_icon("开始Mod版游戏", "play", Btn::Primary)
-                                            .h(px(42.))
-                                            .w_full()
-                                            .rounded(px(R_LG))
-                                            .id("btn-launch")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                let path =
-                                                    this.state.current_game_path().to_string();
-                                                if path.is_empty() {
-                                                    this.state.show_error(
-                                                        "未选择游戏路径",
-                                                        "请先选择《丝之歌》游戏目录。",
-                                                    );
-                                                } else {
-                                                    match launch::launch_silksong(&path, false) {
-                                                        Ok(msg) => this.state.log_success(msg),
-                                                        Err(e) => this
-                                                            .state
-                                                            .show_error("无法启动游戏", e),
-                                                    }
-                                                }
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        btn_icon("开始原版游戏", "play", Btn::Subtle)
-                                            .h(px(42.))
-                                            .w_full()
-                                            .rounded(px(R_LG))
-                                            .id("btn-launch-vanilla")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                let path =
-                                                    this.state.current_game_path().to_string();
-                                                if path.is_empty() {
-                                                    this.state.show_error(
-                                                        "未选择游戏路径",
-                                                        "请先选择《丝之歌》游戏目录。",
-                                                    );
-                                                } else {
-                                                    match launch::launch_silksong(&path, true) {
-                                                        Ok(msg) => this.state.log_success(msg),
-                                                        Err(e) => this
-                                                            .state
-                                                            .show_error("无法启动原版游戏", e),
-                                                    }
-                                                }
-                                                cx.notify();
-                                            })),
-                                    );
+                            // 空洞骑士没装 API 时，点 Mod 按钮就在原位装并显示进度条。
+                            // 先算进度条，避免和下面的按钮闭包争用 cx。
+                            let api_progress = if !is_silk && self.state.api_installing {
+                                Some(self.api_progress_view(cx))
                             } else {
-                                buttons = buttons.child(
-                                    btn_icon("启动游戏", "play", Btn::Primary)
-                                        .h(px(42.))
-                                        .w_full()
-                                        .rounded(px(R_LG))
-                                        .id("btn-launch")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let path = this.state.current_game_path().to_string();
-                                            if path.is_empty() {
-                                                this.state.show_error(
-                                                    "未选择游戏路径",
-                                                    if game == Game::Silksong {
-                                                        "请先选择《丝之歌》游戏目录。"
-                                                    } else {
-                                                        "请先选择《空洞骑士》游戏目录。"
-                                                    },
-                                                );
-                                            } else {
-                                                match launch::launch(&path) {
-                                                    Ok(msg) => this.state.log_success(msg),
-                                                    Err(e) => this
-                                                        .state
-                                                        .show_error("无法启动游戏", e),
-                                                }
-                                            }
-                                            cx.notify();
-                                        })),
-                                );
-                            }
-                            buttons.when(mode != Mode::BepInEx, |col| {
-                                col.child(self.api_toggle_view(cx, api_ready))
-                            })
+                                None
+                            };
+                            // 两款游戏共用同一个按钮构造函数：文案、图标、尺寸、位置完全一致。
+                            let launch_button = |label: &'static str,
+                                                 vanilla: bool,
+                                                 id: &'static str,
+                                                 kind: Btn| {
+                                btn_icon(label, "play", kind)
+                                    .h(px(42.))
+                                    .w_full()
+                                    .rounded(px(R_LG))
+                                    .id(id)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.launch_game(vanilla, cx);
+                                    }))
+                            };
+                            let mod_control = if let Some(progress) = api_progress {
+                                progress
+                            } else {
+                                launch_button(
+                                    "开始Mod版游戏",
+                                    false,
+                                    "btn-launch",
+                                    Btn::Primary,
+                                )
+                                .into_any_element()
+                            };
+                            col()
+                                .gap(px(8.))
+                                .child(mod_control)
+                                .child(launch_button(
+                                    "开始原版游戏",
+                                    true,
+                                    "btn-launch-vanilla",
+                                    Btn::Subtle,
+                                ))
                         })
                 ),
             )
             .child(nav)
             .child(div().flex_1())
-            .child(
-                div().p(px(10.)).child(
-                    btn_icon("切换游戏 / 模式", "grid", Btn::Subtle)
-                        .w_full()
-                        .id("btn-switch-game")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.back_to_select();
-                            cx.notify();
-                        })),
-                ),
-            )
     }
 
-    /// API 按钮：本地安装瞬时完成，不再闪“安装中”；只有真下载时才显示进度。
-    fn api_toggle_view(&mut self, cx: &mut Context<Self>, api_ready: bool) -> AnyElement {
-        let api_on = self.state.api_enabled;
-        let version_ok = self.state.version.ok;
+    /// API 安装进度条，直接占「开始Mod版游戏」按钮的位置。
+    /// 装完或取消后状态复位，按钮自动恢复，不需要额外的设置入口。
+    fn api_progress_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let pct = self
+            .state
+            .api_progress
+            .map(|(done, total)| {
+                if total > 0 {
+                    (done as f64 / total as f64 * 100.0).round() as u32
+                } else {
+                    0
+                }
+            })
+            .unwrap_or(0)
+            .min(100);
+        let ratio = (pct.max(3) as f32) / 100.0;
+        let paused = self
+            .state
+            .api_control
+            .as_ref()
+            .map_or(false, |control| control.is_paused());
 
-        if self.state.api_installing && self.state.api_downloading {
-            let pct = self
-                .state
-                .api_progress
-                .map(|(done, total)| {
-                    if total > 0 {
-                        (done as f64 / total as f64 * 100.0).round() as u32
-                    } else {
-                        0
-                    }
-                })
-                .unwrap_or(0)
-                .min(100);
-            let ratio = (pct.max(3) as f32) / 100.0;
-            let paused = self
-                .state
-                .api_control
-                .as_ref()
-                .map_or(false, |control| control.is_paused());
-            let stage = if self.state.api_stage.is_empty() {
-                "下载中"
-            } else {
-                self.state.api_stage.as_str()
-            };
-            return col()
-                .gap(px(5.))
-                .w_full()
-                .child(
-                    div()
-                        .h(px(38.))
-                        .w_full()
-                        .rounded(px(R_LG))
-                        .bg(rgb(ACCENT_SOFT))
-                        .border_1()
-                        .border_color(rgb(ACCENT))
-                        .relative()
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .absolute()
-                                .inset(px(0.))
-                                .w(gpui::relative(ratio))
-                                .bg(linear_gradient(
-                                    90.,
-                                    linear_color_stop(rgb(ACCENT_DEEP), 0.),
-                                    linear_color_stop(rgb(VIOLET), 1.),
-                                ))
-                                .opacity(0.42),
-                        )
-                        .child(
-                            div()
-                                .relative()
-                                .h(px(38.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .gap(px(6.))
-                                .text_size(px(FS_BASE))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(0xFFFFFF))
-                                .child(icon("download", 14., 0xFFFFFF))
-                                .child(format!("{stage} · {pct}%")),
-                        ),
-                )
-                .child(
-                    row()
-                        .gap(px(6.))
-                        .child(
-                            btn(if paused { "继续" } else { "暂停" }, Btn::Subtle)
-                                .h(px(28.))
-                                .w(px(72.))
-                                .id("api-pause")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_api_pause(cx);
-                                })),
-                        )
-                        .child(
-                            btn("取消", Btn::Subtle)
-                                .h(px(28.))
-                                .w(px(72.))
-                                .id("api-cancel")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.cancel_api(cx);
-                                })),
-                        ),
-                )
-                .into_any_element();
-        }
-
-        if !api_ready {
-            let (label, icon_name) = if !version_ok {
-                ("请选择1.5.78版游戏", "shield")
-            } else if api_on {
-                ("还原原版游戏", "refresh")
-            } else {
-                ("安装 API", "download")
-            };
-            return btn_disabled_icon(label, icon_name)
-                .h(px(38.))
-                .w_full()
-                .rounded(px(R_LG))
-                .into_any_element();
-        }
-
-        let button = if api_on {
-            btn_icon("还原原版游戏", "refresh", Btn::Success)
-                .id("btn-restore")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let path = this.state.game_path.clone();
-                    this.state.busy = Some("还原中");
-                    let mut queued = Vec::new();
-                    let result = api::restore(&path, &mut |m| queued.push(m));
-                    this.state.busy = None;
-                    for m in queued {
-                        this.state.push_msg(m);
-                    }
-                    match result {
-                        Ok(_) => {
-                            let api_enabled = api::is_enabled(&path);
-                            this.state.set_api_enabled(api_enabled);
-                            this.state.refresh();
-                            this.state.log_success("已还原原版游戏");
-                        }
-                        Err(e) => this.state.show_error("还原原版游戏失败", e),
-                    }
-                    cx.notify();
-                }))
-        } else {
-            btn_icon("安装 API", "download", Btn::Primary)
-                .id("btn-api-install")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.install_api(cx);
-                }))
-        };
-
-        button
-            .h(px(38.))
+        div()
+            .relative()
+            .h(px(42.))
             .w_full()
             .rounded(px(R_LG))
-            .with_animation(
-                ("api-toggle", self.state.api_toggle_seq as usize),
-                Animation::new(Duration::from_millis(260)).with_easing(ease_out_quint()),
-                |button, delta| {
-                    button
-                        .opacity(0.48 + 0.52 * delta)
-                        .ml(px(8.0 * (1.0 - delta)))
-                },
+            .bg(rgb(ACCENT_SOFT))
+            .border_1()
+            .border_color(rgb(ACCENT))
+            .overflow_hidden()
+            // 进度从左到右填满整个按钮。
+            .child(
+                div()
+                    .absolute()
+                    .inset(px(0.))
+                    // 左端跟着按钮圆角裁切，右端进度边缘保持直角；满了才补右圆角。
+                    .rounded_l(px(R_LG))
+                    .when(pct >= 100, |d| d.rounded_r(px(R_LG)))
+                    .w(gpui::relative(ratio))
+                    .bg(linear_gradient(
+                        90.,
+                        linear_color_stop(rgb(ACCENT_DEEP), 0.),
+                        linear_color_stop(rgb(VIOLET), 1.),
+                    ))
+                    .opacity(0.42),
+            )
+            .child(
+                row()
+                    .absolute()
+                    .inset(px(0.))
+                    .px(px(8.))
+                    .gap(px(4.))
+                    .child(icon("download", 13., 0xFFFFFF))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(FS_SM))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0xFFFFFF))
+                            .child("下载API..."),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(FS_XS))
+                            .text_color(rgba(0xFFFFFFB3))
+                            .child(format!("{pct}%")),
+                    )
+                    .child(
+                        icon_button(if paused { "play" } else { "pause" }, 0xFFFFFF)
+                            .size(px(26.))
+                            .rounded_full()
+                            .bg(rgba(0xFFFFFF1F))
+                            .hover(|s| s.bg(rgba(0xFFFFFF38)))
+                            .id("api-pause")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_api_pause(cx);
+                            })),
+                    )
+                    .child(
+                        icon_button("close", 0xFFFFFF)
+                            .size(px(26.))
+                            .rounded_full()
+                            .bg(rgba(0xFFFFFF1F))
+                            .hover(|s| s.bg(rgba(0xFFFFFF38)))
+                            .id("api-cancel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_api(cx);
+                            })),
+                    ),
             )
             .into_any_element()
     }
@@ -2860,15 +3241,21 @@ impl AppRoot {
                     .child(page.title()),
             )
             .child(div().w(px(1.)).h(px(15.)).bg(rgb(BORDER)))
-            .child(faint(if self.state.is_silksong() {
-                match page {
-                    Page::Home => "游戏路径与 BepInEx",
-                    Page::Local => "管理 BepInEx/plugins 里的插件",
-                    Page::Online => "从 Thunderstore 挑选 BepInEx Mod",
-                }
+            .child(if page == Page::Local {
+                // 两个游戏的本地模组页共用醒目贴士，替换原本模糊的标题小字。
+                local_common::right_click_hint().into_any_element()
             } else {
-                page.subtitle()
-            }))
+                faint(if self.state.is_silksong() {
+                    match page {
+                        Page::Home => "游戏路径与 BepInEx",
+                        Page::Local => unreachable!(),
+                        Page::Online => "从 Thunderstore 挑选 BepInEx Mod",
+                    }
+                } else {
+                    page.subtitle()
+                })
+                .into_any_element()
+            })
             .child(div().flex_1())
             .child(
                 btn_icon("使用教程", "book", Btn::Ghost)
@@ -2929,7 +3316,7 @@ impl AppRoot {
                             this.state.account_open = !this.state.account_open;
                             this.state.local_sort_open = false;
                             this.state.online_sort_open = false;
-                            this.state.online_tag_open = false;
+                            this.state.online_filter_open = false;
                         } else {
                             this.open_login(cx);
                         }
@@ -2938,128 +3325,6 @@ impl AppRoot {
             } else {
                 div().id("hdr-account-hidden")
             })
-    }
-
-    fn select_view(&mut self, cx: &mut Context<Self>) -> Div {
-        let hollow = self.state.game_path.clone();
-        let silk = self.state.silksong_game_path.clone();
-        let path_hint = if hollow.is_empty() && silk.is_empty() {
-            "还没有设置游戏路径，进入后可在首页分别选择".to_string()
-        } else {
-            let hollow_text = if hollow.is_empty() { "未设置" } else { hollow.as_str() };
-            let silk_text = if silk.is_empty() { "未设置" } else { silk.as_str() };
-            format!("已记住的路径：\n· 空洞骑士：{hollow_text}\n· 丝之歌：{silk_text}")
-        };
-
-        div()
-            .relative()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .size_full()
-            .gap(px(26.))
-            // 背景：整屏斜向渐变（gpui 没有模糊，画圆一定会露出硬边，所以不用光斑）
-            .bg(linear_gradient(
-                150.,
-                linear_color_stop(rgba(0x172B55FF), 0.),
-                linear_color_stop(rgb(BG), 0.72),
-            ))
-            .child(
-                col()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .text_size(px(FS_TITLE))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(TEXT))
-                            .child("选择要管理的游戏"),
-                    )
-                    .child(muted("空洞骑士 1.5.78 Modding API · 丝之歌 BepInEx（Thunderstore）")),
-            )
-            .child(
-                row()
-                    .gap(px(18.))
-                    .items_start()
-                    .child(self.game_card(cx, Game::Hollow, "请将游戏版本退至1.5.78", true))
-                    .child(self.game_card(cx, Game::Silksong, "从 Thunderstore 获取 BepInEx Mod", false)),
-            )
-            .child(faint(path_hint))
-    }
-
-    fn game_card(
-        &mut self,
-        cx: &mut Context<Self>,
-        game: Game,
-        note: &'static str,
-        hollow: bool,
-    ) -> Div {
-        let appid = if hollow {
-            art::HOLLOW_APPID
-        } else {
-            art::SILKSONG_APPID
-        };
-        let mut modes = col().gap(px(8.));
-        if hollow {
-            modes = modes.child(
-                btn_icon("进入 Mod 版", "play", Btn::Primary)
-                    .w_full()
-                    .id("mode-api")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.state.enter(Game::Hollow, Mode::ModdingApi);
-                        cx.notify();
-                    })),
-            );
-        } else {
-            modes = modes.child(
-                btn_icon("进入 Mod 版", "play", Btn::Primary)
-                    .w_full()
-                    .id("mode-bepinex-ss")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.enter(game, Mode::BepInEx);
-                        this.ensure_silk_filters(cx);
-                        this.ensure_silk_list(cx);
-                        this.ensure_silk_detail(cx);
-                        cx.notify();
-                    })),
-            );
-        }
-
-        col()
-            .w(px(344.))
-            .rounded(px(R_XL))
-            .overflow_hidden()
-            .bg(rgb(PANEL))
-            .border_1()
-            .border_color(rgb(BORDER))
-            .hover(|s| s.border_color(rgb(BORDER_STRONG)))
-            .child(cover(appid, 150.))
-            .child(
-                col()
-                    .gap(px(9.))
-                    .p(px(16.))
-                    .child(
-                        row()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .text_size(px(FS_XL))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(TEXT))
-                                    .child(game.name()),
-                            )
-                            .child(div().flex_1())
-                            .child(if hollow {
-                                badge("目前仅支持Modding API", SUCCESS, SUCCESS_SOFT)
-                            } else {
-                                badge("BepInEx", ACCENT, ACCENT_SOFT)
-                            }),
-                    )
-                    .child(faint(game.desc()))
-                    .child(muted(note))
-                    .child(div().pt(px(4.)).child(modes)),
-            )
     }
 
     /// 登录弹窗：步骤说明 + Cookie 输入 + 验证状态。
@@ -3472,46 +3737,144 @@ impl AppRoot {
                 );
             }
             menu
-        } else if self.state.online_tag_open {
+        } else if self.state.silk_local_sort_open {
             let mut menu = dropdown_panel()
-                .min_w(px(190.))
-                .id("online-tag-menu")
+                .id("silk-local-sort-menu")
                 .overflow_y_scroll();
-            let current = self.state.online_tag.clone();
-            menu = menu.child(
-                dropdown_item("全部", current.is_none())
-                    .id("online-tag-all")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.state.online_tag = None;
-                        this.state.close_dropdowns();
-                        this.state.online.selected = 0;
-                        cx.notify();
-                    })),
-            );
-            for (index, tag) in self.state.online_tags().into_iter().enumerate() {
-                let value = tag.clone();
-                let selected = current.as_deref() == Some(tag.as_str());
+            let current = self.state.silk.local_sort;
+            for (value, label) in [
+                (LocalSort::Name, "名称"),
+                (LocalSort::InstalledAt, "安装时间"),
+            ] {
                 menu = menu.child(
-                    dropdown_item(tag, selected)
-                        .id(("online-tag-option", index))
+                    dropdown_item(label, current == value)
+                        .id(("silk-local-sort-option", value as usize))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.state.online_tag = Some(value.clone());
+                            this.state.silk.local_sort = value;
                             this.state.close_dropdowns();
-                            this.state.online.selected = 0;
+                            this.state.silk.local_anchor = None;
                             cx.notify();
                         })),
                 );
             }
+            menu
+        } else if self.state.online_filter_open {
+            // 空洞骑士标签筛选：和丝之歌分类筛选同一套三态结构。
+            let tags = self.state.online_tags();
+            let included = self.state.online_included_tags.clone();
+            let excluded = self.state.online_excluded_tags.clone();
+            let mut menu = dropdown_panel()
+                .id("online-filter-menu")
+                .min_w(px(252.))
+                .max_h(px(385.))
+                .overflow_hidden();
+            let mut content = div()
+                .id("online-filter-content")
+                .min_h(px(0.))
+                .flex_1()
+                .overflow_y_scroll()
+                .track_scroll(&self.online_filter_scroll)
+                .px(px(4.))
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .child(silk_filter_group("标签"));
+            for (index, tag) in tags.iter().enumerate() {
+                let include_value = tag.clone();
+                let exclude_value = tag.clone();
+                let checked = included.contains(tag);
+                let excluded_now = excluded.contains(tag);
+                let group_name = format!("online-filter-tag-{index}");
+                content = content.child(
+                    div()
+                        .w_full()
+                        .min_h(px(26.))
+                        .px(px(10.))
+                        .py(px(4.))
+                        .rounded(px(R_SM))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_size(px(FS_SM))
+                        .text_color(rgb(if excluded_now {
+                            DANGER
+                        } else if checked {
+                            TEXT
+                        } else {
+                            TEXT_MUTED
+                        }))
+                        .when(checked, |d| d.bg(rgb(SUCCESS_SOFT)))
+                        .when(!checked, |d| d.hover(|s| s.bg(rgb(PANEL_HOVER))))
+                        .group(group_name.clone())
+                        .id(("online-filter-tag", index))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_online_tag_include(include_value.clone(), cx);
+                        }))
+                        .child(filter_checkbox(checked))
+                        .child(div().min_w(px(0.)).flex_1().child(tag.clone()))
+                        .child(
+                            div()
+                                .w(px(16.))
+                                .h(px(16.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(R_SM))
+                                .text_size(px(13.))
+                                .text_color(rgb(DANGER))
+                                .when(excluded_now, |d| d.bg(rgb(DANGER_SOFT)))
+                                .opacity(if excluded_now { 1.0 } else { 0.0 })
+                                .when(!excluded_now, |d| {
+                                    d.group_hover(group_name.clone(), |s| s.opacity(0.55))
+                                })
+                                .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                                .id(("online-filter-ban", index))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_online_tag_exclude(exclude_value.clone(), cx);
+                                    cx.stop_propagation();
+                                }))
+                                .child("⊘"),
+                        ),
+                );
+            }
+            let filter_scroll = self.online_filter_scroll.clone();
+            let filter_scrollbar_drag = self.online_filter_scrollbar_drag.clone();
+            menu = menu
+                .child(
+                    div()
+                        .id("online-filter-body")
+                        .min_h(px(0.))
+                        .flex_1()
+                        .flex()
+                        .flex_row()
+                        .gap(px(2.))
+                        .child(content)
+                        .child(Scrollbar::new(filter_scroll, filter_scrollbar_drag)),
+                )
+                .child(divider())
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(26.))
+                        .px(px(10.))
+                        .rounded(px(R_SM))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .text_size(px(FS_SM))
+                        .text_color(rgb(TEXT_MUTED))
+                        .hover(|s| s.bg(rgb(PANEL_HOVER)).text_color(rgb(TEXT)))
+                        .id("online-filter-clear")
+                        .on_click(cx.listener(|this, _, _, cx| this.clear_online_filters(cx)))
+                        .child("清除全部筛选"),
+                );
             menu
         } else if self.state.online_sort_open {
             let mut menu = dropdown_panel()
                 .id("online-sort-menu")
                 .overflow_y_scroll();
             let current = self.state.online_sort;
-            for (value, label) in [
-                (OnlineSort::Name, "名称"),
-                (OnlineSort::Recent, "最近更新"),
-            ] {
+            for (value, label) in OnlineSort::ALL {
                 menu = menu.child(
                     dropdown_item(label, current == value)
                         .id(("online-sort-option", value as usize))
@@ -3798,6 +4161,7 @@ impl AppRoot {
                                 danger: true,
                                 confirm_label: Some("退出登录".to_string()),
                                 action: DialogAction::Logout,
+                                choices: Vec::new(),
                             });
                             cx.notify();
                         })),
@@ -3837,16 +4201,37 @@ impl AppRoot {
         let danger = dialog.danger;
         let confirm_label = dialog.confirm_label.clone();
         let has_confirm = confirm_label.is_some();
+        let choices = dialog.choices.clone();
+        let has_choices = !choices.is_empty();
         let loading = matches!(&dialog.action, DialogAction::CheckUpdate);
         let qr_url = match &dialog.action {
             DialogAction::ShowQr(url) if QUARK_LOGIN_UI_ENABLED => Some(url.clone()),
             _ => None,
         };
 
+        let mut choice_list = col().gap(px(6.));
+        for (index, (label, action)) in choices.into_iter().enumerate() {
+            choice_list = choice_list.child(
+                btn(label, Btn::Subtle)
+                    .w_full()
+                    .id(("dlg-choice", index))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(current) = this.state.dialog.as_mut() {
+                            current.action = action.clone();
+                        }
+                        this.apply_dialog(cx);
+                    })),
+            );
+        }
+
         let mut buttons = row().gap(px(8.)).justify_end();
         buttons = buttons.child(
             btn(
-                if loading || has_confirm { "取消" } else { "知道了" },
+                if loading || has_confirm || has_choices {
+                    "取消"
+                } else {
+                    "知道了"
+                },
                 Btn::Subtle,
             )
                 .id("dlg-cancel")
@@ -3896,6 +4281,7 @@ impl AppRoot {
                             .text_color(rgb(TEXT_MUTED))
                             .child(body),
                     )
+                    .when(has_choices, |d| d.child(choice_list))
                     .when_some(qr_url, |d, url| {
                         d.child(
                             col()
@@ -4468,7 +4854,7 @@ impl Render for AppRoot {
         if !DEBUG_PRINTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             let scale = window.scale_factor();
             if (scale - 1.0).abs() > 0.01 {
-                apply_physical_size(window, 1180., 760., scale);
+                apply_physical_size(window, 1280., 800., scale);
             }
         }
 
@@ -4482,11 +4868,8 @@ impl Render for AppRoot {
 
         // 首帧落在「在线模组」页时由 main.rs 建窗后触发自动加载，这里不再重复。
 
-        root = if self.state.game.is_none() {
-            root.child(self.select_view(cx))
-        } else {
-            root.child(self.shell(window, cx))
-        };
+        // 不再有选游戏页：启动直接进入 config.json 里记住的游戏，封面负责切换。
+        root = root.child(self.shell(window, cx));
 
         if let Some(menu) = self.dropdown_overlay(cx) {
             root = root.child(menu);
@@ -4504,10 +4887,11 @@ impl Render for AppRoot {
     }
 }
 
-/// gpui 0.2 在 Windows 上按逻辑像素建窗、按物理像素渲染：150% 缩放下窗口会比
-/// 内容小 1/3，右侧与底部被裁掉。`Window::resize` 走异步 SetWindowPos 不生效，
-/// 而同线程直接 SetWindowPos 会被 gpui 的 WM_SIZE 处理改回去，所以延迟到首帧之后
-/// 从另一条线程再设一次物理尺寸。
+/// 老版本 gpui 在 Windows 高 DPI 下按逻辑像素建窗、按物理像素渲染，客户区会比
+/// 1280x800 小 1/3。现在 gpui 多数情况下已经建对尺寸，所以先读实际客户区：
+/// 已经等于目标物理尺寸就什么都不做，避免把「含边框的外框」按客户区尺寸重设，
+/// 导致启动后 350ms 窗口高度突然收缩一截。确实偏小才延迟从另一线程修正，
+/// 而且要把标题栏/边框的尺寸补回 SetWindowPos 的外框参数里。
 #[cfg(target_os = "windows")]
 fn apply_physical_size(window: &mut Window, width: f32, height: f32, scale: f32) {
     use raw_window_handle::RawWindowHandle;
@@ -4526,6 +4910,23 @@ fn apply_physical_size(window: &mut Window, width: f32, height: f32, scale: f32)
         std::thread::sleep(std::time::Duration::from_millis(350));
         unsafe {
             let raw = hwnd as *mut core::ffi::c_void;
+            let mut client = win32_dpi::RECT::default();
+            let mut outer = win32_dpi::RECT::default();
+            if win32_dpi::GetClientRect(raw, &mut client) == 0
+                || win32_dpi::GetWindowRect(raw, &mut outer) == 0
+            {
+                return;
+            }
+            let client_w = client.right - client.left;
+            let client_h = client.bottom - client.top;
+            if client_w == target_w && client_h == target_h {
+                return;
+            }
+            let frame_w = (outer.right - outer.left - client_w).max(0);
+            let frame_h = (outer.bottom - outer.top - client_h).max(0);
+            let outer_w = target_w + frame_w;
+            let outer_h = target_h + frame_h;
+
             let mut info = win32_dpi::MONITORINFO {
                 cb_size: std::mem::size_of::<win32_dpi::MONITORINFO>() as u32,
                 ..Default::default()
@@ -4533,15 +4934,15 @@ fn apply_physical_size(window: &mut Window, width: f32, height: f32, scale: f32)
             let monitor = win32_dpi::MonitorFromWindow(raw, win32_dpi::MONITOR_DEFAULTTONEAREST);
             let _ = win32_dpi::GetMonitorInfoW(monitor, &mut info);
             let work = info.rc_work;
-            let x = work.left + ((work.right - work.left - target_w) / 2).max(0);
-            let y = work.top + ((work.bottom - work.top - target_h) / 2).max(0);
+            let x = work.left + ((work.right - work.left - outer_w) / 2).max(0);
+            let y = work.top + ((work.bottom - work.top - outer_h) / 2).max(0);
             win32_dpi::SetWindowPos(
                 raw,
                 std::ptr::null_mut(),
                 x,
                 y,
-                target_w,
-                target_h,
+                outer_w,
+                outer_h,
                 win32_dpi::SWP_NOZORDER | win32_dpi::SWP_NOACTIVATE,
             );
         }
@@ -4576,6 +4977,8 @@ mod win32_dpi {
     extern "system" {
         pub fn MonitorFromWindow(hwnd: *mut core::ffi::c_void, flags: u32) -> *mut core::ffi::c_void;
         pub fn GetMonitorInfoW(monitor: *mut core::ffi::c_void, info: *mut MONITORINFO) -> i32;
+        pub fn GetClientRect(hwnd: *mut core::ffi::c_void, rect: *mut RECT) -> i32;
+        pub fn GetWindowRect(hwnd: *mut core::ffi::c_void, rect: *mut RECT) -> i32;
         pub fn SetWindowPos(
             hwnd: *mut core::ffi::c_void,
             after: *mut core::ffi::c_void,
@@ -4596,6 +4999,67 @@ mod tests {
     use crate::state::Filter;
     use gpui::{Keystroke, TestAppContext};
     use std::collections::HashSet;
+
+    #[test]
+    fn sidebar_launch_controls_are_shared_for_both_games() {
+        let src = include_str!("app.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert_eq!(src.matches("\"开始Mod版游戏\"").count(), 1);
+        assert_eq!(src.matches("\"开始原版游戏\"").count(), 1);
+        // 一处给按钮点击，一处给 API 装完后的自动启动。
+        assert_eq!(src.matches("this.launch_game(").count(), 2);
+        assert!(!src.contains("btn_icon(\"启动游戏\""));
+    }
+
+    #[test]
+    fn log_dock_actions_have_icons() {
+        let src = include_str!("app.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let dock = src
+            .split("fn log_dock(")
+            .nth(1)
+            .expect("应有日志坞")
+            .split("\n    fn ")
+            .next()
+            .unwrap_or("");
+        assert!(dock.contains("btn_icon(\"一键复制\", \"copy\", Btn::Ghost)"));
+        assert!(dock.contains("btn_icon(\"清空\", \"trash\", Btn::Ghost)"));
+        assert!(dock.contains("if open { \"收起\" } else { \"展开\" }"));
+        assert!(dock.contains("if open { \"chevron-down\" } else { \"chevron-up\" }"));
+        for id in ["btn-copy-log", "btn-clear-log", "btn-log-toggle"] {
+            assert!(dock.contains(id), "日志按钮 id 不能丢: {id}");
+        }
+    }
+
+    #[test]
+    fn app_version_is_2_1_2() {
+        assert_eq!(APP_VERSION, "2.1.2");
+    }
+
+    #[test]
+    fn startup_resize_keeps_correct_client_size() {
+        let src = include_str!("app.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = src
+            .find("fn apply_physical_size(")
+            .expect("应有高 DPI 修正");
+        let end = start + src[start..]
+            .find("mod win32_dpi {")
+            .expect("应能定位到 win32 声明");
+        let block = &src[start..end];
+        assert!(
+            block.contains("GetClientRect") && block.contains("GetWindowRect"),
+            "必须读取实际客户区/外框尺寸"
+        );
+        assert!(
+            block.contains("if client_w == target_w && client_h == target_h"),
+            "客户区已达标时不能再调整窗口，否则启动后会收缩"
+        );
+        assert!(
+            block.contains("outer_w") && block.contains("outer_h"),
+            "修正时必须把标题栏与边框尺寸补进外框参数"
+        );
+    }
 
     #[test]
     fn silk_filter_labels_are_a_unique_mapping_table() {
@@ -4745,5 +5209,92 @@ mod tests {
                 assert_eq!(root.state.local_selected, vec!["Alpha", "Beta"]);
             })
             .unwrap();
+    }
+
+    #[test]
+    fn local_watch_diff_reports_only_changed_game() {
+        let base = LocalWatchSnapshot {
+            hollow: vec![("Alpha".into(), true, "1.0".into())],
+            silk: vec![("team-Alpha".into(), "Alpha".into(), "1.0".into(), true)],
+        };
+        assert!(LocalWatchSnapshot::diff(&base, &base).is_empty());
+
+        let mut hollow = base.clone();
+        hollow.hollow[0].1 = false;
+        assert_eq!(
+            LocalWatchSnapshot::diff(&base, &hollow),
+            vec![LocalWatchChange::Hollow]
+        );
+
+        let mut silk = base.clone();
+        silk.silk.clear();
+        assert_eq!(
+            LocalWatchSnapshot::diff(&base, &silk),
+            vec![LocalWatchChange::Silk]
+        );
+
+        let mut both = base.clone();
+        both.hollow.clear();
+        both.silk[0].3 = false;
+        assert_eq!(
+            LocalWatchSnapshot::diff(&base, &both),
+            vec![LocalWatchChange::Hollow, LocalWatchChange::Silk]
+        );
+    }
+
+    #[test]
+    fn local_watcher_is_wired_into_boot() {
+        let src = include_str!("app.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(code.contains("self.start_local_watcher(cx)"));
+        assert!(code.contains("this.state.refresh_mods()"));
+        assert!(code.contains("this.state.refresh_silk_installed()"));
+    }
+
+    #[test]
+    fn auto_detect_buttons_are_game_specific() {
+        let hollow_page = include_str!("pages/home.rs");
+        let hollow_code = hollow_page.split("#[cfg(test)]").next().unwrap_or(hollow_page);
+        assert!(hollow_code.contains("btn(\"自动检测\""), "空洞骑士首页应有自动检测按钮");
+        assert!(hollow_code.contains("auto_detect_hollow_dirs(cx)"));
+        assert!(!hollow_code.contains("auto_detect_silksong_dirs(cx)"));
+
+        let silk_page = include_str!("pages/silksong.rs");
+        let silk_code = silk_page.split("#[cfg(test)]").next().unwrap_or(silk_page);
+        assert!(silk_code.contains("btn(\"自动检测\""), "丝之歌首页应有自动检测按钮");
+        assert!(silk_code.contains("auto_detect_silksong_dirs(cx)"));
+        assert!(!silk_code.contains("auto_detect_hollow_dirs(cx)"));
+
+        let src = include_str!("app.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(code.contains("pub fn auto_detect_hollow_dirs"));
+        assert!(code.contains("pub fn auto_detect_silksong_dirs"));
+        assert!(!code.contains("detect_all_games"));
+        assert!(code.contains("这个目录是不是你的《{game_name}》目录？"));
+        assert!(code.contains("DialogAction::UseDetectedDir"));
+        assert!(code.contains("current.action = action.clone()"));
+        assert!(code.contains("self.start_detection(None, cx)"), "启动时应后台预热检测");
+        assert!(code.contains("cached_detected_dirs"), "点击时应优先读缓存");
+        assert!(code.contains("detect_all_once"), "两款游戏应一次遍历同时收集");
+    }
+
+    #[test]
+    fn empty_hollow_path_is_not_shown_as_version_mismatch() {
+        let home = include_str!("pages/home.rs");
+        let code = home.split("#[cfg(test)]").next().unwrap_or(home);
+        assert!(code.contains("let has_path = !self.state.game_path.is_empty();"));
+        assert!(code.contains("badge(\"未选择\", TEXT_MUTED, RAISED)"));
+        assert!(code.contains("let status_color = if !has_path"));
+        let has_path_at = code.find("let has_path").unwrap();
+        let mismatch_at = code.find("badge(\"版本不符\"").unwrap();
+        assert!(has_path_at < mismatch_at, "版本不符徽章必须在有路径分支内");
+
+        let online = include_str!("pages/online.rs");
+        let online_code = online.split("#[cfg(test)]").next().unwrap_or(online);
+        assert!(online_code.contains("if self.state.game_path.is_empty()"));
+        assert!(online_code.contains("\"先选择游戏目录\""));
+        let path_at = online_code.find("if self.state.game_path.is_empty()").unwrap();
+        let mismatch_at = online_code.find("\"版本不符，无法更新\"").unwrap();
+        assert!(path_at < mismatch_at);
     }
 }

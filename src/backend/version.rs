@@ -111,3 +111,20 @@ pub fn builtin_vanilla_ok(path: &Path) -> bool {
         None => false,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_path_is_not_a_version_mismatch() {
+        let empty = check("");
+        let blank = check("   ");
+        for result in [empty, blank] {
+            assert!(!result.ok);
+            assert_eq!(result.message, "未选择游戏路径");
+            assert_ne!(result.message, FAIL_HINT);
+            assert_ne!(result.detail, FAIL_HINT);
+        }
+    }
+}

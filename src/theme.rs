@@ -67,8 +67,10 @@ pub const FS_TITLE: f32 = 24.0;
 pub const SIDEBAR_W: f32 = 226.0;
 pub const HEADER_H: f32 = 52.0;
 /// 本地 / 在线模组页共用：详情卡宽度与列表间距，保证切页时宽度不跳。
-pub const DETAIL_W: f32 = 380.0;
-pub const LIST_GAP: f32 = 14.0;
+/// 右侧详情抽屉：占满整列高度，宽度收窄后把空间还给列表。
+pub const DETAIL_DRAWER_W: f32 = 360.0;
+/// 自定义滚动条画在滚动容器右侧 10px 内，列表必须多留 6px，避免行尾状态/箭头贴住滚动条。
+pub const SCROLL_GUTTER: f32 = 16.0;
 
 /// 分类标签配色：按 XML 里的 `<TagsCN>` 关键字上色，让列表一眼分清类型。
 /// 返回 (前景, 背景)。

@@ -46,6 +46,19 @@ pub fn card() -> Div {
         .rounded(px(R_LG))
 }
 
+/// 两个在线模组页共用的搜索/操作工具栏容器：面板底色 + 边框，不带圆角。
+/// 调用方按顺序放两行：首行搜索框，第二行操作按钮。
+pub(crate) fn online_toolbar() -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .bg(rgb(PANEL))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .p(px(10.))
+        .gap(px(8.))
+}
+
 /// 可拖动的纵向滚动条。
 ///
 /// gpui 0.2 的 `overflow_y_scroll` 只预留滚动条宽度，不负责绘制/拖动，
@@ -53,6 +66,8 @@ pub fn card() -> Div {
 /// 这样鼠标按下才会命中滚动条而不是穿透到列表行。
 pub struct Scrollbar {
     handle: ScrollHandle,
+    /// 只用来量滚动条轨道位置；虚拟列表的内部 handle 边界会把轨道压到行内容上。
+    bounds_handle: ScrollHandle,
     drag: Arc<Mutex<Option<ScrollbarDrag>>>,
 }
 
@@ -67,7 +82,21 @@ pub struct ScrollbarDrag {
 
 impl Scrollbar {
     pub fn new(handle: ScrollHandle, drag: Arc<Mutex<Option<ScrollbarDrag>>>) -> Self {
-        Self { handle, drag }
+        Self::new_with_bounds(handle.clone(), handle, drag)
+    }
+
+    /// 滚动位置来自 `handle`，轨道几何来自 `bounds_handle`。
+    /// 虚拟列表的 base handle 只包含内容区，直接拿来画轨道会压住列表行。
+    pub fn new_with_bounds(
+        handle: ScrollHandle,
+        bounds_handle: ScrollHandle,
+        drag: Arc<Mutex<Option<ScrollbarDrag>>>,
+    ) -> Self {
+        Self {
+            handle,
+            bounds_handle,
+            drag,
+        }
     }
 }
 
@@ -123,7 +152,7 @@ impl Element for Scrollbar {
         window: &mut Window,
         _cx: &mut App,
     ) -> Self::PrepaintState {
-        let bounds = self.handle.bounds();
+        let bounds = self.bounds_handle.bounds();
         let viewport = f32::from(bounds.size.height);
         let max = f32::from(self.handle.max_offset().height);
         if viewport <= 0. || max <= 0. {
@@ -182,8 +211,9 @@ impl Element for Scrollbar {
             return;
         };
 
-        window.paint_quad(fill(geometry.track, rgba(0xFFFFFF0C)));
-        window.paint_quad(fill(geometry.thumb, rgba(0x9AB4FF66)));
+        // 轨道宽 8px，半径取 4px 让两端正好是半圆，和圆角列表卡片不再冲突。
+        window.paint_quad(fill(geometry.track, rgba(0xFFFFFF0C)).corner_radii(px(4.)));
+        window.paint_quad(fill(geometry.thumb, rgba(0x9AB4FF66)).corner_radii(px(4.)));
 
         let view = window.current_view();
         let handle = self.handle.clone();
@@ -443,7 +473,6 @@ pub fn tag(text: impl Into<gpui::SharedString>) -> Div {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Btn {
     Primary,
-    Success,
     Subtle,
     Ghost,
     Danger,
@@ -472,12 +501,6 @@ fn btn_surface(kind: Btn) -> Div {
             ))
             .text_color(rgb(0xFFFFFF))
             .hover(|s| s.bg(rgb(ACCENT_HOVER))),
-        Btn::Success => base
-            .bg(rgb(SUCCESS_SOFT))
-            .border_1()
-            .border_color(rgb(SUCCESS))
-            .text_color(rgb(SUCCESS))
-            .hover(|s| s.bg(rgb(SUCCESS_SOFT)).border_color(rgb(SUCCESS))),
         Btn::Subtle => base
             .bg(rgb(RAISED))
             .border_1()
@@ -508,7 +531,6 @@ pub fn btn_icon(
 ) -> Div {
     let color = match kind {
         Btn::Primary => 0xFFFFFF,
-        Btn::Success => SUCCESS,
         Btn::Danger => DANGER,
         Btn::Subtle => TEXT,
         Btn::Ghost => TEXT_MUTED,
@@ -783,6 +805,7 @@ pub fn qrcode(data: &str, size: f32) -> Div {
 #[cfg(test)]
 mod tests {
     use super::dragged_offset;
+    use crate::theme::SCROLL_GUTTER;
 
     #[test]
     fn scrollbar_drag_maps_pixels_to_scroll_offset() {
@@ -797,5 +820,37 @@ mod tests {
         assert_eq!(dragged_offset(-900., 500., 1000., 200.), -1000.);
         assert_eq!(dragged_offset(-100., -500., 1000., 200.), 0.);
         assert_eq!(dragged_offset(-300., 50., 0., 200.), 0.);
+    }
+
+    #[test]
+    fn custom_scrollbar_lists_reserve_right_gutter() {
+        assert!(
+            SCROLL_GUTTER > 10.0,
+            "滚动条占用右侧 10px，留白必须更大"
+        );
+        for src in [
+            include_str!("pages/local.rs"),
+            include_str!("pages/silksong.rs"),
+            include_str!("pages/online.rs"),
+            include_str!("pages/detail.rs"),
+        ] {
+            let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+            if code.contains("Scrollbar::new(") || code.contains("Scrollbar::new_with_bounds(") {
+                assert!(
+                    code.contains(".pr(px(SCROLL_GUTTER))"),
+                    "使用自定义滚动条的列表必须预留右侧留白"
+                );
+            }
+        }
+        let widgets = include_str!("widgets.rs");
+        assert!(
+            widgets.contains("pub fn new_with_bounds(")
+                && widgets.contains("let bounds = self.bounds_handle.bounds()"),
+            "滚动条必须支持用独立 handle 取几何，避免虚拟列表内容区压住轨道"
+        );
+        assert!(
+            widgets.contains(".corner_radii(px(4.))"),
+            "轨道和滑块必须是两端半圆的胶囊形"
+        );
     }
 }

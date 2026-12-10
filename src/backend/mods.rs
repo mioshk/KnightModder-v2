@@ -26,6 +26,14 @@ pub struct LocalMod {
     pub version: String,
 }
 
+/// 本地模组列表的只读指纹快照：只保留界面会展示的字段，供实时刷新比较使用。
+pub fn local_snapshot(game_path: &str) -> Vec<(String, bool, String)> {
+    scan(game_path)
+        .into_iter()
+        .map(|mod_| (mod_.name, mod_.enabled, mod_.version))
+        .collect()
+}
+
 /// 扫描 Mods 与 Mods/Disabled。已启用的排在前面，同组按名称排序。
 pub fn scan(game_path: &str) -> Vec<LocalMod> {
     if game_path.trim().is_empty() {

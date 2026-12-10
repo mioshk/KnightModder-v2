@@ -22,6 +22,14 @@ fn main() {
         selftest();
         return;
     }
+    if std::env::args().any(|a| a == "--detect") {
+        detect_check();
+        return;
+    }
+    if std::env::args().any(|a| a == "--updates") {
+        updates_check();
+        return;
+    }
     // 命令行验证夸克分享下载（不经过界面，便于排查接口问题）
     if let Some(idx) = std::env::args().position(|a| a == "--quark") {
         let url = std::env::args().nth(idx + 1).unwrap_or_default();
@@ -55,12 +63,12 @@ fn main() {
     }
 
     Application::new().with_assets(assets::Assets).run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
+        let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
         let window = cx
             .open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(1024.), px(680.))),
+                    window_min_size: Some(size(px(1180.), px(700.))),
                     titlebar: Some(TitlebarOptions {
                         title: Some("KnightModder".into()),
                         appears_transparent: false,
@@ -83,6 +91,56 @@ fn main() {
     });
     // 主窗口全部关闭后，把还开着的扫码登录窗口一并收掉
     backend::quark_login::shutdown_all();
+}
+
+/// 命令行自检：只跑自动检测，打印候选目录与耗时，用来核对扫描速度。
+fn detect_check() {
+    let started = std::time::Instant::now();
+    let found = backend::steam::detect_all_once();
+    println!("detect      = {}ms", started.elapsed().as_millis());
+    println!("hollow      = {}", found.hollow.len());
+    for path in found.hollow.iter().take(10) {
+        println!("  - {}", path.display());
+    }
+    println!("silksong    = {}", found.silksong.len());
+    for path in found.silksong.iter().take(10) {
+        println!("  - {}", path.display());
+    }
+}
+
+/// 命令行自检：打印本地 Mod 与在线目录的版本/哈希对比，排查误判待更新。
+fn updates_check() {
+    let args: Vec<String> = std::env::args().collect();
+    let override_path = args
+        .iter()
+        .position(|arg| arg == "--updates")
+        .and_then(|idx| args.get(idx + 1))
+        .filter(|arg| !arg.starts_with("--"))
+        .cloned();
+    let mut state = state::AppState::load();
+    if let Some(path) = override_path {
+        state.game_path = path.clone();
+        state.version = backend::version::check(&path);
+        state.local_mods = backend::mods::scan(&path);
+    }
+    println!("game_path = {}", state.game_path);
+    println!("online    = {}", state.online.mods.len());
+    for local in state.local_mods.iter().take(40) {
+        let idx = state.online_index_of(&local.name);
+        let (online_version, online_sha) = idx
+            .map(|i| {
+                let m = &state.online.mods[i];
+                (m.version.clone(), m.sha256.clone())
+            })
+            .unwrap_or_default();
+        let local_sha = state.installed_package_sha256(&local.name).unwrap_or_default();
+        let local_version = state.installed_version(&local.name).unwrap_or_default();
+        let update = state.online_update_for(&local.name);
+        println!(
+            "{} | local v{} sha={} | online v{} sha={} | update={:?}",
+            local.name, local_version, local_sha, online_version, online_sha, update
+        );
+    }
 }
 
 /// 命令行自检：不开窗口，直接对本机真实环境跑一遍核心逻辑。

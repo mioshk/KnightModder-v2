@@ -153,6 +153,7 @@ impl Render for LogView {
             .key_context("LogView")
             .cursor(CursorStyle::IBeam)
             .w_full()
+            .px(px(12.))
             .min_h(self.line_height * self.lines.len().max(1) as f32)
             .font_family(MONO_FONT)
             .text_size(px(FS_XS))
@@ -333,5 +334,23 @@ impl Element for LogTextElement {
             let y = bounds.top() + line_height * index as f32;
             let _ = line.paint(point(bounds.left(), y), line_height, window, cx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn log_text_is_inset_from_edges() {
+        let src = include_str!("log_view.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = code
+            .find("impl Render for LogView")
+            .expect("日志视图应有 Render 实现");
+        let end = code[start..]
+            .find("struct LogTextElement")
+            .expect("日志文本元素应紧跟 Render 实现")
+            + start;
+        let block = &code[start..end];
+        assert!(block.contains(".px(px(12.))"), "日志文本应左右留白");
     }
 }

@@ -115,7 +115,7 @@ fn fallback_asset(
 }
 
 fn api_cache_dir() -> PathBuf {
-    config::download_dir().join("api")
+    config::hollow_cache_dir().join("api")
 }
 
 fn api_zip_path(name: &str) -> PathBuf {

@@ -860,7 +860,7 @@ fn cached_translations_sha256() -> Option<String> {
 }
 
 fn modlinks_etag_path() -> PathBuf {
-    crate::backend::config::download_dir().join("ModLinksCN.etag.json")
+    crate::backend::config::hollow_cache_dir().join("ModLinksCN.etag.json")
 }
 
 fn load_modlinks_etags() -> HashMap<String, String> {
@@ -1148,11 +1148,11 @@ pub fn fetch_modlinks_if_changed() -> Result<ModlinksFetch, String> {
 
 /// 成功拉到的目录存一份到下载目录：下次启动先读它，中文名不用等网络。
 fn modlinks_cache_path() -> PathBuf {
-    crate::backend::config::download_dir().join("ModLinksCN.cache.xml")
+    crate::backend::config::hollow_cache_dir().join("ModLinksCN.cache.xml")
 }
 
 fn translations_cache_path() -> PathBuf {
-    crate::backend::config::download_dir().join("translations.cache.json")
+    crate::backend::config::hollow_cache_dir().join("translations.cache.json")
 }
 
 pub fn load_cached_modlinks() -> Option<Vec<OnlineMod>> {
@@ -1162,7 +1162,7 @@ pub fn load_cached_modlinks() -> Option<Vec<OnlineMod>> {
 }
 
 pub fn save_cached_modlinks(xml: &str, translations: Option<&str>) {
-    let parent = crate::backend::config::download_dir();
+    let parent = crate::backend::config::hollow_cache_dir();
     let _ = std::fs::create_dir_all(&parent);
     let _ = std::fs::write(modlinks_cache_path(), xml);
     if let Some(text) = translations {
@@ -1176,7 +1176,7 @@ pub fn save_cached_modlinks(xml: &str, translations: Option<&str>) {
 }
 
 fn mod_size_cache_path() -> PathBuf {
-    crate::backend::config::download_dir().join("ModLinksCN.sizes.json")
+    crate::backend::config::hollow_cache_dir().join("ModLinksCN.sizes.json")
 }
 
 /// 体积探测结果缓存：下次启动列表一开始就带大小，不必再等网络。
@@ -1193,7 +1193,7 @@ pub fn load_cached_mod_sizes() -> HashMap<String, u64> {
 }
 
 pub fn save_cached_mod_sizes(sizes: &HashMap<String, u64>) {
-    let parent = crate::backend::config::download_dir();
+    let parent = crate::backend::config::hollow_cache_dir();
     let _ = std::fs::create_dir_all(&parent);
     let clean: HashMap<&str, u64> = sizes
         .iter()
@@ -1221,7 +1221,7 @@ impl ModActivity {
 }
 
 fn modlinks_activity_path() -> PathBuf {
-    crate::backend::config::download_dir().join("ModLinksCN.activity.json")
+    crate::backend::config::hollow_cache_dir().join("ModLinksCN.activity.json")
 }
 
 fn now_secs() -> u64 {

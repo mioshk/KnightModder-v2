@@ -1,7 +1,7 @@
 //! Steam / GOG 安装位置探测。
 //!
 //! 只用来做两件事：
-//!   1. 「自动检测」按钮：找出机器上所有《空洞骑士》目录；
+//!   1. 「自动检测」按钮：按主程序文件找出机器上所有《空洞骑士》/《丝之歌》目录；
 //!   2. 判断用户选的目录是不是 Steam 官方安装位 —— 只有官方位才应该走
 //!      `steam://` 启动，自定义副本必须直启用户指定的 exe。
 
@@ -106,66 +106,320 @@ pub fn steam_executable() -> Option<PathBuf> {
     exe.is_file().then_some(exe)
 }
 
-/// 自动检测：Steam 各库的 steamapps/common/Hollow Knight、GOG 注册表与常见位置。
-pub fn detect_games() -> Vec<PathBuf> {
-    let mut found: Vec<PathBuf> = Vec::new();
+/// 空洞骑士根目录判定：认主程序，不认文件夹名。
+/// 用户的目录可能叫 `Hollow.Knight.v1.5.78.11833` 之类的名字。
+pub fn is_hollow_root(root: &Path) -> bool {
+    game_exe(root).is_file()
+}
 
-    if let Some(root) = steam_root() {
-        for library in steam_libraries(&root) {
-            let base = library.join("steamapps").join("common").join("Hollow Knight");
-            if game_exe(&base).is_file() {
-                found.push(base);
-            }
+fn should_skip_scan_dir(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with('.') || lower.starts_with('$') {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "windows"
+            | "programdata"
+            | "system volume information"
+            | "appdata"
+            | "android"
+            | "node_modules"
+            | "target"
+            | "__pycache__"
+            | "venv"
+            | "site-packages"
+            | "temp"
+            | "logs"
+            | "cache"
+            | "caches"
+            | "indexeddb"
+            | "local storage"
+            | "crashdumps"
+    )
+}
+
+fn child_dirs(root: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .filter_map(|entry| entry.file_type().ok().map(|ft| (entry, ft)))
+        .filter(|(_, ft)| ft.is_dir())
+        .filter(|(entry, _)| !should_skip_scan_dir(&entry.file_name().to_string_lossy()))
+        .map(|(entry, _)| entry.path())
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+#[cfg(test)]
+fn scan_dir_tree(
+    root: &Path,
+    depth_left: usize,
+    is_root: &dyn Fn(&Path) -> bool,
+    out: &mut Vec<PathBuf>,
+) {
+    if is_root(root) {
+        out.push(root.to_path_buf());
+        return;
+    }
+    if depth_left == 0 || !root.is_dir() {
+        return;
+    }
+    for dir in child_dirs(root) {
+        if is_root(&dir) {
+            out.push(dir);
+        } else {
+            scan_dir_tree(&dir, depth_left - 1, is_root, out);
         }
     }
+}
 
-    // 非标准库：常见盘符下的 SteamLibrary / GOG Games
-    for drive in ["C:", "D:", "E:", "F:", "G:"] {
-        let base = Path::new(drive).join("\\");
-        if !base.exists() {
-            continue;
-        }
+fn fixed_drives() -> Vec<PathBuf> {
+    ('A'..='Z')
+        .map(|letter| PathBuf::from(format!("{}:\\", letter)))
+        .filter(|path| path.is_dir())
+        .collect()
+}
+
+/// 自动检测的起点：只按常见文件夹名递归，不读任何启动器配置/注册表。
+/// 学习版、手动解压版、其他平台客户端的副本都能扫到。
+fn common_scan_roots() -> Vec<(PathBuf, usize)> {
+    let mut roots: Vec<(PathBuf, usize)> = Vec::new();
+
+    for drive in fixed_drives() {
+        // 盘符根只查一层，覆盖直接解压在 D:\Hollow Knight 这类情况；
+        // 更深的目录交给下面各常见根目录，避免重复遍历。
+        roots.push((drive.clone(), 1));
         for rel in [
-            "SteamLibrary\\steamapps\\common\\Hollow Knight",
-            "Steam\\steamapps\\common\\Hollow Knight",
-            "GOG Games\\Hollow Knight",
-            "GOG Galaxy\\Games\\Hollow Knight",
-            "Programs\\Steam\\steamapps\\common\\Hollow Knight",
+            "Program Files",
+            "Program Files (x86)",
+            "Programs",
+            "Games",
+            "Game",
+            "Software",
+            "Apps",
         ] {
-            let candidate = Path::new(drive).join(rel);
-            if game_exe(&candidate).is_file() {
-                found.push(candidate);
+            let candidate = drive.join(rel);
+            if candidate.is_dir() {
+                roots.push((candidate, 5));
             }
         }
     }
 
-    // GOG 注册表
-    if let Ok(key) = windows_registry::LOCAL_MACHINE.open(r"SOFTWARE\WOW6432Node\GOG.com\Games") {
-        if let Ok(subkeys) = key.keys() {
-            for subkey_name in subkeys {
-                let Ok(sub) = key.open(subkey_name.as_str()) else {
-                    continue;
-                };
-                let name = sub.get_string("gameName").unwrap_or_default().to_lowercase();
-                if !(name.contains("hollow") || name.contains("knight")) {
-                    continue;
-                }
-                if let Ok(path) = sub.get_string("path") {
-                    let dir = PathBuf::from(normalize(&path));
-                    if game_exe(&dir).is_file() {
-                        found.push(dir);
-                    }
-                }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let profile = PathBuf::from(normalize(&profile));
+        for rel in ["Desktop", "Documents", "Downloads", "Games", "我的游戏"] {
+            let candidate = profile.join(rel);
+            if candidate.is_dir() {
+                roots.push((candidate, 5));
             }
         }
     }
 
+    roots
+}
+
+/// 用统一的目录遍历找出所有匹配的游戏根目录。
+#[cfg(test)]
+fn scan_game_roots(roots: &[(PathBuf, usize)], is_root: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    for (root, depth) in roots {
+        scan_dir_tree(root, *depth, is_root, &mut found);
+    }
+    dedup_paths(found)
+}
+
+/// 自动检测：只按 `hollow_knight.exe` 这个文件名找出机器上所有《空洞骑士》根目录。
+pub fn detect_games() -> Vec<PathBuf> {
+    detect_all_once().hollow
+}
+
+/// 丝之歌根目录的判定：不同版本/发行渠道的主程序名不完全一致。
+pub fn is_silksong_root(root: &Path) -> bool {
+    root.join("Hollow Knight Silksong.exe").is_file() || root.join("Silksong.exe").is_file()
+}
+
+/// 一次遍历同时收集两款游戏的候选，避免各扫一遍磁盘。
+#[derive(Clone, Debug, Default)]
+pub struct DetectedGames {
+    pub hollow: Vec<PathBuf>,
+    pub silksong: Vec<PathBuf>,
+}
+
+fn scan_dir_tree_both(
+    root: &Path,
+    depth_left: usize,
+    found: &mut DetectedGames,
+) {
+    if is_hollow_root(root) {
+        found.hollow.push(root.to_path_buf());
+        return;
+    }
+    if is_silksong_root(root) {
+        found.silksong.push(root.to_path_buf());
+        return;
+    }
+    if depth_left == 0 || !root.is_dir() {
+        return;
+    }
+    for dir in child_dirs(root) {
+        scan_dir_tree_both(&dir, depth_left - 1, found);
+    }
+}
+
+/// 一次遍历找出本机所有《空洞骑士》/《丝之歌》候选目录。
+pub fn detect_all_once() -> DetectedGames {
+    let roots = common_scan_roots();
+    let batches = std::thread::scope(|scope| {
+        let handles: Vec<_> = roots
+            .iter()
+            .map(|(root, depth)| {
+                scope.spawn(move || {
+                    let mut batch = DetectedGames::default();
+                    scan_dir_tree_both(root, *depth, &mut batch);
+                    batch
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap_or_default())
+            .collect::<Vec<_>>()
+    });
+
+    let mut found = DetectedGames::default();
+    for batch in batches {
+        found.hollow.extend(batch.hollow);
+        found.silksong.extend(batch.silksong);
+    }
+    found.hollow = dedup_paths(found.hollow);
+    found.silksong = dedup_paths(found.silksong);
+    found
+}
+
+fn dedup_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut unique: Vec<PathBuf> = Vec::new();
-    for path in found {
+    for path in paths {
         let text = path.to_string_lossy().to_string();
-        if !unique.iter().any(|p| same_path(&p.to_string_lossy(), &text)) {
+        if !unique
+            .iter()
+            .any(|p| same_path(&p.to_string_lossy(), &text))
+        {
             unique.push(path);
         }
     }
     unique
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silksong_root_accepts_both_executable_names() {
+        let root = std::env::temp_dir().join(format!("km-silk-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(!is_silksong_root(&root));
+
+        std::fs::write(root.join("Silksong.exe"), b"exe").unwrap();
+        assert!(is_silksong_root(&root));
+
+        std::fs::remove_file(root.join("Silksong.exe")).unwrap();
+        std::fs::write(root.join("Hollow Knight Silksong.exe"), b"exe").unwrap();
+        assert!(is_silksong_root(&root));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dedup_paths_keeps_separate_installs() {
+        let first = PathBuf::from("C:\\Games\\Hollow Knight");
+        let same = PathBuf::from("c:\\games\\HOLLOW KNIGHT");
+        let second = PathBuf::from("D:\\Games\\Hollow Knight");
+        assert_eq!(
+            dedup_paths(vec![first.clone(), same, second.clone()]),
+            vec![first, second]
+        );
+    }
+
+    #[test]
+    fn scan_finds_renamed_hollow_install_dirs() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("km-hk-scan-{}-{nonce}", std::process::id()));
+        let first = root.join("Hollow Knight");
+        let second = root.join("Hollow.Knight.v1.5.78.11833");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(first.join("hollow_knight.exe"), b"exe").unwrap();
+        std::fs::write(second.join("hollow_knight.exe"), b"exe").unwrap();
+
+        let found = scan_game_roots(&[(root.clone(), 5)], &is_hollow_root);
+        assert_eq!(found, vec![first, second]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_finds_silksong_dirs_under_arbitrary_names() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("km-silk-scan-{}-{nonce}", std::process::id()));
+        let first = root.join("Hollow Knight Silksong");
+        let second = root.join("Silksong Port");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(first.join("Silksong.exe"), b"exe").unwrap();
+        std::fs::write(second.join("Hollow Knight Silksong.exe"), b"exe").unwrap();
+
+        let found = scan_game_roots(&[(root.clone(), 5)], &is_silksong_root);
+        assert_eq!(found, vec![first, second]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn auto_detect_does_not_depend_on_steam_or_gog() {
+        let src = include_str!("steam.rs");
+        let end = src.find("mod tests {").unwrap_or(src.len());
+        let code = &src[..end];
+        let start = code.find("/// 自动检测的起点").unwrap();
+        let detection = &code[start..];
+        assert!(!detection.contains("steam_root"));
+        assert!(!detection.contains("steam_libraries"));
+        assert!(!detection.contains("GOG.com"));
+        assert!(detection.contains("fixed_drives"));
+        assert!(detection.contains("is_hollow_root"));
+        assert!(detection.contains("is_silksong_root"));
+    }
+
+    #[test]
+    fn one_pass_scan_collects_both_games() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("km-both-scan-{}-{nonce}", std::process::id()));
+        let hollow = root.join("Hollow.Knight.v1.5.78.11833");
+        let silk = root.join("Silksong");
+        std::fs::create_dir_all(&hollow).unwrap();
+        std::fs::create_dir_all(&silk).unwrap();
+        std::fs::write(hollow.join("hollow_knight.exe"), b"exe").unwrap();
+        std::fs::write(silk.join("Silksong.exe"), b"exe").unwrap();
+
+        let mut found = DetectedGames::default();
+        scan_dir_tree_both(&root, 5, &mut found);
+        assert_eq!(found.hollow, vec![hollow]);
+        assert_eq!(found.silksong, vec![silk]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

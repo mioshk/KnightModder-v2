@@ -9,6 +9,14 @@ use crate::widgets::*;
 impl AppRoot {
     pub(crate) fn home_view(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let version_ok = self.state.version.ok;
+        let has_path = !self.state.game_path.is_empty();
+        let status_color = if !has_path {
+            TEXT_MUTED
+        } else if version_ok {
+            SUCCESS
+        } else {
+            DANGER
+        };
         let api_on = self.state.api_enabled;
         let path = if self.state.game_path.is_empty() {
             "未选择游戏路径".to_string()
@@ -20,7 +28,7 @@ impl AppRoot {
         } else {
             "hollow_knight.exe"
         };
-        let version_line = if self.state.game_path.is_empty() {
+        let version_line = if !has_path {
             format!("请选择游戏根目录（里面要有 {exe_hint}）")
         } else if version_ok {
             format!("校验通过 · {}", self.state.version.version)
@@ -56,7 +64,9 @@ impl AppRoot {
                                     )
                                     .child(badge(mode_name, ACCENT_HOVER, ACCENT_SOFT))
                                     .when(!is_bepinex, |row| {
-                                        row.child(if version_ok {
+                                        row.child(if !has_path {
+                                            badge("未选择", TEXT_MUTED, RAISED)
+                                        } else if version_ok {
                                             badge("1.5.78", SUCCESS, SUCCESS_SOFT)
                                         } else {
                                             badge("版本不符", DANGER, DANGER_SOFT)
@@ -116,17 +126,29 @@ impl AppRoot {
                                                 this.pick_game_dir(cx);
                                                 cx.notify();
                                             })),
+                                    )
+                                    .child(
+                                        btn("自动检测", Btn::Subtle)
+                                            .id("btn-auto-detect")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.auto_detect_hollow_dirs(cx);
+                                                cx.notify();
+                                            })),
                                     ),
                             )
                             .child(divider())
                             .child(
                                 row()
                                     .gap(px(8.))
-                                    .child(dot(if version_ok { SUCCESS } else { DANGER }))
+                                    .child(dot(status_color))
                                     .child(
                                         div()
                                             .text_size(px(FS_SM))
-                                            .text_color(rgb(if version_ok { TEXT_MUTED } else { DANGER }))
+                                            .text_color(rgb(if has_path && !version_ok {
+                                                DANGER
+                                            } else {
+                                                TEXT_MUTED
+                                            }))
                                             .child(version_line),
                                     ),
                             ),

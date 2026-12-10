@@ -244,7 +244,7 @@ pub fn refresh() -> Result<Refs, String> {
 impl Refs {
     /// 本地缓存路径：`refs.json` 放在下载目录，用户换程序位置也不会丢。
     pub fn cache_path() -> PathBuf {
-        config::download_dir().join("refs.cache.json")
+        config::hollow_cache_dir().join("refs.cache.json")
     }
 
     /// 读缓存；不存在、解析失败或 schema 不认识时用默认值。

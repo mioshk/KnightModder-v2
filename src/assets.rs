@@ -18,9 +18,10 @@ macro_rules! icon_set {
 }
 
 const ICONS: &[(&str, &[u8])] = icon_set![
-    "alert", "bolt", "book", "box", "check", "chevron", "clock", "cloud", "code",
-    "download", "external", "file", "folder", "github", "grid", "home", "image", "key", "link",
-    "pin", "play", "power", "refresh", "search", "shield", "sliders", "sparkle",
+    "alert", "bolt", "book", "box", "check", "chevron", "chevron-down", "chevron-up", "clock",
+    "cloud", "code", "close", "copy", "download", "external", "file", "folder", "github", "grid",
+    "home", "image", "install", "key",
+    "link", "pause", "pin", "play", "power", "refresh", "search", "shield", "sliders", "sparkle",
     "trash", "upload", "user",
 ];
 
@@ -61,6 +62,29 @@ impl AssetSource for Assets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_progress_icons_are_bundled() {
+        let assets = Assets;
+        for path in ["icons/pause.svg", "icons/play.svg", "icons/close.svg"] {
+            let bytes = assets.load(path).unwrap().expect("进度条按钮图标缺失");
+            assert!(bytes.starts_with(b"<svg"));
+        }
+    }
+
+    #[test]
+    fn log_action_icons_are_bundled() {
+        let assets = Assets;
+        for path in [
+            "icons/copy.svg",
+            "icons/trash.svg",
+            "icons/chevron-up.svg",
+            "icons/chevron-down.svg",
+        ] {
+            let bytes = assets.load(path).unwrap().expect("日志按钮图标缺失");
+            assert!(bytes.starts_with(b"<svg"));
+        }
+    }
 
     #[test]
     fn bundled_game_covers_are_loadable() {
