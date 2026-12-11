@@ -1206,17 +1206,25 @@ pub fn save_cached_mod_sizes(sizes: &HashMap<String, u64>) {
     }
 }
 
-/// 在线目录里没有日期字段，本地记录「首次出现 / 版本变化」时间供「最近更新」排序用。
+/// 在线目录本身没有日期字段：真实更新时间从 ModLinks.xml 的提交历史取，
+/// 本地只兜底记录「首次出现 / 版本变化」时间，避免没抓到上游历史时完全没顺序。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModActivity {
     pub first_seen: u64,
     pub version_changed: u64,
     pub version: String,
+    #[serde(default)]
+    pub upstream_updated: u64,
 }
 
 impl ModActivity {
     pub fn latest(&self) -> u64 {
-        self.first_seen.max(self.version_changed)
+        if self.upstream_updated == 0 {
+            self.first_seen.max(self.version_changed)
+        } else {
+            // 本地「首次看到」不是更新时间，不能盖过上游真实时间。
+            self.upstream_updated.max(self.version_changed)
+        }
     }
 }
 
@@ -1248,6 +1256,7 @@ pub fn save_mod_activity(mods: &[OnlineMod]) {
             first_seen: now,
             version_changed: now,
             version: m.version.clone(),
+            upstream_updated: 0,
         });
         if entry.version != m.version {
             entry.version = m.version.clone();
@@ -1262,6 +1271,199 @@ pub fn save_mod_activity(mods: &[OnlineMod]) {
     if let Ok(raw) = serde_json::to_string_pretty(&activity) {
         let _ = std::fs::write(path, raw);
     }
+}
+
+/// 上游提交历史里，ModLinks.xml 每改一次就是一个 Mod 新增/更新的时间戳。
+/// 拉最近 3000 条能覆盖约 610/710 个 Mod；其余老 Mod 退回本地首次出现时间。
+const UPSTREAM_COMMIT_PAGES: usize = 30;
+const UPSTREAM_REFRESH_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+
+#[derive(Deserialize)]
+struct GhCommitListEntry {
+    commit: GhCommitMeta,
+}
+
+#[derive(Deserialize)]
+struct GhCommitMeta {
+    author: GhCommitAuthor,
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct GhCommitAuthor {
+    date: String,
+}
+
+fn upstream_activity_path() -> PathBuf {
+    crate::backend::config::hollow_cache_dir().join("ModLinksCN.upstream.json")
+}
+
+fn load_upstream_activity() -> HashMap<String, u64> {
+    let Ok(text) = std::fs::read_to_string(upstream_activity_path()) else {
+        return HashMap::new();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = month as i64 + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146097 + doe - 719468)
+}
+
+fn parse_iso8601_secs(text: &str) -> Option<u64> {
+    let b = text.as_bytes();
+    if b.len() < 20 {
+        return None;
+    }
+    let number = |range: std::ops::Range<usize>| -> Option<u64> {
+        std::str::from_utf8(&b[range]).ok()?.parse().ok()
+    };
+    let year = number(0..4)? as i64;
+    let month = number(5..7)? as u32;
+    let day = number(8..10)? as u32;
+    let hour = number(11..13)?;
+    let minute = number(14..16)?;
+    let second = number(17..19)?;
+    let days = days_from_civil(year, month, day)?;
+    Some((days as u64) * 86400 + hour * 3600 + minute * 60 + second)
+}
+
+fn normalize_mod_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// 提交信息多是「Add X / Update X to v…」，去掉符号后直接用内部 Mod 名匹配。
+/// 命中多个一样长的名字时宁可不认，避免把「Update ModLinks.xml」误判成某个 Mod。
+fn mod_name_from_commit_message(message: &str, mods: &[OnlineMod]) -> Option<String> {
+    let first_line = message.lines().next().unwrap_or("");
+    let normalized = normalize_mod_name(first_line);
+    let mut best: Option<(usize, String)> = None;
+    let mut ambiguous = false;
+    for m in mods {
+        let key = normalize_mod_name(&m.name);
+        if key.len() < 3 || !normalized.contains(&key) {
+            continue;
+        }
+        match best.as_ref() {
+            None => {
+                best = Some((key.len(), m.name.clone()));
+                ambiguous = false;
+            }
+            Some((len, _)) if key.len() > *len => {
+                best = Some((key.len(), m.name.clone()));
+                ambiguous = false;
+            }
+            Some((len, _)) if key.len() == *len => ambiguous = true,
+            _ => {}
+        }
+    }
+    if ambiguous {
+        None
+    } else {
+        best.map(|(_, name)| name)
+    }
+}
+
+fn merge_upstream_activity(mods: &[OnlineMod], upstream: &HashMap<String, u64>) {
+    if upstream.is_empty() {
+        return;
+    }
+    // 先把所有 Mod 补进活动表，再写上游时间。
+    save_mod_activity(mods);
+    let mut activity = load_mod_activity();
+    for m in mods {
+        if let (Some(entry), Some(&updated)) = (activity.get_mut(&m.name), upstream.get(&m.name)) {
+            entry.upstream_updated = updated;
+        }
+    }
+    let path = modlinks_activity_path();
+    if let (Some(parent), Ok(raw)) = (path.parent(), serde_json::to_string_pretty(&activity)) {
+        let _ = std::fs::create_dir_all(parent);
+        let _ = std::fs::write(path, raw);
+    }
+}
+
+/// GitHub API 不走那套 GitHub 下载加速候选：那些节点不代理 API，挨个撞会拖垮启动。
+/// 这里只试直连 + 系统代理两条路，超时也压短。
+fn fetch_api_text(url: &str) -> Result<String, String> {
+    let timeout = Duration::from_secs(8);
+    let mut errors = Vec::new();
+    for agent in [
+        agent_builder(timeout).build(),
+        agent_with(agent_builder(timeout), "https://github.com/"),
+    ] {
+        match agent
+            .get(url)
+            .set("User-Agent", "KnightModder/0.1 (Rust)")
+            .set("Accept", "application/vnd.github+json")
+            .call()
+        {
+            Ok(response) => return response.into_string().map_err(|e| e.to_string()),
+            Err(e) => errors.push(e.to_string()),
+        }
+    }
+    Err(format!("GitHub API 请求失败（{}）", errors.join("；")))
+}
+
+/// 从 GitHub 提交历史刷新「最近更新」时间；失败时保留旧缓存，不影响目录显示。
+pub fn refresh_upstream_activity(mods: &[OnlineMod]) {
+    if mods.is_empty() {
+        return;
+    }
+    let path = upstream_activity_path();
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if let Ok(modified) = meta.modified() {
+            if let Ok(age) = SystemTime::now().duration_since(modified) {
+                if age < UPSTREAM_REFRESH_INTERVAL {
+                    merge_upstream_activity(mods, &load_upstream_activity());
+                    return;
+                }
+            }
+        }
+    }
+
+    let mut upstream = HashMap::new();
+    for page in 1..=UPSTREAM_COMMIT_PAGES {
+        let url = format!(
+            "https://api.github.com/repos/hk-modding/modlinks/commits?path=ModLinks.xml&per_page=100&page={page}"
+        );
+        let Ok(text) = fetch_api_text(&url) else { break };
+        let Ok(entries) = serde_json::from_str::<Vec<GhCommitListEntry>>(&text) else {
+            break;
+        };
+        if entries.is_empty() {
+            break;
+        }
+        for entry in entries {
+            let Some(updated) = parse_iso8601_secs(&entry.commit.author.date) else {
+                continue;
+            };
+            if let Some(name) = mod_name_from_commit_message(&entry.commit.message, mods) {
+                // 提交列表是新的在前，第一次命中就是该 Mod 最近一次变化。
+                upstream.entry(name).or_insert(updated);
+            }
+        }
+    }
+
+    if upstream.is_empty() {
+        return;
+    }
+    if let (Some(parent), Ok(raw)) = (path.parent(), serde_json::to_string_pretty(&upstream)) {
+        let _ = std::fs::create_dir_all(parent);
+        let _ = std::fs::write(path, raw);
+    }
+    merge_upstream_activity(mods, &upstream);
 }
 
 pub struct UpdateInfo {
@@ -1579,6 +1781,46 @@ mod tests {
                 "https://mirror.ghproxy.com/https://raw.githubusercontent.com/hk-modding/modlinks/refs/heads/main/ModLinks.xml".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn parses_github_commit_timestamp() {
+        assert_eq!(
+            parse_iso8601_secs("2026-12-08T11:36:51Z"),
+            Some(1796729811)
+        );
+        assert_eq!(parse_iso8601_secs("not-a-date"), None);
+    }
+
+    #[test]
+    fn maps_commit_message_to_mod_internal_name() {
+        let mods = vec![
+            OnlineMod { name: "CinematicAspect".into(), ..Default::default() },
+            OnlineMod { name: "Architect".into(), ..Default::default() },
+            OnlineMod { name: "HKMP.Timer".into(), ..Default::default() },
+        ];
+        assert_eq!(
+            mod_name_from_commit_message(
+                "Add Cinematic Aspect (AI-assisted) (#2923)",
+                &mods
+            )
+            .as_deref(),
+            Some("CinematicAspect")
+        );
+        assert_eq!(
+            mod_name_from_commit_message("Updated Architect to 3.42.0.1 (#2925)", &mods)
+                .as_deref(),
+            Some("Architect")
+        );
+        assert_eq!(
+            mod_name_from_commit_message(
+                "Update HKMP.Timer version to 1.2.0.1 (#2922)",
+                &mods
+            )
+            .as_deref(),
+            Some("HKMP.Timer")
+        );
+        assert_eq!(mod_name_from_commit_message("Update ModLinks.xml (#2920)", &mods), None);
     }
 
     #[test]

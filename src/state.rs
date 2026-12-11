@@ -1547,8 +1547,8 @@ pub fn version_transition(local_version: &str, update: Option<&str>) -> String {
 mod tests {
     use super::{
         format_size, update_version_for, version_gt, version_transition, AppState, DetailTarget,
-        DialogAction, DownloadTask, Filter, Game, LocalSort, Mode, Page, SilkOrdering, SilkState,
-        SilkTranslateField, MODPACKS_SECTION_UUID,
+        DialogAction, DownloadTask, Filter, Game, LocalSort, Mode, OnlineSort, Page, SilkOrdering,
+        SilkState, SilkTranslateField, MODPACKS_SECTION_UUID,
     };
     use crate::backend::mods::LocalMod;
     use crate::backend::thunderstore::{InstalledRecord, ThunderMod};
@@ -1598,6 +1598,66 @@ mod tests {
         state.online_included_tags.clear();
         state.online_excluded_tags.clear();
         assert_eq!(names(&state).len(), 3);
+    }
+
+    #[test]
+    fn recent_sort_uses_update_time_for_updated_and_new_mods() {
+        fn online(name: &str) -> crate::backend::net::OnlineMod {
+            crate::backend::net::OnlineMod {
+                name: name.into(),
+                name_cn: String::new(),
+                version: "1".into(),
+                desc_cn: String::new(),
+                desc_en: String::new(),
+                tags: String::new(),
+                link: String::new(),
+                repository: String::new(),
+                dependencies: Vec::new(),
+                integrations: Vec::new(),
+                sha256: String::new(),
+                download_name: String::new(),
+            }
+        }
+
+        let mut state = AppState::load();
+        state.online.mods = vec![online("Alpha"), online("Beta"), online("Gamma")];
+        state.online_sort = OnlineSort::Recent;
+        state.online_activity.clear();
+        // first_seen 故意设得更大：本地第一次看到不能盖过上游真实更新时间。
+        state.online_activity.insert(
+            "Alpha".into(),
+            crate::backend::net::ModActivity {
+                first_seen: 900,
+                version_changed: 0,
+                version: "1".into(),
+                upstream_updated: 100,
+            },
+        );
+        state.online_activity.insert(
+            "Beta".into(),
+            crate::backend::net::ModActivity {
+                first_seen: 100,
+                version_changed: 0,
+                version: "2".into(),
+                upstream_updated: 300,
+            },
+        );
+        state.online_activity.insert(
+            "Gamma".into(),
+            crate::backend::net::ModActivity {
+                first_seen: 800,
+                version_changed: 0,
+                version: "1".into(),
+                upstream_updated: 200,
+            },
+        );
+
+        let names: Vec<_> = state
+            .online_filtered()
+            .iter()
+            .map(|m| m.name.clone())
+            .collect();
+        assert_eq!(names, vec!["Beta", "Gamma", "Alpha"]);
     }
 
     #[test]

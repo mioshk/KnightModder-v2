@@ -313,6 +313,21 @@ impl AppRoot {
             .spawn(async { quark_login::clean_profiles() })
             .detach();
 
+        // 有缓存目录时不会自动走 fetch_online，但排序仍要按上游提交时间，
+        // 所以启动时也后台刷新一次活动表，不等用户手动点「刷新数据」。
+        let cached_mods = self.state.online.mods.clone();
+        let activity_task = cx
+            .background_executor()
+            .spawn(async move { net::refresh_upstream_activity(&cached_mods) });
+        cx.spawn(async move |this, cx| {
+            let _ = activity_task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.state.online_activity = net::load_mod_activity();
+                cx.notify();
+            });
+        })
+        .detach();
+
         // 和 r2modman 一样在后台预热整站包索引；安装时就不用逐个依赖联网查详情。
         cx.background_executor()
             .spawn(async { thunderstore::refresh_package_index_if_stale() })
@@ -1058,7 +1073,15 @@ impl AppRoot {
 
         let task = cx
             .background_executor()
-            .spawn(async move { net::fetch_modlinks_if_changed() });
+            .spawn(async move {
+                let result = net::fetch_modlinks_if_changed();
+                let mods = match &result {
+                    Ok(net::ModlinksFetch::Updated { mods, .. }) => mods.clone(),
+                    _ => net::load_cached_modlinks().unwrap_or_default(),
+                };
+                net::refresh_upstream_activity(&mods);
+                result
+            });
 
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -1067,6 +1090,9 @@ impl AppRoot {
                 match result {
                     Ok(net::ModlinksFetch::Updated { xml, translations, host, mods }) => {
                         net::save_cached_modlinks(&xml, Some(&translations));
+                        // 刚写下的「首次出现 / 版本变化」时间要立刻参与排序，
+                        // 否则新增或刚更新的 Mod 要等下次启动才会排到前面。
+                        this.state.online_activity = net::load_mod_activity();
                         this.state.log_success(format!(
                             "已从 {host} 获取 {} 个 Mod",
                             mods.len()
@@ -5029,6 +5055,35 @@ mod tests {
         for id in ["btn-copy-log", "btn-clear-log", "btn-log-toggle"] {
             assert!(dock.contains(id), "日志按钮 id 不能丢: {id}");
         }
+    }
+
+    #[test]
+    fn fetch_online_refreshes_recent_activity() {
+        let src = include_str!("app.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = src
+            .find("pub fn fetch_online(")
+            .expect("应有在线目录拉取");
+        let end = start + src[start..]
+            .find("pub fn prefetch_online_sizes(")
+            .expect("应能定位到后续函数");
+        let block = &src[start..end];
+        assert!(block.contains("net::save_cached_modlinks(&xml, Some(&translations));"));
+        assert!(block.contains("net::refresh_upstream_activity(&mods)"));
+        assert!(block.contains("this.state.online_activity = net::load_mod_activity();"));
+    }
+
+    #[test]
+    fn boot_refreshes_upstream_activity_from_cache() {
+        let src = include_str!("app.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = src.find("pub fn boot(").expect("应有启动流程");
+        let end = start + src[start..]
+            .find("pub fn switch_game(")
+            .expect("应能定位到后续函数");
+        let block = &src[start..end];
+        assert!(block.contains("net::refresh_upstream_activity(&cached_mods)"));
+        assert!(block.contains("this.state.online_activity = net::load_mod_activity()"));
     }
 
     #[test]
