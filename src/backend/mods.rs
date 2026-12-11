@@ -17,36 +17,46 @@ use crate::backend::fsutil;
 use crate::backend::paths::{disabled_dir, metadata_file, mods_dir};
 use crate::backend::{Msg, Reporter};
 
+/// 本地 Mod 的来源：只有软件从在线目录一键安装才会写元数据，其余都算手动安装。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModSource {
+    OneClick,
+    Manual,
+}
+
 #[derive(Clone, Debug)]
 pub struct LocalMod {
     pub name: String,
     pub enabled: bool,
-    /// true = 一个目录，false = 散装的单个 dll
+    /// 新规则下每个 Mod 都必须是一个子文件夹，这里恒为 true。
     pub is_dir: bool,
     pub version: String,
+    pub source: ModSource,
 }
 
 /// 本地模组列表的只读指纹快照：只保留界面会展示的字段，供实时刷新比较使用。
-pub fn local_snapshot(game_path: &str) -> Vec<(String, bool, String)> {
+pub fn local_snapshot(game_path: &str) -> Vec<(String, bool, String, ModSource)> {
     scan(game_path)
         .into_iter()
-        .map(|mod_| (mod_.name, mod_.enabled, mod_.version))
+        .map(|mod_| (mod_.name, mod_.enabled, mod_.version, mod_.source))
         .collect()
 }
 
-/// 扫描 Mods 与 Mods/Disabled。已启用的排在前面，同组按名称排序。
+/// 扫描 Mods 与 Mods/Disabled。
+/// 只有 `<base>/<Mod名>/*.dll` 才算一个 Mod：根目录下的 dll 和更深层的 dll 都不生效。
 pub fn scan(game_path: &str) -> Vec<LocalMod> {
     if game_path.trim().is_empty() {
         return Vec::new();
     }
     let root = Path::new(game_path);
     let mut mods = Vec::new();
-    collect(&mods_dir(root), true, &["disabled"], &mut mods);
-    collect(&disabled_dir(root), false, &[], &mut mods);
+    collect(&mods_dir(root), true, &mut mods);
+    collect(&disabled_dir(root), false, &mut mods);
 
     let versions = read_metadata(root);
     for entry in &mut mods {
         entry.version = lookup_version(&versions, &entry.name);
+        entry.source = lookup_source(&versions, &entry.name);
     }
 
     mods.sort_by(|a, b| {
@@ -57,33 +67,42 @@ pub fn scan(game_path: &str) -> Vec<LocalMod> {
     mods
 }
 
-fn collect(dir: &Path, enabled: bool, skip: &[&str], out: &mut Vec<LocalMod>) {
+fn collect(dir: &Path, enabled: bool, out: &mut Vec<LocalMod>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') {
+        if name.starts_with('.') || name.eq_ignore_ascii_case("disabled") {
             continue;
         }
-        // Mods/Disabled 是存放停用 Mod 的子目录，本身不是 Mod
-        if skip.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
+        let path = entry.path();
+        if !path.is_dir() || !has_direct_dll(&path) {
             continue;
         }
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        if kind.is_dir() {
-            out.push(LocalMod { name, enabled, is_dir: true, version: String::new() });
-        } else if name.to_lowercase().ends_with(".dll") {
-            out.push(LocalMod {
-                name: name[..name.len() - 4].to_string(),
-                enabled,
-                is_dir: false,
-                version: String::new(),
-            });
-        }
+        out.push(LocalMod {
+            name,
+            enabled,
+            is_dir: true,
+            version: String::new(),
+            source: ModSource::Manual,
+        });
     }
+}
+
+fn has_direct_dll(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        path.is_file()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(|ext| ext.eq_ignore_ascii_case("dll"))
+                .unwrap_or(false)
+    })
 }
 
 fn read_metadata(root: &Path) -> serde_json::Map<String, Value> {
@@ -112,6 +131,17 @@ fn lookup_version(metadata: &serde_json::Map<String, Value>, name: &str) -> Stri
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .unwrap_or_default()
+}
+
+fn lookup_source(metadata: &serde_json::Map<String, Value>, name: &str) -> ModSource {
+    let key = normalize_key(name);
+    if metadata.contains_key(name)
+        || metadata.keys().any(|existing| normalize_key(existing) == key)
+    {
+        ModSource::OneClick
+    } else {
+        ModSource::Manual
+    }
 }
 
 fn normalize_key(text: &str) -> String {
@@ -475,4 +505,92 @@ pub fn find_readme(game_path: &str, name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "km-hk-mods-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn scan_only_accepts_dll_directly_inside_mod_folder() {
+        let root = temp_root("layers");
+        let mods = mods_dir(&root);
+        let disabled = disabled_dir(&root);
+        std::fs::create_dir_all(mods.join("Good")).unwrap();
+        std::fs::write(mods.join("Good").join("main.dll"), b"dll").unwrap();
+        std::fs::write(mods.join("RootLevel.dll"), b"dll").unwrap();
+        std::fs::create_dir_all(mods.join("Deep").join("nested")).unwrap();
+        std::fs::write(mods.join("Deep").join("nested").join("deep.dll"), b"dll").unwrap();
+        std::fs::create_dir_all(mods.join("NoDll")).unwrap();
+        std::fs::write(mods.join("NoDll").join("readme.txt"), b"txt").unwrap();
+        std::fs::create_dir_all(disabled.join("Old")).unwrap();
+        std::fs::write(disabled.join("Old").join("old.dll"), b"dll").unwrap();
+
+        let list = scan(root.to_str().unwrap());
+        let actual: Vec<(&str, bool)> = list
+            .iter()
+            .map(|mod_| (mod_.name.as_str(), mod_.enabled))
+            .collect();
+        assert_eq!(actual, vec![("Good", true), ("Old", false)]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_marks_one_click_only_for_recorded_mods() {
+        let root = temp_root("source");
+        let mods = mods_dir(&root);
+        std::fs::create_dir_all(mods.join("Online")).unwrap();
+        std::fs::write(mods.join("Online").join("online.dll"), b"dll").unwrap();
+        std::fs::create_dir_all(mods.join("Manual")).unwrap();
+        std::fs::write(mods.join("Manual").join("manual.dll"), b"dll").unwrap();
+        std::fs::write(
+            metadata_file(&root),
+            r#"{"Online":{"version":"2.0.0","package_sha256":"ABC"}}"#,
+        )
+        .unwrap();
+
+        let list = scan(root.to_str().unwrap());
+        let online = list.iter().find(|mod_| mod_.name == "Online").unwrap();
+        assert_eq!(online.source, ModSource::OneClick);
+        assert_eq!(online.version, "2.0.0");
+        let manual = list.iter().find(|mod_| mod_.name == "Manual").unwrap();
+        assert_eq!(manual.source, ModSource::Manual);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manual_file_install_does_not_write_one_click_metadata() {
+        let src = include_str!("mods.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = code.find("pub fn install_files(").unwrap();
+        let end = start + code[start..]
+            .find("/// Mod 的落地位置")
+            .unwrap_or(code.len() - start);
+        assert!(!code[start..end].contains("record_install"));
+    }
+
+    #[test]
+    fn local_rows_show_both_install_sources() {
+        let src = include_str!("../pages/local.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(code.contains("common::source_badge("));
+
+        let common = include_str!("../pages/local_common.rs");
+        let common = common.split("#[cfg(test)]").next().unwrap_or(common);
+        assert!(common.contains("\"一键安装\""));
+        assert!(common.contains("\"手动安装\""));
+    }
 }

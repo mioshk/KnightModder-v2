@@ -449,7 +449,7 @@ impl SilkState {
                 urls.push(url.to_string());
             }
         };
-        for m in self.filtered() {
+        for m in self.filtered().into_iter().take(limit) {
             push(&m.icon_url);
         }
         for m in self.mods.iter().take(limit) {
@@ -1470,6 +1470,16 @@ impl AppState {
         }
         self.set_dialog(id, title, body, false, None, DialogAction::ShowQr(url.into()));
     }
+
+    /// 启动静默检查发现新版本时直接打开更新窗口；无版本不调用。
+    pub fn show_update_available(&mut self, body: impl Into<String>, url: Option<String>) {
+        let id = self.next_dialog_id();
+        let action = url
+            .filter(|url| !url.trim().is_empty())
+            .map(DialogAction::ShowQr)
+            .unwrap_or(DialogAction::Dismiss);
+        self.set_dialog(id, "发现新版本", body, false, None, action);
+    }
 }
 
 /// 名字比较键：忽略大小写、空格、连字符、下划线，中文原样保留。
@@ -1851,6 +1861,27 @@ mod tests {
     }
 
     #[test]
+    fn startup_update_window_opens_only_with_available_version() {
+        let mut state = AppState::load();
+        state.dialog = None;
+        state.show_update_available(
+            "新版本 v9.9.9",
+            Some("https://example.com/KnightModder.exe".into()),
+        );
+        let dialog = state.dialog.as_ref().unwrap();
+        assert_eq!(dialog.title, "发现新版本");
+        assert_eq!(dialog.body, "新版本 v9.9.9");
+        assert!(matches!(dialog.action, DialogAction::ShowQr(ref url) if url.contains("example.com")));
+
+        state.dialog = None;
+        state.show_update_available("新版本 v9.9.9", None);
+        assert!(matches!(
+            state.dialog.as_ref().unwrap().action,
+            DialogAction::Dismiss
+        ));
+    }
+
+    #[test]
     fn cancelled_update_check_does_not_reopen_dialog() {
         let mut state = AppState::load();
         let id = state.begin_update_check();
@@ -1913,6 +1944,26 @@ mod tests {
             })
             .collect();
         assert_eq!(state.icon_urls(usize::MAX).len(), 200);
+    }
+
+    #[test]
+    fn silk_icon_urls_respects_prefetch_limit() {
+        let mut state = SilkState::default();
+        state.mods = (0..200)
+            .map(|i| {
+                silk_test_mod(&format!("Mod{i:03}"), |m| {
+                    m.icon_url = format!("https://cdn/{i}.png");
+                })
+            })
+            .collect();
+
+        let urls = state.icon_urls(8);
+        assert!(
+            urls.len() <= 16,
+            "限量预取不能把整张列表的封面都排进队列"
+        );
+        assert_eq!(urls.first().map(String::as_str), Some("https://cdn/0.png"));
+        assert!(!urls.iter().any(|u| u == "https://cdn/199.png"));
     }
 
     fn silk_test_mod(name: &str, overrides: impl FnOnce(&mut ThunderMod)) -> ThunderMod {
@@ -2107,12 +2158,14 @@ mod tests {
                 enabled: true,
                 is_dir: true,
                 version: "1.0.0".into(),
+                source: crate::backend::mods::ModSource::Manual,
             },
             LocalMod {
                 name: "Beta".into(),
                 enabled: false,
                 is_dir: true,
                 version: "2.0.0".into(),
+                source: crate::backend::mods::ModSource::OneClick,
             },
         ];
         state.local_query.clear();
@@ -2147,7 +2200,9 @@ mod tests {
             "km-hollow-init-selection-{}-{nanos}",
             std::process::id()
         ));
-        std::fs::create_dir_all(root.join("hollow_knight_Data/Managed/Mods/Alpha")).unwrap();
+        let mod_dir = root.join("hollow_knight_Data/Managed/Mods/Alpha");
+        std::fs::create_dir_all(&mod_dir).unwrap();
+        std::fs::write(mod_dir.join("Alpha.dll"), b"dll").unwrap();
 
         let mut state = AppState::load();
         state.game_path = root.to_string_lossy().into_owned();

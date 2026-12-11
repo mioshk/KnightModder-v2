@@ -345,8 +345,8 @@ fn agent_with_proxy(timeout: Duration) -> ureq::Agent {
     agent_with(agent_builder(timeout), "https://github.com/")
 }
 
-/// 判断一个域名是否属于“国内加速”类。
-/// 元数据请求仍优先直连；大文件下载只用这个结果决定先试哪条路，另一条路照样会试。
+/// 判断下载时是否应该直连优先。
+/// 国内镜像与实测直连稳定的 Thunderstore 域名都先直连；另一条路仍然保留兜底。
 fn bypass_system_proxy(url: &str) -> bool {
     const DIRECT_HOSTS: &[&str] = &[
         "v4.gh-proxy.org",
@@ -361,6 +361,8 @@ fn bypass_system_proxy(url: &str) -> bool {
         "fastly.jsdelivr.net",
         "gcore.jsdelivr.net",
         "cdn.jsdelivr.net",
+        "thunderstore.io",
+        "ccdn.thunderstore.io",
     ];
     let host = host_of(url).to_ascii_lowercase();
     DIRECT_HOSTS.contains(&host.as_str())
@@ -1045,6 +1047,15 @@ fn cached_modlinks_usable(xml: Option<&str>, translations: Option<&str>) -> bool
 /// 2. 翻译表并行竞速拉取，失败时退回本地缓存，不丢已显示的中文；
 /// 3. 任一方有变化都重新解析合并，解析成功再交给调用方写缓存。
 pub fn fetch_modlinks_if_changed() -> Result<ModlinksFetch, String> {
+    fetch_modlinks_inner(false)
+}
+
+/// 用户显式点「刷新数据」：忽略旧 ETag，避免代理 304 把缓存锁在旧版本。
+pub fn fetch_modlinks_forced() -> Result<ModlinksFetch, String> {
+    fetch_modlinks_inner(true)
+}
+
+fn fetch_modlinks_inner(force: bool) -> Result<ModlinksFetch, String> {
     let cached_xml = std::fs::read_to_string(modlinks_cache_path()).ok();
     let cached_sha = cached_xml.as_deref().map(|s| sha256_hex(s.as_bytes()));
     let cached_translations = std::fs::read_to_string(translations_cache_path())
@@ -1065,7 +1076,12 @@ pub fn fetch_modlinks_if_changed() -> Result<ModlinksFetch, String> {
             .and_then(|s| s.split('/').next())
             .unwrap_or(&url)
             .to_string();
-        match fetch_bytes_conditional(&url, etags.get(&url).map(String::as_str)) {
+        let etag = if force {
+            None
+        } else {
+            etags.get(&url).map(String::as_str)
+        };
+        match fetch_bytes_conditional(&url, etag) {
             Ok(ConditionalFetch::NotModified) => {
                 if cached_modlinks_usable(cached_xml.as_deref(), cached_translations.as_deref()) {
                     xml_host = Some(host);
@@ -1239,11 +1255,24 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// 旧版本把「首次看到」误写成「版本变化」，导致所有 Mod 的 latest() 都变成同一时刻，
+/// 「按最新更新」于是退化成按名字排。读盘时把这种同秒种子数据清掉。
+fn sanitize_activity(entry: &mut ModActivity) {
+    if entry.version_changed == entry.first_seen {
+        entry.version_changed = 0;
+    }
+}
+
 pub fn load_mod_activity() -> HashMap<String, ModActivity> {
     let Ok(text) = std::fs::read_to_string(modlinks_activity_path()) else {
         return HashMap::new();
     };
-    serde_json::from_str(&text).unwrap_or_default()
+    let mut activity: HashMap<String, ModActivity> =
+        serde_json::from_str(&text).unwrap_or_default();
+    for entry in activity.values_mut() {
+        sanitize_activity(entry);
+    }
+    activity
 }
 
 pub fn save_mod_activity(mods: &[OnlineMod]) {
@@ -1254,7 +1283,7 @@ pub fn save_mod_activity(mods: &[OnlineMod]) {
         present.insert(m.name.clone());
         let entry = activity.entry(m.name.clone()).or_insert(ModActivity {
             first_seen: now,
-            version_changed: now,
+            version_changed: 0,
             version: m.version.clone(),
             upstream_updated: 0,
         });
@@ -1784,6 +1813,33 @@ mod tests {
     }
 
     #[test]
+    fn legacy_activity_seed_does_not_mask_upstream_update_time() {
+        let mut legacy = ModActivity {
+            first_seen: 1000,
+            version_changed: 1000,
+            version: "1".into(),
+            upstream_updated: 100,
+        };
+        sanitize_activity(&mut legacy);
+        assert_eq!(legacy.latest(), 100);
+
+        let mut fresh = ModActivity {
+            first_seen: 1000,
+            version_changed: 0,
+            version: "1".into(),
+            upstream_updated: 0,
+        };
+        sanitize_activity(&mut fresh);
+        assert_eq!(fresh.latest(), 1000);
+
+        let src = include_str!("net.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(code.contains("pub fn fetch_modlinks_forced()"));
+        assert!(code.contains("let etag = if force {"));
+        assert!(code.contains("version_changed: 0,"));
+    }
+
+    #[test]
     fn parses_github_commit_timestamp() {
         assert_eq!(
             parse_iso8601_secs("2026-12-08T11:36:51Z"),
@@ -1995,6 +2051,27 @@ mod tests {
         ] {
             assert!(bypass_system_proxy(url), "should bypass: {url}");
         }
+    }
+
+    #[test]
+    fn thunderstore_download_prefers_direct_route() {
+        for url in [
+            "https://thunderstore.io/package/download/ebkr/r2modman/3.2.21/",
+            "https://ccdn.thunderstore.io/live/repository/packages/ebkr-r2modman-3.2.21.zip",
+        ] {
+            assert!(bypass_system_proxy(url), "should prefer direct: {url}");
+        }
+        let targets = download_targets(
+            "https://ccdn.thunderstore.io/live/repository/packages/ebkr-r2modman-3.2.21.zip",
+            true,
+        );
+        assert!(matches!(
+            targets.first().map(|target| target.route),
+            Some(DownloadRoute::Direct)
+        ));
+        assert!(targets
+            .iter()
+            .any(|target| matches!(target.route, DownloadRoute::SystemProxy)));
     }
 
     #[test]

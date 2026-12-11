@@ -29,7 +29,7 @@ use crate::text_field::TextField;
 use crate::theme::*;
 use crate::widgets::*;
 
-pub const APP_VERSION: &str = "2.1.2";
+pub const APP_VERSION: &str = "2.1.3";
 
 /// 暂时隐藏所有夸克登录入口；以后需要恢复时改成 `true` 即可，登录实现保持原样。
 const QUARK_LOGIN_UI_ENABLED: bool = false;
@@ -38,7 +38,7 @@ const LOCAL_WATCH_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LocalWatchSnapshot {
-    hollow: Vec<(String, bool, String)>,
+    hollow: Vec<(String, bool, String, mods::ModSource)>,
     silk: Vec<(String, String, String, bool)>,
 }
 
@@ -156,6 +156,8 @@ pub struct AppRoot {
     pub silk_pending_update: Vec<String>,
     /// 「开始Mod版游戏」触发的 API 安装：装完后自动启动游戏。
     pub launch_after_api: bool,
+    /// 启动时只静默检查一次软件更新：有更新才打开更新窗口。
+    pub startup_update_checked: bool,
     /// 丝之歌三处滚动位置：在线列表 / 右侧详情 / 本地列表，选中后不跳位
     pub silk_scroll: ScrollHandle,
     pub silk_scroll_bounds: ScrollHandle,
@@ -268,6 +270,7 @@ impl AppRoot {
             silk_detail_seq: 0,
             silk_pending_update: Vec::new(),
             launch_after_api: false,
+            startup_update_checked: false,
             silk_scroll: ScrollHandle::default(),
             silk_scroll_bounds: ScrollHandle::default(),
             silk_detail_scroll: ScrollHandle::default(),
@@ -310,7 +313,9 @@ impl AppRoot {
     pub fn boot(&mut self, cx: &mut Context<Self>) {
         // 清掉上次异常退出留下的登录用浏览器配置（正常关闭会自己删）
         cx.background_executor()
-            .spawn(async { quark_login::clean_profiles() })
+            .spawn(async {
+                quark_login::clean_profiles();
+            })
             .detach();
 
         // 有缓存目录时不会自动走 fetch_online，但排序仍要按上游提交时间，
@@ -330,22 +335,24 @@ impl AppRoot {
 
         // 和 r2modman 一样在后台预热整站包索引；安装时就不用逐个依赖联网查详情。
         cx.background_executor()
-            .spawn(async { thunderstore::refresh_package_index_if_stale() })
+            .spawn(async {
+                thunderstore::refresh_package_index_if_stale();
+            })
             .detach();
 
         // 先刷新云端引用清单，再拉在线目录；失败时用缓存/默认值继续。
         let refs_task = cx
             .background_executor()
-            .spawn(async { refs::refresh() });
+            .spawn(async move { refs::refresh() });
         cx.spawn(async move |this, cx| {
             let result = refs_task.await;
             let _ = this.update(cx, |this, cx| {
                 if let Err(e) = result {
                     this.state.log_warning(format!("引用清单刷新失败，使用本地缓存：{e}"));
                 }
-                if this.state.online.mods.is_empty() && !this.state.online.loading {
-                    this.fetch_online(cx);
-                }
+                // 启动时始终静默核对一次在线目录；旧 ETag 的 304 会把缓存锁在旧版本，
+                // 所以这里也走强制拉取，不用条件请求。
+                this.refresh_online(cx);
                 cx.notify();
             });
         })
@@ -374,6 +381,11 @@ impl AppRoot {
         self.start_local_watcher(cx);
         // 目录检测在后台预热，用户点「自动检测」时直接读缓存。
         self.start_detection(None, cx);
+        // 启动时只静默检查一次软件更新：有更新直接打开更新窗口，无更新不打扰。
+        if !self.startup_update_checked {
+            self.startup_update_checked = true;
+            self.check_update_silent(cx);
+        }
     }
 
     /// 后台只读轮询两款游戏的本地模组目录：外部资源管理器增删 Mod 后自动刷新。
@@ -509,7 +521,7 @@ impl AppRoot {
         }
         self.silk_startup_check_done = true;
         // 缓存列表已经可见，先把它自带的图标加载出来，不要等点击或联网刷新。
-        self.load_silk_images(cx);
+        self.load_silk_images(32, cx);
         // 详情也不等点击：第一项先用本地缓存显示，再后台拉 README / 依赖。
         self.ensure_silk_detail(cx);
 
@@ -845,7 +857,8 @@ impl AppRoot {
         std::thread::Builder::new()
             .name("km-dir-detect".into())
             .spawn(move || {
-                let _ = tx.send(steam::detect_all_once());
+                let found = steam::detect_all_once();
+                let _ = tx.send(found);
             })
             .ok();
         let task = cx.background_executor().spawn(async move { rx.recv() });
@@ -1062,8 +1075,17 @@ impl AppRoot {
         }
     }
 
-    /// 后台拉取在线目录。
+    /// 后台拉取在线目录：启动时用 ETag 条件请求，缓存没变就不重下整份 XML。
     pub fn fetch_online(&mut self, cx: &mut Context<Self>) {
+        self.fetch_online_inner(false, cx);
+    }
+
+    /// 用户显式“刷新数据”：忽略旧 ETag，强制重新拉取目录。
+    pub fn refresh_online(&mut self, cx: &mut Context<Self>) {
+        self.fetch_online_inner(true, cx);
+    }
+
+    fn fetch_online_inner(&mut self, force: bool, cx: &mut Context<Self>) {
         if self.state.online.loading {
             return;
         }
@@ -1074,7 +1096,11 @@ impl AppRoot {
         let task = cx
             .background_executor()
             .spawn(async move {
-                let result = net::fetch_modlinks_if_changed();
+                let result = if force {
+                    net::fetch_modlinks_forced()
+                } else {
+                    net::fetch_modlinks_if_changed()
+                };
                 let mods = match &result {
                     Ok(net::ModlinksFetch::Updated { mods, .. }) => mods.clone(),
                     _ => net::load_cached_modlinks().unwrap_or_default(),
@@ -1300,7 +1326,7 @@ impl AppRoot {
                             this.state.silk.detail_loading = false;
                         }
                         this.ensure_silk_detail(cx);
-                        this.load_silk_images(cx);
+                        this.load_silk_images(32, cx);
                     }
                     Err(e) => {
                         // 后台刷新失败时静默保留缓存；显式刷新才报错。
@@ -1460,7 +1486,7 @@ impl AppRoot {
                 match result {
                     Ok(detail) => {
                         this.state.silk.detail = Some(detail);
-                        this.load_silk_images(cx);
+                        this.load_silk_images(32, cx);
                         this.maybe_auto_translate_silk_detail(&selected_key, cx);
                     }
                     Err(e) => {
@@ -1583,15 +1609,26 @@ impl AppRoot {
     }
 
     /// 图标缓存：渲染时只读缓存，下载在后台做。
-    /// 按当前可见顺序预取全部封面，逐张解码、落盘并刷新界面：
-    /// 无需点击，重启后也能立刻从磁盘缓存里显示已看过的封面。
-    pub fn load_silk_images(&mut self, cx: &mut Context<Self>) {
-        let mut urls = self.state.silk.icon_urls(usize::MAX);
+    /// 启动/列表刷新时只预取前一批封面；滚动到下面的行再按需加载。
+    pub fn load_silk_images(&mut self, limit: usize, cx: &mut Context<Self>) {
+        let mut urls = self.state.silk.icon_urls(limit);
         if let Some(detail) = &self.state.silk.detail {
             if !detail.icon_url.is_empty() {
                 urls.insert(0, detail.icon_url.clone());
             }
         }
+        self.load_silk_icon_urls(urls, cx);
+    }
+
+    /// 列表行/详情进入界面时按需取一张封面；已缓存或正在加载就跳过。
+    pub fn request_silk_image(&mut self, url: &str, cx: &mut Context<Self>) {
+        if url.trim().is_empty() {
+            return;
+        }
+        self.load_silk_icon_urls(vec![url.to_string()], cx);
+    }
+
+    fn load_silk_icon_urls(&mut self, mut urls: Vec<String>, cx: &mut Context<Self>) {
         {
             let cache = self.silk_images.lock().unwrap_or_else(|e| e.into_inner());
             let mut inflight = self.silk_images_inflight.lock().unwrap_or_else(|e| e.into_inner());
@@ -1601,12 +1638,14 @@ impl AppRoot {
             return;
         }
 
-        // 8 个线程并行取图标：先读磁盘缓存，未命中才联网，并立刻写回缓存。
+        // 最多 8 个线程并行取图标：先读磁盘缓存，未命中才联网，并立刻写回缓存。
+        // 单张按需加载只起 1 个线程，避免渲染时触发线程风暴。
         // 用 VecDeque::pop_front 保证界面上方（当前排序靠前）的封面先加载。
+        let workers = 8.min(urls.len());
         let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(urls)));
         let (tx, rx) = mpsc::channel();
-        let mut handles = Vec::new();
-        for _ in 0..8 {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
             let queue = queue.clone();
             let tx = tx.clone();
             handles.push(std::thread::spawn(move || loop {
@@ -1624,33 +1663,42 @@ impl AppRoot {
                         Some(bytes)
                     });
                 let result = bytes.and_then(|bytes| {
-                    image_format_of(&bytes).map(|format| (format, bytes))
+                    image_format_of(&bytes)
+                        .map(|format| Arc::new(gpui::Image::from_bytes(format, bytes)))
                 });
                 let _ = tx.send((url, result));
             }));
         }
         drop(tx);
 
-        // 每收到一张就更新内存缓存并通知重绘，不再等整批下载完才显示。
+        // 后台线程解码，UI 只按批写缓存并通知一次，避免每张图都触发全页重绘。
         let rx = Arc::new(Mutex::new(rx));
         cx.spawn(async move |this, cx| {
             loop {
-                let rx = rx.clone();
+                let rx_for_wait = rx.clone();
                 let pending = cx.background_executor().spawn(async move {
-                    let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                    let guard = rx_for_wait.lock().unwrap_or_else(|e| e.into_inner());
                     guard.recv().ok()
                 });
-                let Some((url, result)) = pending.await else { break };
+                let Some(first) = pending.await else { break };
+                let mut batch = vec![first];
+                batch.extend(rx.lock().unwrap_or_else(|e| e.into_inner()).try_iter());
                 let _ = this.update(cx, |this, cx| {
-                    this.silk_images_inflight
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&url);
-                    if let Some((format, bytes)) = result {
-                        this.silk_images
+                    let mut changed = false;
+                    for (url, image) in batch {
+                        this.silk_images_inflight
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .insert(url, Arc::new(gpui::Image::from_bytes(format, bytes)));
+                            .remove(&url);
+                        if let Some(image) = image {
+                            this.silk_images
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(url, image);
+                            changed = true;
+                        }
+                    }
+                    if changed {
                         cx.notify();
                     }
                 });
@@ -2252,6 +2300,64 @@ impl AppRoot {
                 cx.notify();
             })
             .ok();
+        })
+        .detach();
+    }
+
+    /// 启动静默检查的弹窗内容：没有新版本时返回 None，完全不打扰用户。
+    fn startup_update_payload(
+        info: &net::UpdateInfo,
+        current: &str,
+    ) -> Option<(String, Option<String>)> {
+        if !crate::state::version_gt(&info.version, current) {
+            return None;
+        }
+        let body = format!(
+            "KnightModder v2 新版本：v{}\n当前构建：v{current}\n\n{}",
+            info.version, info.changelog
+        );
+        let has_download = !info.link.trim().is_empty();
+        let link = if has_download {
+            info.link.clone()
+        } else {
+            info.release_page.clone()
+        };
+        let proxied = if link.trim().is_empty() {
+            None
+        } else if has_download {
+            Some(
+                crate::backend::net::proxy_candidates(&link)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| link.clone()),
+            )
+        } else {
+            Some(crate::backend::launch::browser_url(&link))
+        };
+        Some((body, proxied))
+    }
+
+    /// 启动时静默检查更新：只有确实发现新版本才打开更新窗口，无更新/失败都不弹窗。
+    fn check_update_silent(&mut self, cx: &mut Context<Self>) {
+        let task = cx
+            .background_executor()
+            .spawn(async move { net::check_update() });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let Ok(info) = result else {
+                    return;
+                };
+                let Some((body, proxied)) = Self::startup_update_payload(&info, APP_VERSION) else {
+                    return;
+                };
+                this.state.log_info(format!(
+                    "KnightModder v2 新版本 v{}（当前构建 v{APP_VERSION}）",
+                    info.version
+                ));
+                this.state.show_update_available(body, proxied);
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -5074,6 +5180,43 @@ mod tests {
     }
 
     #[test]
+    fn online_catalog_checks_on_every_boot_and_manual_refresh_forces_fetch() {
+        let src = include_str!("app.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+
+        let boot_start = code.find("pub fn boot(").expect("应有启动流程");
+        let boot_end = boot_start + code[boot_start..]
+            .find("pub fn switch_game(")
+            .expect("应能定位到后续函数");
+        let boot = &code[boot_start..boot_end];
+        assert!(
+            boot.contains("this.refresh_online(cx);"),
+            "启动时应强制核对在线目录，不能被旧 ETag 的 304 锁住"
+        );
+        assert!(
+            !boot.contains("this.state.online.mods.is_empty()"),
+            "有缓存时也必须重新核对，否则永远看不到新增的第 711 个 Mod"
+        );
+
+        let fetch_start = code
+            .find("pub fn fetch_online(")
+            .expect("应有在线目录拉取");
+        let fetch_end = fetch_start + code[fetch_start..]
+            .find("pub fn prefetch_online_sizes(")
+            .expect("应能定位到后续函数");
+        let fetch = &code[fetch_start..fetch_end];
+        assert!(fetch.contains("net::fetch_modlinks_if_changed()"));
+        assert!(fetch.contains("net::fetch_modlinks_forced()"));
+
+        let page = include_str!("pages/online.rs");
+        let page = page.split("#[cfg(test)]").next().unwrap_or(page);
+        assert!(
+            page.contains("this.refresh_online(cx);"),
+            "刷新数据按钮必须走强制拉取，不能被旧 ETag 的 304 挡住"
+        );
+    }
+
+    #[test]
     fn boot_refreshes_upstream_activity_from_cache() {
         let src = include_str!("app.rs");
         let src = src.split("#[cfg(test)]").next().unwrap_or(src);
@@ -5087,8 +5230,121 @@ mod tests {
     }
 
     #[test]
-    fn app_version_is_2_1_2() {
-        assert_eq!(APP_VERSION, "2.1.2");
+    fn boot_checks_update_once_without_loading_dialog() {
+        let src = include_str!("app.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = src.find("pub fn boot(").expect("应有启动流程");
+        let end = start + src[start..]
+            .find("pub fn switch_game(")
+            .expect("应能定位到后续函数");
+        let boot = &src[start..end];
+        assert!(boot.contains("if !self.startup_update_checked"));
+        assert_eq!(boot.matches("check_update_silent(cx)").count(), 1);
+        assert!(
+            !boot.contains("begin_update_check"),
+            "启动检查不能先摆出“正在检查更新”加载窗"
+        );
+
+        let start = src
+            .find("fn check_update_silent(")
+            .expect("应有启动静默检查");
+        let end = start + src[start..]
+            .find("pub fn open_document(")
+            .expect("应能定位到后续函数");
+        let silent = &src[start..end];
+        assert!(silent.contains("Self::startup_update_payload(&info, APP_VERSION)"));
+        assert!(silent.contains("show_update_available(body, proxied)"));
+        assert!(!silent.contains("begin_update_check"));
+        assert!(!silent.contains("finish_update_check_info"));
+        assert!(!silent.contains("finish_update_check_error"));
+
+        let helper = src
+            .find("fn startup_update_payload(")
+            .expect("应有启动更新弹窗内容生成函数");
+        assert!(src[helper..].contains("version_gt(&info.version, current)"));
+    }
+
+    #[test]
+    fn silk_startup_prefetches_bounded_icons_and_batches_ui_updates() {
+        let src = include_str!("app.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(code.contains("self.load_silk_images(32, cx);"));
+        assert!(!code.contains("debug_startup"));
+        assert!(!code.contains("DEBUG-STARTUP"));
+
+        let start = code
+            .find("pub fn load_silk_images(")
+            .expect("应有丝之歌封面预取");
+        let end = start + code[start..]
+            .find("pub fn update_silk(")
+            .expect("应能定位到后续函数");
+        let block = &code[start..end];
+        assert!(block.contains("self.state.silk.icon_urls(limit)"));
+        assert!(block.contains("inflight.insert(url.clone())"));
+        assert!(block.contains("let workers = 8.min(urls.len());"));
+        assert!(block.contains("std::thread::spawn"));
+        assert!(block.contains("Arc::new(gpui::Image::from_bytes"));
+        assert_eq!(block.matches("cx.notify()").count(), 1);
+        assert!(!block.contains("cx.image_from_bytes"));
+    }
+
+    #[test]
+    fn app_version_is_2_1_3() {
+        assert_eq!(APP_VERSION, "2.1.3");
+    }
+
+    #[test]
+    fn startup_update_payload_opens_dialog_only_for_newer_version() {
+        use crate::backend::net::UpdateInfo;
+
+        let current = "2.1.3";
+        let fake = UpdateInfo {
+            version: "2.1.4".into(),
+            changelog: "修好了下载，界面也更好用了。".into(),
+            link: "https://example.com/KnightModder.exe".into(),
+            release_page: String::new(),
+        };
+        let (body, url) = AppRoot::startup_update_payload(&fake, current)
+            .expect("发现新版本时应生成弹窗内容");
+        assert!(body.contains("v2.1.4"));
+        assert!(body.contains("v2.1.3"));
+        assert!(body.contains("修好了下载"));
+        assert!(url.as_ref().unwrap().contains("example.com"));
+
+        let mut state = crate::state::AppState::load();
+        state.dialog = None;
+        state.show_update_available(body, url);
+        let dialog = state.dialog.as_ref().expect("新版本应自动弹出更新窗口");
+        assert_eq!(dialog.title, "发现新版本");
+        assert!(dialog.body.contains("v2.1.4"));
+        assert!(matches!(
+            dialog.action,
+            crate::state::DialogAction::ShowQr(_)
+        ));
+
+        for older in [current, "2.1.2"] {
+            let stale = UpdateInfo {
+                version: older.into(),
+                changelog: "旧版本不应该弹窗。".into(),
+                link: String::new(),
+                release_page: String::new(),
+            };
+            assert!(AppRoot::startup_update_payload(&stale, current).is_none());
+        }
+    }
+
+    #[test]
+    fn version_json_announces_2_1_3_with_readable_changelog() {
+        let text = include_str!("../version.json");
+        let value: serde_json::Value =
+            serde_json::from_str(text).expect("version.json 必须是合法 JSON");
+        assert_eq!(value.get("version").and_then(|v| v.as_str()), Some("2.1.3"));
+        let changelog = value
+            .get("changelog")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        assert!(changelog.lines().count() >= 6, "更新日志不能只写一两条");
+        assert!(changelog.contains("一键安装") && changelog.contains("手动安装"));
     }
 
     #[test]
@@ -5162,12 +5418,14 @@ mod tests {
                         enabled: true,
                         is_dir: true,
                         version: "1.0.0".into(),
+                        source: crate::backend::mods::ModSource::Manual,
                     },
                     LocalMod {
                         name: "Beta".into(),
                         enabled: false,
                         is_dir: true,
                         version: "2.0.0".into(),
+                        source: crate::backend::mods::ModSource::OneClick,
                     },
                 ];
                 root.state.silk.installed = vec![
@@ -5269,7 +5527,12 @@ mod tests {
     #[test]
     fn local_watch_diff_reports_only_changed_game() {
         let base = LocalWatchSnapshot {
-            hollow: vec![("Alpha".into(), true, "1.0".into())],
+            hollow: vec![(
+                "Alpha".into(),
+                true,
+                "1.0".into(),
+                mods::ModSource::Manual,
+            )],
             silk: vec![("team-Alpha".into(), "Alpha".into(), "1.0".into(), true)],
         };
         assert!(LocalWatchSnapshot::diff(&base, &base).is_empty());

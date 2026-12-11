@@ -57,7 +57,7 @@ impl AppRoot {
         }
 
         // 先算出要显示哪些行，避免边遍历边借 self.state
-        let visible: Vec<(String, String, bool, String, bool)> = self
+        let visible: Vec<(String, String, bool, String, bool, mods::ModSource)> = self
             .state
             .local_filtered()
             .into_iter()
@@ -68,17 +68,18 @@ impl AppRoot {
                     m.enabled,
                     m.version.clone(),
                     m.is_dir,
+                    m.source,
                 )
             })
             .collect();
         // 目录里已拉过时，逐行标出「在线有更新」
         let updates: Vec<Option<String>> = visible
             .iter()
-            .map(|(name, _, _, _, _)| self.state.online_update_for(name))
+            .map(|(name, _, _, _, _, _)| self.state.online_update_for(name))
             .collect();
         let visible_names: Vec<String> = visible
             .iter()
-            .map(|(name, _, _, _, _)| name.clone())
+            .map(|(name, _, _, _, _, _)| name.clone())
             .collect();
 
         let local_scroll = self.local_scroll.clone();
@@ -99,7 +100,7 @@ impl AppRoot {
             );
         }
 
-        for (index, ((name, cn, is_enabled, version, is_dir), update_to)) in
+        for (index, ((name, cn, is_enabled, version, _is_dir, source), update_to)) in
             visible.into_iter().zip(updates).enumerate()
         {
             let is_selected = self
@@ -120,9 +121,7 @@ impl AppRoot {
                     badge(format!("待更新 {text}"), WARNING, WARNING_SOFT).into_any_element(),
                 );
             }
-            if !is_dir {
-                badges.push(badge("DLL", TEXT_MUTED, RAISED).into_any_element());
-            }
+            badges.push(common::source_badge(source));
             let trailing = update_to.clone().map(|_| {
                 let name_for_update = name_for_update.clone();
                 common::row_update_button("update", index).on_click(cx.listener(
@@ -387,11 +386,77 @@ impl AppRoot {
             )
             .child(main);
 
-        // 底栏只在多选批量操作时出现；没有批量按钮时整条栏不渲染，不占位置。
-        let has_selection = self.state.local_selected.len() > 1;
+        // 底栏在选中本地模组时出现：单选放单项操作，多选放批量操作。
+        let selected = self.state.local_selected.clone();
+        let has_selection = !selected.is_empty();
+        let single_name = if selected.len() == 1 {
+            selected.first().cloned()
+        } else {
+            None
+        };
         let mut bottom_bar = common::bottom_bar(pad, compact);
-        if has_selection {
-            let selected = self.state.local_selected.clone();
+        if let Some(name) = single_name {
+            let is_enabled = self
+                .state
+                .local_mods
+                .iter()
+                .find(|m| m.name == name)
+                .map(|m| m.enabled)
+                .unwrap_or(false);
+            let name_for_toggle = name.clone();
+            let name_for_delete = name;
+            bottom_bar = bottom_bar
+                .child(
+                    common::toggle_button(is_enabled, "btn-local-toggle").on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            let path = this.state.game_path.clone();
+                            let enabled_now = this
+                                .state
+                                .local_mods
+                                .iter()
+                                .find(|m| m.name == name_for_toggle)
+                                .map(|m| m.enabled)
+                                .unwrap_or(is_enabled);
+                            let target = !enabled_now;
+                            match mods::set_enabled(&path, &name_for_toggle, target) {
+                                Ok(()) => {
+                                    if enabled_now {
+                                        this.state
+                                            .log_success(format!("已停用：{name_for_toggle}"));
+                                    } else {
+                                        this.state
+                                            .log_success(format!("已启用：{name_for_toggle}"));
+                                    }
+                                    this.state.refresh_mods();
+                                }
+                                Err(e) => this.state.show_error("操作失败", e),
+                            }
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(
+                    common::delete_button("btn-local-remove").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.state.dialog = Some(Dialog {
+                                id: this.state.next_dialog_id(),
+                                title: "删除 Mod".to_string(),
+                                body: format!(
+                                    "确定永久删除「{name_for_delete}」吗？\n\n\
+                                     会从 Mods 与 Mods/Disabled 中一并删除，无法撤销。"
+                                ),
+                                danger: true,
+                                confirm_label: Some("删除".to_string()),
+                                action: DialogAction::DeleteMod(name_for_delete.clone()),
+                                choices: Vec::new(),
+                            });
+                            cx.notify();
+                        },
+                    )),
+                )
+                .child(div().w(px(1.)).h(px(20.)).bg(rgb(BORDER)))
+                .child(common::selected_count(1));
+        } else {
             let for_enable = selected.clone();
             let for_disable = selected.clone();
             let for_delete = selected.clone();
@@ -497,7 +562,6 @@ impl AppRoot {
 
         let name = item.name.clone();
         let cn_name = self.state.local_cn_name(&name);
-        let is_dir = item.is_dir;
         let is_enabled = item.enabled;
         let update_to = self.state.online_update_for(&name);
         let version = crate::state::version_transition(&item.version, update_to.as_deref());
@@ -559,7 +623,7 @@ impl AppRoot {
                             } else {
                                 badge("已停用", TEXT_MUTED, RAISED)
                             })
-                            .when(!is_dir, |d| d.child(badge("DLL", TEXT_MUTED, RAISED))),
+                            .child(common::source_badge(item.source)),
                     ),
             )
             .child(divider())
@@ -638,55 +702,6 @@ impl AppRoot {
                                 cx.notify();
                             }),
                         )
-                    }),
-            )
-            .child(divider())
-            .child(
-                row()
-                    .w_full()
-                    .gap(px(6.))
-                    .child({
-                        let name_for_toggle = name.clone();
-                        common::toggle_button(is_enabled, "btn-local-toggle").on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                let path = this.state.game_path.clone();
-                                match mods::set_enabled(&path, &name_for_toggle, !is_enabled) {
-                                    Ok(()) => {
-                                        if is_enabled {
-                                            this.state
-                                                .log_success(format!("已停用：{name_for_toggle}"));
-                                        } else {
-                                            this.state
-                                                .log_success(format!("已启用：{name_for_toggle}"));
-                                        }
-                                        this.state.refresh_mods();
-                                    }
-                                    Err(e) => this.state.show_error("操作失败", e),
-                                }
-                                cx.notify();
-                            }),
-                        )
-                    })
-                    .child(div().flex_1())
-                    .child({
-                        let name_for_delete = name;
-                        common::delete_button("btn-local-remove").on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                this.state.dialog = Some(Dialog {
-                                    id: this.state.next_dialog_id(),
-                                    title: "删除 Mod".to_string(),
-                                    body: format!(
-                                        "确定永久删除「{name_for_delete}」吗？\n\n\
-                                         会从 Mods 与 Mods/Disabled 中一并删除，无法撤销。"
-                                    ),
-                                    danger: true,
-                                    confirm_label: Some("删除".to_string()),
-                                    action: DialogAction::DeleteMod(name_for_delete.clone()),
-                                    choices: Vec::new(),
-                                });
-                                cx.notify();
-                            },
-                        ))
                     }),
             );
 

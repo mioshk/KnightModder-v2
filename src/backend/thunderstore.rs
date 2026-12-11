@@ -1052,9 +1052,24 @@ struct ThunderDep {
     version_number: String,
 }
 
+/// Thunderstore 包体实际放在 ccdn，不依赖 `thunderstore.io/package/download/...` 的 302 跳转。
+fn thunderstore_cdn_url(file_name: &str) -> Option<String> {
+    let name = file_name.trim();
+    if name.len() <= 4
+        || !name.ends_with(".zip")
+        || name.chars().any(|c| matches!(c, '/' | '\\' | '?' | '#' | ' '))
+    {
+        return None;
+    }
+    Some(format!(
+        "https://ccdn.thunderstore.io/live/repository/packages/{name}"
+    ))
+}
+
 /// 下载到丝之歌专用缓存目录的 `thunderstore/`，带进度；`.part` 写完原子改名。
+/// urls 按顺序尝试：CDN 直链优先，官方跳转入口兜底。
 pub fn download_package(
-    url: &str,
+    urls: &[String],
     file_name: &str,
     progress: &mut dyn FnMut(u64, u64),
     control: &DownloadControl,
@@ -1073,14 +1088,31 @@ pub fn download_package(
         progress(len, len);
         return Ok(target);
     }
-    let bytes = match net::fetch_bytes_with_progress_control(url, progress, control) {
-        Ok(bytes) => bytes,
-        Err(e) if net::is_cancelled(&e) => {
-            let _ = std::fs::remove_file(&part);
-            return Err(e);
+    let mut errors = Vec::new();
+    let mut downloaded = None;
+    for url in urls {
+        if url.trim().is_empty() {
+            continue;
         }
-        Err(e) => return Err(e),
-    };
+        match net::fetch_bytes_with_progress_control(url, progress, control) {
+            Ok(bytes) => {
+                downloaded = Some(bytes);
+                break;
+            }
+            Err(e) if net::is_cancelled(&e) => {
+                let _ = std::fs::remove_file(&part);
+                return Err(e);
+            }
+            Err(e) => errors.push(e),
+        }
+    }
+    let bytes = downloaded.ok_or_else(|| {
+        if errors.is_empty() {
+            "没有可用的下载源".to_string()
+        } else {
+            format!("所有下载源都失败（{}）", errors.join("；"))
+        }
+    })?;
     if bytes.len() < 128 || bytes.starts_with(b"<") {
         return Err("下载到的不是 Mod 压缩包（服务器返回了网页）".to_string());
     }
@@ -1128,7 +1160,139 @@ fn record_still_installed(root: &Path, record: &InstalledRecord) -> bool {
     true
 }
 
-pub fn load_installed(game_root: &str) -> Vec<InstalledRecord> {
+fn record_covers_plugin_dir(record: &InstalledRecord, folder: &str) -> bool {
+    if record.framework || record.folder.starts_with('(') {
+        return false;
+    }
+    if record.folder.eq_ignore_ascii_case(folder) {
+        return true;
+    }
+    let prefix = format!("BepInEx/plugins/{folder}/").to_ascii_lowercase();
+    record.files.iter().any(|file| {
+        file.rel.replace('\\', "/").to_ascii_lowercase().starts_with(&prefix)
+    })
+}
+
+fn record_covers_loose_dll(record: &InstalledRecord, rel: &str) -> bool {
+    let rel = rel.replace('\\', "/").to_ascii_lowercase();
+    record.files.iter().any(|file| {
+        let known = file.rel.replace('\\', "/").to_ascii_lowercase();
+        known == rel
+            || known.strip_suffix(".old") == Some(rel.as_str())
+            || rel.strip_suffix(".old") == Some(known.as_str())
+    })
+}
+
+fn plugin_files_enabled(files: &[PathBuf]) -> bool {
+    let dll_name = |path: &Path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .map(|name| name.to_ascii_lowercase())
+            .unwrap_or_default()
+    };
+    if files.iter().any(|path| dll_name(path).ends_with(".dll")) {
+        return true;
+    }
+    !files.iter().any(|path| dll_name(path).ends_with(".dll.old"))
+}
+
+/// 扫描 `BepInEx/plugins` 本身，把用户手动放进去的 Mod 也纳入本地列表。
+/// 丝之歌与空洞骑士不同：插件可以直接是散装 `*.dll`，不必先套一层文件夹。
+fn scan_plugins(root: &Path, known: &[InstalledRecord]) -> Vec<InstalledRecord> {
+    let plugins = root.join("BepInEx").join("plugins");
+    let Ok(entries) = std::fs::read_dir(&plugins) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    let mut loose: Vec<(String, String, bool)> = Vec::new();
+
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            let files = collect_files_recursive(&path);
+            if files.is_empty() {
+                continue;
+            }
+            if known.iter().any(|record| record_covers_plugin_dir(record, &name)) {
+                continue;
+            }
+            let key = format!("local-dir-{name}");
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            found.push(InstalledRecord {
+                key,
+                name: name.clone(),
+                namespace: "手动安装".to_string(),
+                version: String::new(),
+                folder: name,
+                installed_at: String::new(),
+                framework: false,
+                files: Vec::new(),
+                description: "手动放入 BepInEx/plugins 的 Mod。".to_string(),
+                readme: String::new(),
+                enabled: plugin_files_enabled(&files),
+            });
+            continue;
+        }
+        if !path.is_file() {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        let (stem, enabled) = if lower.ends_with(".dll.old") {
+            (name[..name.len() - 8].to_string(), false)
+        } else if lower.ends_with(".dll") {
+            (name[..name.len() - 4].to_string(), true)
+        } else {
+            continue;
+        };
+        if stem.is_empty() {
+            continue;
+        }
+        let rel = path_to_rel(root, &path)
+            .unwrap_or_else(|| format!("BepInEx/plugins/{name}"));
+        if known.iter().any(|record| record_covers_loose_dll(record, &rel)) {
+            continue;
+        }
+        if let Some(slot) = loose.iter_mut().find(|(existing, _, _)| {
+            existing.eq_ignore_ascii_case(&stem)
+        }) {
+            if enabled {
+                *slot = (stem, rel, true);
+            }
+        } else {
+            loose.push((stem, rel, enabled));
+        }
+    }
+
+    for (stem, rel, enabled) in loose {
+        let key = format!("local-dll-{stem}");
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        found.push(InstalledRecord {
+            key,
+            name: stem,
+            namespace: "手动安装".to_string(),
+            version: String::new(),
+            folder: String::new(),
+            installed_at: String::new(),
+            framework: false,
+            files: vec![InstalledFile { rel, sha256: String::new() }],
+            description: "手动放入 BepInEx/plugins 的 DLL。".to_string(),
+            readme: String::new(),
+            enabled,
+        });
+    }
+    found
+}
+
+fn installed_records(game_root: &str) -> Vec<InstalledRecord> {
     if game_root.trim().is_empty() {
         return Vec::new();
     }
@@ -1143,31 +1307,39 @@ pub fn load_installed(game_root: &str) -> Vec<InstalledRecord> {
         .into_values()
         .filter(|record| record_still_installed(root, record))
         .collect();
-    cleanup_empty_dirs(game_root);
+    let scanned = scan_plugins(root, &list);
+    list.extend(scanned);
     sort_installed_records(&mut list);
     list
 }
 
-/// 只读的已安装快照：给实时刷新判断“外部是否删了 Mod”用。
+pub fn load_installed(game_root: &str) -> Vec<InstalledRecord> {
+    let list = installed_records(game_root);
+    cleanup_empty_dirs(game_root);
+    list
+}
+
+/// 只读的已安装快照：给实时刷新判断“外部是否新增/删除 Mod”用。
 /// 不调用 `cleanup_empty_dirs`，避免后台轮询替用户删掉刚建好还没放文件的空目录。
 pub fn installed_snapshot(game_root: &str) -> Vec<(String, String, String, bool)> {
-    if game_root.trim().is_empty() {
-        return Vec::new();
-    }
-    let root = Path::new(game_root);
-    let new_path = metadata_path(root);
-    let map = if new_path.is_file() {
-        read_records(&new_path)
-    } else {
-        read_records(&legacy_metadata_path(root))
-    };
-    let mut list: Vec<(String, String, String, bool)> = map
-        .into_values()
-        .filter(|record| record_still_installed(root, record))
+    let mut list: Vec<_> = installed_records(game_root)
+        .into_iter()
         .map(|record| (record.key, record.name, record.version, record.enabled))
         .collect();
     list.sort();
     list
+}
+
+/// 安装来源：Thunderstore 在线安装算一键安装；本地文件导入和插件目录扫描都算手动安装。
+pub fn install_source(record: &InstalledRecord) -> crate::backend::mods::ModSource {
+    use crate::backend::mods::ModSource;
+
+    let key = record.key.to_ascii_lowercase();
+    if key.starts_with("local-") || matches!(record.namespace.as_str(), "本地安装" | "手动安装") {
+        ModSource::Manual
+    } else {
+        ModSource::OneClick
+    }
 }
 
 /// 安装时间相同的包必须再按唯一键排序：记录底层是 HashMap，
@@ -1189,6 +1361,72 @@ fn load_records_map(game_root: &Path) -> HashMap<String, InstalledRecord> {
     }
 }
 
+fn local_plugin_targets(root: &Path, key: &str) -> Option<Vec<PathBuf>> {
+    let safe = |name: &str| {
+        !name.is_empty()
+            && name != "."
+            && name != ".."
+            && !name.contains('/')
+            && !name.contains('\\')
+            && !name.contains('\0')
+    };
+    if let Some(folder) = key.strip_prefix("local-dir-") {
+        if !safe(folder) {
+            return None;
+        }
+        let dir = root.join("BepInEx").join("plugins").join(folder);
+        if !dir.is_dir() {
+            return None;
+        }
+        return Some(collect_files_recursive(&dir));
+    }
+    if let Some(stem) = key.strip_prefix("local-dll-") {
+        if !safe(stem) {
+            return None;
+        }
+        let plugins = root.join("BepInEx").join("plugins");
+        let mut paths = Vec::new();
+        let dll = plugins.join(format!("{stem}.dll"));
+        let old = plugins.join(format!("{stem}.dll.old"));
+        if dll.is_file() {
+            paths.push(dll);
+        }
+        if old.is_file() {
+            paths.push(old);
+        }
+        return Some(paths);
+    }
+    None
+}
+
+fn set_local_plugin_enabled(root: &Path, key: &str, enabled: bool) -> Result<(), String> {
+    let paths = local_plugin_targets(root, key)
+        .ok_or_else(|| format!("找不到本地 Mod：{key}"))?;
+    for path in paths {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let disabled = name.to_ascii_lowercase().ends_with(".old");
+        let target = if enabled {
+            if !disabled {
+                continue;
+            }
+            path.with_file_name(&name[..name.len() - 4])
+        } else {
+            if disabled {
+                continue;
+            }
+            path.with_file_name(format!("{name}.old"))
+        };
+        if target.exists() {
+            return Err(format!("目标文件已存在：{}", target.display()));
+        }
+        std::fs::rename(&path, &target)
+            .map_err(|e| format!("重命名 {} 失败：{e}", path.display()))?;
+    }
+    Ok(())
+}
+
 /// BepInEx 5 只加载 `BepInEx/plugins` 下递归找到的 `*.dll`（见 TypeLoader::FindPluginTypes）。
 /// 因此停用一个 Mod 最稳妥的办法和 r2modman 一样：给包内每个文件名加 `.old` 后缀，
 /// 启用时再去掉。文件还在原位置，安装记录、打开文件夹、卸载都不需要改路径规则。
@@ -1198,6 +1436,9 @@ pub fn set_mod_enabled(game_root: &str, key: &str, enabled: bool) -> Result<(), 
     }
     let root = Path::new(game_root);
     let mut map = load_records_map(root);
+    if !map.contains_key(key) {
+        return set_local_plugin_enabled(root, key, enabled);
+    }
     let current = map
         .get(key)
         .ok_or_else(|| format!("安装记录里没有 {key}"))?;
@@ -1983,11 +2224,54 @@ fn remove_record_dirs(root: &Path, record: &InstalledRecord) {
     }
 }
 
+fn remove_local_plugin(root: &Path, key: &str) -> bool {
+    let safe = |name: &str| {
+        !name.is_empty()
+            && name != "."
+            && name != ".."
+            && !name.contains('/')
+            && !name.contains('\\')
+            && !name.contains('\0')
+    };
+    if let Some(folder) = key.strip_prefix("local-dir-") {
+        if !safe(folder) {
+            return false;
+        }
+        let path = root.join("BepInEx").join("plugins").join(folder);
+        if path.exists() {
+            let _ = fsutil::remove_path(&path);
+            return true;
+        }
+        return false;
+    }
+    if let Some(stem) = key.strip_prefix("local-dll-") {
+        if !safe(stem) {
+            return false;
+        }
+        let plugins = root.join("BepInEx").join("plugins");
+        let mut removed = false;
+        for name in [format!("{stem}.dll"), format!("{stem}.dll.old")] {
+            let path = plugins.join(name);
+            if path.is_file() {
+                let _ = std::fs::remove_file(&path);
+                removed = true;
+            }
+        }
+        return removed;
+    }
+    false
+}
+
 pub fn uninstall(game_root: &str, key: &str) -> Result<(), String> {
     if game_root.trim().is_empty() {
         return Err("还没有选择游戏目录".to_string());
     }
     let root = Path::new(game_root);
+    if key.starts_with("local-dir-") || key.starts_with("local-dll-") {
+        remove_local_plugin(root, key);
+        cleanup_empty_dirs(game_root);
+        return Ok(());
+    }
     let list = load_installed(game_root);
     let Some(record) = list.iter().find(|r| r.key.eq_ignore_ascii_case(key)) else {
         return Ok(());
@@ -2248,7 +2532,14 @@ where
             safe_component(&mod_item.name),
             safe_component(&mod_item.version)
         );
-        let package = download_package(&mod_item.download_url, &file_name, progress, control)?;
+        let mut urls = Vec::new();
+        if let Some(cdn) = thunderstore_cdn_url(&file_name) {
+            urls.push(cdn);
+        }
+        if !urls.iter().any(|url| url == &mod_item.download_url) {
+            urls.push(mod_item.download_url.clone());
+        }
+        let package = download_package(&urls, &file_name, progress, control)?;
         report(Msg::info(format!("正在安装 {} 到 BepInEx…", mod_item.name)));
         let record = install_package(&package, game_root, &mod_item)?;
         if mod_item.key().to_ascii_lowercase() == target_key {
@@ -2323,6 +2614,149 @@ mod tests {
             readme: String::new(),
             enabled: true,
         }
+    }
+
+    #[test]
+    fn load_installed_scans_manual_plugins_and_loose_dll() {
+        let root = temp_root("manual-scan");
+        let plugins = root.join("BepInEx").join("plugins");
+        std::fs::create_dir_all(plugins.join("Manual-Mod")).unwrap();
+        std::fs::write(plugins.join("Manual-Mod").join("Main.dll"), b"dll").unwrap();
+        std::fs::write(plugins.join("Loose.dll"), b"dll").unwrap();
+
+        let list = load_installed(root.to_str().unwrap());
+        assert!(list.iter().any(|record| {
+            record.key == "local-dir-Manual-Mod" && record.enabled
+        }));
+        assert!(list.iter().any(|record| {
+            record.key == "local-dll-Loose" && record.enabled
+        }));
+        let snapshot = installed_snapshot(root.to_str().unwrap());
+        assert!(snapshot.iter().any(|(key, _, _, _)| key == "local-dir-Manual-Mod"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_source_matches_hollow_badge_semantics() {
+        use crate::backend::mods::ModSource;
+
+        let one_click = InstalledRecord {
+            key: "team-one-click".into(),
+            namespace: "team".into(),
+            ..Default::default()
+        };
+        assert_eq!(install_source(&one_click), ModSource::OneClick);
+
+        for key in ["local-manual", "local-dir-Manual-Mod", "local-dll-Loose"] {
+            let record = InstalledRecord {
+                key: key.into(),
+                ..Default::default()
+            };
+            assert_eq!(install_source(&record), ModSource::Manual, "{key} 应算手动安装");
+        }
+
+        let legacy_manual = InstalledRecord {
+            key: "some-key".into(),
+            namespace: "本地安装".into(),
+            ..Default::default()
+        };
+        assert_eq!(install_source(&legacy_manual), ModSource::Manual);
+    }
+
+    #[test]
+    fn manual_plugin_dir_disabled_state_follows_old_files() {
+        let root = temp_root("manual-disable");
+        let dir = root.join("BepInEx").join("plugins").join("Manual");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Main.dll.old"), b"dll").unwrap();
+
+        let key = "local-dir-Manual";
+        let disabled = load_installed(root.to_str().unwrap())
+            .into_iter()
+            .find(|record| record.key == key)
+            .unwrap();
+        assert!(!disabled.enabled);
+
+        set_mod_enabled(root.to_str().unwrap(), key, true).unwrap();
+        assert!(dir.join("Main.dll").is_file());
+        let enabled = load_installed(root.to_str().unwrap())
+            .into_iter()
+            .find(|record| record.key == key)
+            .unwrap();
+        assert!(enabled.enabled);
+
+        set_mod_enabled(root.to_str().unwrap(), key, false).unwrap();
+        assert!(dir.join("Main.dll.old").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn loose_dll_can_toggle_and_uninstall() {
+        let root = temp_root("loose-dll");
+        let plugins = root.join("BepInEx").join("plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        std::fs::write(plugins.join("Loose.dll"), b"dll").unwrap();
+        let key = "local-dll-Loose";
+
+        assert!(load_installed(root.to_str().unwrap())
+            .iter()
+            .any(|record| record.key == key && record.enabled));
+        set_mod_enabled(root.to_str().unwrap(), key, false).unwrap();
+        assert!(plugins.join("Loose.dll.old").is_file());
+        assert!(!load_installed(root.to_str().unwrap())
+            .iter()
+            .find(|record| record.key == key)
+            .unwrap()
+            .enabled);
+
+        uninstall(root.to_str().unwrap(), key).unwrap();
+        assert!(!plugins.join("Loose.dll.old").exists());
+        assert!(installed_snapshot(root.to_str().unwrap()).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scanned_plugins_do_not_duplicate_recorded_mods() {
+        let root = temp_root("scan-dedup");
+        let dir = root.join("BepInEx").join("plugins").join("Known");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Known.dll"), b"dll").unwrap();
+        save_installed(
+            &root,
+            &[cfg_record(
+                "team-Known",
+                "Known",
+                "Known",
+                vec![InstalledFile {
+                    rel: "BepInEx/plugins/Known/Known.dll".into(),
+                    sha256: String::new(),
+                }],
+                false,
+            )],
+        )
+        .unwrap();
+
+        let list = load_installed(root.to_str().unwrap());
+        assert_eq!(list.iter().filter(|record| record.key == "team-Known").count(), 1);
+        assert!(!list.iter().any(|record| record.key == "local-dir-Known"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn installed_snapshot_sees_external_plugin_addition_and_removal() {
+        let root = temp_root("snapshot-add");
+        let plugins = root.join("BepInEx").join("plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        assert!(installed_snapshot(root.to_str().unwrap()).is_empty());
+
+        std::fs::write(plugins.join("NewMod.dll"), b"dll").unwrap();
+        assert!(installed_snapshot(root.to_str().unwrap())
+            .iter()
+            .any(|(key, _, _, enabled)| key == "local-dll-NewMod" && *enabled));
+
+        std::fs::remove_file(plugins.join("NewMod.dll")).unwrap();
+        assert!(installed_snapshot(root.to_str().unwrap()).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3098,6 +3532,45 @@ mod tests {
     #[test]
     fn safe_component_strips_slashes() {
         assert_eq!(safe_component("some/name"), "some_name");
+    }
+
+    #[test]
+    fn thunderstore_cdn_url_points_to_actual_package_zip() {
+        assert_eq!(
+            thunderstore_cdn_url("ebkr-r2modman-3.2.21.zip").as_deref(),
+            Some("https://ccdn.thunderstore.io/live/repository/packages/ebkr-r2modman-3.2.21.zip")
+        );
+        assert!(thunderstore_cdn_url("../bad.zip").is_none());
+        assert!(thunderstore_cdn_url("bad").is_none());
+    }
+
+    #[test]
+    fn mod_install_tries_cdn_before_official_download_url() {
+        let src = include_str!("thunderstore.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = code
+            .find("let mut urls = Vec::new();")
+            .expect("安装流程应准备多个下载源");
+        let end = code
+            .find("download_package(&urls, &file_name")
+            .expect("安装流程应把候选源交给下载函数");
+        assert!(start < end);
+        let block = &code[start..end];
+        assert!(block.contains("thunderstore_cdn_url(&file_name)"));
+        assert!(block.contains("urls.push(cdn)"));
+        assert!(block.contains("urls.push(mod_item.download_url.clone())"));
+        assert!(block.find("urls.push(cdn)").unwrap() < block.find("urls.push(mod_item.download_url.clone())").unwrap());
+
+        let download_start = code
+            .find("pub fn download_package(")
+            .expect("应有包体下载函数");
+        let download_end = download_start + code[download_start..]
+            .find("fn metadata_path(")
+            .expect("应能定位到后续函数");
+        let download = &code[download_start..download_end];
+        assert!(download.contains("for url in urls"));
+        assert!(download.contains("net::is_cancelled(&e)"));
+        assert!(download.contains("所有下载源都失败"));
     }
 
     #[test]

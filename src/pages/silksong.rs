@@ -3,14 +3,15 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use gpui::{
-    div, img, prelude::*, px, rgb, AnyElement, Context, Div, FontWeight, Image, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Window,
+    div, img, prelude::*, px, rgb, AnyElement, Context, Div, FontWeight, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Window,
 };
 
 use crate::app::AppRoot;
+use crate::backend::mods::ModSource;
 use crate::backend::thunderstore::{self, ThunderMod};
 use crate::backend::{config, launch};
 use crate::pages::detail::DetailSections;
@@ -19,9 +20,9 @@ use crate::state::{version_transition, DetailTarget, Dialog, DialogAction};
 use crate::theme::*;
 use crate::widgets::*;
 
-/// 批量按钮只在真正多选时出现；单选时仍保留右侧详情里的单项启停/卸载。
-fn batch_controls_visible(selected_count: usize) -> bool {
-    selected_count > 1
+/// 底栏在任意选中项时出现：单选显示单项启停/卸载，多选显示批量操作。
+fn bottom_bar_visible(selected_count: usize) -> bool {
+    selected_count > 0
 }
 
 /// 列表行显示的文本：开启译文时优先取包键对应的 Mod 名与简介译文。
@@ -181,7 +182,17 @@ impl AppRoot {
                 (info.icon_url.clone(), info.description.clone()),
             );
         }
-        let visible: Vec<(String, String, String, String, String, bool, bool, Option<String>)> = self
+        let visible: Vec<(
+            String,
+            String,
+            String,
+            String,
+            String,
+            bool,
+            bool,
+            Option<String>,
+            ModSource,
+        )> = self
             .state
             .silk
             .filtered_installed()
@@ -201,6 +212,7 @@ impl AppRoot {
                     record.framework,
                     record.enabled,
                     update_to,
+                    thunderstore::install_source(record),
                 )
             })
             .collect();
@@ -232,8 +244,10 @@ impl AppRoot {
             None
         };
         let mut row_elements: Vec<AnyElement> = Vec::new();
-        for (index, (key, name, namespace, version, icon_url, framework, enabled, update_to)) in
-            visible.into_iter().enumerate()
+        for (
+            index,
+            (key, name, namespace, version, icon_url, framework, enabled, update_to, source),
+        ) in visible.into_iter().enumerate()
         {
             let active = self
                 .state
@@ -266,10 +280,10 @@ impl AppRoot {
                     pick_id: ("silk-local-pick", id),
                     selected: active,
                     enabled,
-                    leading: Some(silk_image(&icon_url, 40., 40., &self.silk_images)),
+                    leading: Some(silk_image(self, cx, &icon_url, 40., 40., true)),
                     primary: name,
                     secondary,
-                    badges: Vec::new(),
+                    badges: vec![common::source_badge(source)],
                     trailing,
                 },
                 common::LocalRowCallbacks {
@@ -501,14 +515,75 @@ impl AppRoot {
                 })),
             );
 
-        // 底栏只在多选批量操作时出现；没有批量按钮时整条栏不渲染，不占位置。
-        let has_selection = batch_controls_visible(self.state.silk.local_selected.len());
+        // 底栏在选中本地模组时出现：单选放单项操作，多选放批量操作。
+        let selected = self.state.silk.local_selected.clone();
+        let has_selection = bottom_bar_visible(selected.len());
+        let single_key = if selected.len() == 1 {
+            selected.first().cloned()
+        } else {
+            None
+        };
         let mut bottom_bar = common::bottom_bar(pad, compact);
-        if has_selection {
-            let keys = self.state.silk.local_selected.clone();
-            let for_enable = keys.clone();
-            let for_disable = keys.clone();
-            let for_uninstall = keys.clone();
+        if let Some(key) = single_key {
+            let enabled_now = self
+                .state
+                .silk
+                .installed
+                .iter()
+                .find(|r| r.key == key)
+                .map(|r| r.enabled)
+                .unwrap_or(false);
+            let key_for_toggle = key.clone();
+            let key_for_uninstall = key;
+            bottom_bar = bottom_bar
+                .child(
+                    common::toggle_button(enabled_now, "silk-local-toggle").on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            let path = this.state.silksong_game_path.clone();
+                            let enabled = this
+                                .state
+                                .silk
+                                .installed
+                                .iter()
+                                .find(|r| r.key == key_for_toggle)
+                                .map(|r| r.enabled)
+                                .unwrap_or(enabled_now);
+                            let target = !enabled;
+                            match thunderstore::set_mod_enabled(&path, &key_for_toggle, target) {
+                                Ok(()) => {
+                                    if enabled {
+                                        this.state.log_success(format!(
+                                            "已停用：{key_for_toggle}"
+                                        ));
+                                    } else {
+                                        this.state.log_success(format!(
+                                            "已启用：{key_for_toggle}"
+                                        ));
+                                    }
+                                    this.state.silk.mark_installed_enabled(
+                                        &[key_for_toggle.clone()],
+                                        target,
+                                    );
+                                }
+                                Err(e) => this.state.show_error("操作失败", e),
+                            }
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(
+                    common::delete_button("silk-local-uninstall").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.uninstall_silk(key_for_uninstall.clone(), cx);
+                        },
+                    )),
+                )
+                .child(div().w(px(1.)).h(px(20.)).bg(rgb(BORDER)))
+                .child(common::selected_count(1));
+        } else {
+            let for_enable = selected.clone();
+            let for_disable = selected.clone();
+            let for_uninstall = selected.clone();
             bottom_bar = bottom_bar
                 .child(
                     common::batch_enable_button("silk-batch-enable").on_click(
@@ -548,7 +623,7 @@ impl AppRoot {
                     ),
                 )
                 .child(div().w(px(1.)).h(px(20.)).bg(rgb(BORDER)))
-                .child(common::selected_count(keys.len()));
+                .child(common::selected_count(selected.len()));
         }
         div()
             .id("silk-local-page")
@@ -596,13 +671,10 @@ impl AppRoot {
                 (info.icon_url.clone(), info.description.clone()),
             );
         }
-        let key_for_toggle = record.key.clone();
         let key_for_update = record.key.clone();
-        let key_for_uninstall = record.key.clone();
         let update_to = self.state.silk_update_for(&record.key);
         let enabled = record.enabled;
         let key_lower = record.key.to_ascii_lowercase();
-        let is_local = key_lower.starts_with("local-");
         let detail_icon = mod_info
             .get(&key_lower)
             .map(|(icon, _)| icon.clone())
@@ -692,7 +764,7 @@ impl AppRoot {
                     .gap(px(12.))
                     .w_full()
                     .items_start()
-                    .child(silk_icon(&detail_icon, 72., &self.silk_images))
+                    .child(silk_icon(self, cx, &detail_icon, 72.))
                     .child(
                         col()
                             .flex_1()
@@ -723,11 +795,7 @@ impl AppRoot {
                 row()
                     .gap(px(5.))
                     .flex_wrap()
-                    .child(badge(
-                        if is_local { "本地安装" } else { "BepInEx" },
-                        ACCENT_HOVER,
-                        ACCENT_SOFT,
-                    ))
+                    .child(common::source_badge(thunderstore::install_source(&record)))
                     .child(badge(
                         version_transition(&record.version, update_to.as_deref()),
                         if update_to.is_some() { WARNING } else { SUCCESS },
@@ -790,60 +858,7 @@ impl AppRoot {
                         this.update_silk(key_for_update.clone(), cx);
                     })),
                 )
-            })
-            .child(divider())
-            .child(
-                row()
-                    .w_full()
-                    .gap(px(6.))
-                    .child(
-                        common::toggle_button(enabled, "silk-local-toggle").on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                let path = this.state.silksong_game_path.clone();
-                                let enabled_now = this
-                                    .state
-                                    .silk
-                                    .installed
-                                    .iter()
-                                    .find(|r| r.key == key_for_toggle)
-                                    .map(|r| r.enabled)
-                                    .unwrap_or(enabled);
-                                let target = !enabled_now;
-                                match thunderstore::set_mod_enabled(
-                                    &path,
-                                    &key_for_toggle,
-                                    target,
-                                ) {
-                                    Ok(()) => {
-                                        if enabled_now {
-                                            this.state.log_success(format!(
-                                                "已停用：{key_for_toggle}"
-                                            ));
-                                        } else {
-                                            this.state.log_success(format!(
-                                                "已启用：{key_for_toggle}"
-                                            ));
-                                        }
-                                        this.state.silk.mark_installed_enabled(
-                                            &[key_for_toggle.clone()],
-                                            target,
-                                        );
-                                    }
-                                    Err(e) => this.state.show_error("操作失败", e),
-                                }
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        common::delete_button("silk-local-uninstall").on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.uninstall_silk(key_for_uninstall.clone(), cx);
-                            }),
-                        ),
-                    ),
-            );
+            });
 
         DetailSections {
             body: body.into_any_element(),
@@ -936,9 +951,30 @@ impl AppRoot {
                 })),
             );
         }
-        for (index, (key, name, namespace, description, icon_url, downloads, size, pinned, installed)) in
-            rows.iter().enumerate()
+        // 列表没有用虚拟容器：只构造可视范围附近的几十行，其余用等高占位撑开滚动区，
+        // 避免一帧里把 400+ 行全部建成元素并请求封面。
+        const ROW_HEIGHT: f32 = 58.0;
+        const MIN_RENDER_ROWS: usize = 24;
+        let first_visible = silk_scroll.top_item().saturating_sub(4).min(rows.len());
+        let last_visible = silk_scroll
+            .bottom_item()
+            .saturating_add(4)
+            .max(first_visible.saturating_add(MIN_RENDER_ROWS))
+            .min(rows.len());
+        if first_visible > 0 {
+            list = list.child(
+                div()
+                    .h(px(ROW_HEIGHT * first_visible as f32))
+                    .flex_shrink_0(),
+            );
+        }
+        for (index, (key, name, namespace, description, icon_url, downloads, size, pinned, installed)) in rows
+            .iter()
+            .enumerate()
+            .skip(first_visible)
+            .take(last_visible.saturating_sub(first_visible))
         {
+            let load_icon = true;
             let active = self
                 .state
                 .is_detail_target(&DetailTarget::SilkOnline(key.clone()));
@@ -1000,7 +1036,7 @@ impl AppRoot {
                     .items_center()
                     .when(active, |d| d.bg(rgb(ACCENT_SOFT)).border_1().border_color(rgb(ACCENT)))
                     .when(!active, |d| d.hover(|s| s.bg(rgb(PANEL_HOVER))))
-                    .child(silk_image(icon_url, 52., 44., &self.silk_images))
+                    .child(silk_image(self, cx, icon_url, 52., 44., load_icon))
                     .child(
                         row()
                             .id(("silk-online-pick", index))
@@ -1053,6 +1089,13 @@ impl AppRoot {
                             })),
                     )
                     .child(action),
+            );
+        }
+        if last_visible < rows.len() {
+            list = list.child(
+                div()
+                    .h(px(ROW_HEIGHT * (rows.len() - last_visible) as f32))
+                    .flex_shrink_0(),
             );
         }
 
@@ -1304,7 +1347,7 @@ impl AppRoot {
                         .flex_row()
                         .items_start()
                         .gap(px(12.))
-                        .child(silk_icon(&item.icon_url, 72., &self.silk_images))
+                        .child(silk_icon(self, cx, &item.icon_url, 72.))
                         .child(
                             col().flex_1().min_w(px(0.)).gap(px(6.)).child(
                                 div()
@@ -1533,13 +1576,15 @@ fn percent(progress: Option<(u64, u64)>) -> u32 {
 
 /// 有缓存就画图标，没有就画占位，避免阻塞列表。
 fn silk_image(
+    this: &mut AppRoot,
+    cx: &mut Context<AppRoot>,
     url: &str,
     width: f32,
     height: f32,
-    images: &Arc<Mutex<std::collections::HashMap<String, Arc<Image>>>>,
+    load: bool,
 ) -> AnyElement {
     if !url.is_empty() {
-        if let Ok(cache) = images.lock() {
+        if let Ok(cache) = this.silk_images.lock() {
             if let Some(image) = cache.get(url) {
                 return img(image.clone())
                     .w(px(width))
@@ -1549,6 +1594,9 @@ fn silk_image(
                     .object_fit(ObjectFit::Contain)
                     .into_any_element();
             }
+        }
+        if load {
+            this.request_silk_image(url, cx);
         }
     }
     div()
@@ -1567,12 +1615,13 @@ fn silk_image(
 /// 详情横幅：跟随父列宽度，不再用固定 356px 把卡片撑破。
 /// 详情头的小图标：方形、完整显示（Contain），不再把方形封面拉宽裁切。
 fn silk_icon(
+    this: &mut AppRoot,
+    cx: &mut Context<AppRoot>,
     url: &str,
     size: f32,
-    images: &Arc<Mutex<std::collections::HashMap<String, Arc<Image>>>>,
 ) -> AnyElement {
     if !url.is_empty() {
-        if let Ok(cache) = images.lock() {
+        if let Ok(cache) = this.silk_images.lock() {
             if let Some(image) = cache.get(url) {
                 return img(image.clone())
                     .w(px(size))
@@ -1583,6 +1632,7 @@ fn silk_icon(
                     .into_any_element();
             }
         }
+        this.request_silk_image(url, cx);
     }
     div()
         .w(px(size))
@@ -1772,14 +1822,14 @@ fn apply_silk_local_selection(
 mod tests {
     use std::collections::HashMap;
 
-    use super::{batch_controls_visible, silk_list_display_texts};
+    use super::{bottom_bar_visible, silk_list_display_texts};
     use crate::backend::thunderstore::ThunderMod;
 
     #[test]
-    fn batch_controls_only_show_for_multi_select() {
-        assert!(!batch_controls_visible(0));
-        assert!(!batch_controls_visible(1));
-        assert!(batch_controls_visible(2));
+    fn bottom_bar_shows_for_any_selection() {
+        assert!(!bottom_bar_visible(0));
+        assert!(bottom_bar_visible(1));
+        assert!(bottom_bar_visible(2));
     }
 
     #[test]
@@ -1839,6 +1889,25 @@ mod tests {
             !state.contains("SilkViewMode") && !state.contains("view_mode"),
             "状态里不能再保留卡片模式字段"
         );
+    }
+
+    #[test]
+    fn silk_online_list_builds_only_rows_near_viewport() {
+        let src = include_str!("silksong.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        for needle in [
+            "const ROW_HEIGHT: f32 = 58.0;",
+            "const MIN_RENDER_ROWS: usize = 24;",
+            "silk_scroll.top_item()",
+            ".bottom_item()",
+            ".skip(first_visible)",
+            ".take(last_visible.saturating_sub(first_visible))",
+            "ROW_HEIGHT * first_visible as f32",
+            "ROW_HEIGHT * (rows.len() - last_visible) as f32",
+            "silk_image(self, cx, icon_url, 52., 44., load_icon)",
+        ] {
+            assert!(code.contains(needle), "缺少可见行渲染约束: {needle}");
+        }
     }
 
     #[test]

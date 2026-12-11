@@ -343,7 +343,7 @@ impl AppRoot {
                                         )
                                         .id("btn-online-refresh")
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.fetch_online(cx);
+                                            this.refresh_online(cx);
                                             cx.notify();
                                         })),
                                     )

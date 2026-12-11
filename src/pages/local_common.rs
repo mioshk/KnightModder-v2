@@ -13,10 +13,11 @@ use gpui::{
 
 use crate::app::AppRoot;
 use crate::backend::launch;
+use crate::backend::mods::ModSource;
 use crate::theme::*;
 use crate::widgets::{
-    btn_icon, col, dot, faint, filter_checkbox, icon, icon_tile, muted, row, title as title_text,
-    Btn,
+    badge, btn_icon, col, dot, faint, filter_checkbox, icon, icon_tile, muted, row,
+    title as title_text, Btn,
 };
 
 /// 两个本地页共用的「多选」复选框：开启后单击只加选，不打开详情抽屉。
@@ -59,6 +60,15 @@ pub(crate) fn right_click_hint() -> Div {
         .text_color(rgb(ACCENT))
         .child(icon("sparkle", 13., ACCENT))
         .child("提示：右键模组可快速启停")
+}
+
+/// 两个本地页共用的安装来源标识：文案与配色必须完全一致。
+pub(crate) fn source_badge(source: ModSource) -> AnyElement {
+    let (text, fg, bg) = match source {
+        ModSource::OneClick => ("一键安装", ACCENT, ACCENT_SOFT),
+        ModSource::Manual => ("手动安装", TEXT_MUTED, RAISED),
+    };
+    badge(text, fg, bg).into_any_element()
 }
 
 /// 底栏的统一容器样式。
@@ -165,12 +175,12 @@ pub(crate) fn settings_dir_button(id: &'static str) -> Stateful<Div> {
     btn_icon("设置目录", "grid", Btn::Subtle).flex_1().id(id)
 }
 
-/// 详情卡和底栏的「启用 / 停用」按钮。
+/// 本地页底栏的「启用 / 停用」按钮（单选时显示）。
 pub(crate) fn toggle_button(enabled: bool, id: &'static str) -> Stateful<Div> {
     btn_icon(if enabled { "停用" } else { "启用" }, "power", Btn::Subtle).id(id)
 }
 
-/// 详情卡的「删除」按钮。
+/// 本地页底栏的「删除」按钮（单选时显示）。
 pub(crate) fn delete_button(id: &'static str) -> Stateful<Div> {
     btn_icon("删除", "trash", Btn::Danger).id(id)
 }
@@ -542,18 +552,65 @@ mod tests {
             "共享控件里不能再保留下载缓存按钮"
         );
 
-        // 底栏只在多选批量操作时出现：无选中时不渲染，不留一条空栏占位置。
+        // 底栏在有选中项时出现：无选中不渲染；单选放单项操作，多选放批量操作。
         for page in [include_str!("local.rs"), include_str!("silksong.rs")] {
             let page = page.split("#[cfg(test)]").next().unwrap_or(page);
             assert!(
                 page.contains("let has_selection =")
                     && page.contains(".when(has_selection, |d| d.child(bottom_bar))"),
-                "批量底栏必须只在有选中项时渲染，不能空占一行"
+                "底栏必须只在有选中项时渲染，不能空占一行"
+            );
+            assert!(
+                page.contains("let has_selection = !selected.is_empty()")
+                    || page.contains("let has_selection = bottom_bar_visible(selected.len())"),
+                "单选本地模组时也必须显示底栏"
             );
             assert!(
                 !page.contains("\n            .child(bottom_bar)\n"),
-                "不能有恒显的底栏，否则批量按钮为空时留空条"
+                "不能有恒显的底栏，否则无选中时留空条"
             );
+        }
+    }
+
+    #[test]
+    fn single_local_actions_live_in_bottom_bar_only() {
+        for (src, detail_fn, page_id, toggle_id, delete_id) in [
+            (
+                include_str!("local.rs"),
+                "hollow_local_detail",
+                "local-page",
+                "btn-local-toggle",
+                "btn-local-remove",
+            ),
+            (
+                include_str!("silksong.rs"),
+                "silk_local_detail",
+                "silk-local-page",
+                "silk-local-toggle",
+                "silk-local-uninstall",
+            ),
+        ] {
+            let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+            let detail_start = code.find(detail_fn).expect("本地页应保留详情构建函数");
+            let detail = &code[detail_start..];
+            assert!(
+                !detail.contains("common::toggle_button(")
+                    && !detail.contains("common::delete_button("),
+                "单项启停/删除不能再留在详情操作区"
+            );
+
+            let bar_start = code
+                .find("let mut bottom_bar = common::bottom_bar")
+                .expect("本地页应有底栏");
+            let page_start = code
+                .find(&format!(".id(\"{page_id}\")"))
+                .expect("本地页应有页面根节点");
+            assert!(bar_start < page_start);
+            let bar = &code[bar_start..page_start];
+            assert!(bar.contains(toggle_id), "底栏应包含 {toggle_id}");
+            assert!(bar.contains(delete_id), "底栏应包含 {delete_id}");
+            assert_eq!(code.matches(toggle_id).count(), 1, "{toggle_id} 不能重复");
+            assert_eq!(code.matches(delete_id).count(), 1, "{delete_id} 不能重复");
         }
     }
 
@@ -561,6 +618,26 @@ mod tests {
     fn element_ids_are_stable_for_same_name() {
         assert_eq!(mod_element_id("Owner-Mod"), mod_element_id("Owner-Mod"));
         assert_ne!(mod_element_id("Owner-Mod"), mod_element_id("Other-Mod"));
+    }
+
+    #[test]
+    fn both_local_pages_share_the_same_source_badge() {
+        let common = include_str!("local_common.rs");
+        let common = common.split("#[cfg(test)]").next().unwrap_or(common);
+        assert!(common.contains("pub(crate) fn source_badge"));
+        assert!(common.contains("\"一键安装\""));
+        assert!(common.contains("\"手动安装\""));
+
+        for page in [include_str!("local.rs"), include_str!("silksong.rs")] {
+            let code = page.split("#[cfg(test)]").next().unwrap_or(page);
+            assert_eq!(
+                code.matches("common::source_badge(").count(),
+                2,
+                "列表行和详情抽屉都必须使用共享来源标识"
+            );
+            assert!(!code.contains("if one_click { \"一键安装\""));
+            assert!(!code.contains("if is_local { \"本地安装\""));
+        }
     }
 
     #[test]

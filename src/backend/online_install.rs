@@ -407,6 +407,7 @@ mod tests {
             enabled: true,
             is_dir: true,
             version: version.to_string(),
+            source: crate::backend::mods::ModSource::Manual,
         }
     }
 
