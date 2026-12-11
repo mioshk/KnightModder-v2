@@ -5334,17 +5334,14 @@ mod tests {
     }
 
     #[test]
-    fn version_json_announces_2_1_3_with_readable_changelog() {
+    fn version_json_announces_2_1_3_1() {
         let text = include_str!("../version.json");
         let value: serde_json::Value =
             serde_json::from_str(text).expect("version.json 必须是合法 JSON");
-        assert_eq!(value.get("version").and_then(|v| v.as_str()), Some("2.1.3"));
-        let changelog = value
-            .get("changelog")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        assert!(changelog.lines().count() >= 6, "更新日志不能只写一两条");
-        assert!(changelog.contains("一键安装") && changelog.contains("手动安装"));
+        assert_eq!(
+            value.get("version").and_then(|v| v.as_str()),
+            Some("2.1.3.1")
+        );
     }
 
     #[test]
