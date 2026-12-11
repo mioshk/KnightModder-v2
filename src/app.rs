@@ -29,7 +29,7 @@ use crate::text_field::TextField;
 use crate::theme::*;
 use crate::widgets::*;
 
-pub const APP_VERSION: &str = "2.1.3";
+pub const APP_VERSION: &str = "2.1.4";
 
 /// 暂时隐藏所有夸克登录入口；以后需要恢复时改成 `true` 即可，登录实现保持原样。
 const QUARK_LOGIN_UI_ENABLED: bool = false;
@@ -5289,25 +5289,25 @@ mod tests {
     }
 
     #[test]
-    fn app_version_is_2_1_3() {
-        assert_eq!(APP_VERSION, "2.1.3");
+    fn app_version_is_2_1_4() {
+        assert_eq!(APP_VERSION, "2.1.4");
     }
 
     #[test]
     fn startup_update_payload_opens_dialog_only_for_newer_version() {
         use crate::backend::net::UpdateInfo;
 
-        let current = "2.1.3";
+        let current = "2.1.4";
         let fake = UpdateInfo {
-            version: "2.1.4".into(),
+            version: "2.1.5".into(),
             changelog: "修好了下载，界面也更好用了。".into(),
             link: "https://example.com/KnightModder.exe".into(),
             release_page: String::new(),
         };
         let (body, url) = AppRoot::startup_update_payload(&fake, current)
             .expect("发现新版本时应生成弹窗内容");
+        assert!(body.contains("v2.1.5"));
         assert!(body.contains("v2.1.4"));
-        assert!(body.contains("v2.1.3"));
         assert!(body.contains("修好了下载"));
         assert!(url.as_ref().unwrap().contains("example.com"));
 
@@ -5316,13 +5316,13 @@ mod tests {
         state.show_update_available(body, url);
         let dialog = state.dialog.as_ref().expect("新版本应自动弹出更新窗口");
         assert_eq!(dialog.title, "发现新版本");
-        assert!(dialog.body.contains("v2.1.4"));
+        assert!(dialog.body.contains("v2.1.5"));
         assert!(matches!(
             dialog.action,
             crate::state::DialogAction::ShowQr(_)
         ));
 
-        for older in [current, "2.1.2"] {
+        for older in [current, "2.1.3"] {
             let stale = UpdateInfo {
                 version: older.into(),
                 changelog: "旧版本不应该弹窗。".into(),
@@ -5334,13 +5334,13 @@ mod tests {
     }
 
     #[test]
-    fn version_json_announces_2_1_3_1() {
+    fn version_json_announces_2_1_4() {
         let text = include_str!("../version.json");
         let value: serde_json::Value =
             serde_json::from_str(text).expect("version.json 必须是合法 JSON");
         assert_eq!(
             value.get("version").and_then(|v| v.as_str()),
-            Some("2.1.3.1")
+            Some("2.1.4")
         );
     }
 

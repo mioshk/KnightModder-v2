@@ -9,6 +9,7 @@ fn main() {
     use std::process::Command;
 
     println!("cargo:rerun-if-changed=assets/icon.ico");
+    println!("cargo:rerun-if-changed=src/app.rs");
     println!("cargo:rerun-if-env-changed=KM_SKIP_ICON");
 
     // 仅用于跳过图标资源编译的验证场景，正常构建不会设置这个变量。
@@ -23,10 +24,22 @@ fn main() {
 
     // 用相对路径，避免 rc.exe 对含中文的绝对路径解析失败；/I 已指向项目根目录。
     let icon = "assets/icon.ico";
-    let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".into());
-    let major = env::var("CARGO_PKG_VERSION_MAJOR").unwrap_or_else(|_| "0".into());
-    let minor = env::var("CARGO_PKG_VERSION_MINOR").unwrap_or_else(|_| "0".into());
-    let patch = env::var("CARGO_PKG_VERSION_PATCH").unwrap_or_else(|_| "0".into());
+    let app_src = fs::read_to_string(manifest_dir.join("src/app.rs"))
+        .expect("无法读取 src/app.rs 以获取软件版本");
+    let version = app_src
+        .lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("pub const APP_VERSION: &str = \"")
+                .and_then(|rest| rest.split('"').next())
+        })
+        .expect("src/app.rs 中找不到 APP_VERSION")
+        .to_string();
+    let parts: Vec<&str> = version.split('.').collect();
+    let v0 = parts.first().copied().unwrap_or("0");
+    let v1 = parts.get(1).copied().unwrap_or("0");
+    let v2 = parts.get(2).copied().unwrap_or("0");
+    let v3 = parts.get(3).copied().unwrap_or("0");
 
     let rc_source = out_dir.join("resource.rc");
     let rc_output = out_dir.join("resource.lib");
@@ -35,8 +48,8 @@ fn main() {
 1 ICON "{icon}"
 
 1 VERSIONINFO
- FILEVERSION {major},{minor},{patch},0
- PRODUCTVERSION {major},{minor},{patch},0
+ FILEVERSION {v0},{v1},{v2},{v3}
+ PRODUCTVERSION {v0},{v1},{v2},{v3}
  FILEFLAGSMASK 0x3fL
  FILEOS 0x40004L
  FILETYPE 1
@@ -63,9 +76,10 @@ END
 "#,
         icon = icon,
         version = version,
-        major = major,
-        minor = minor,
-        patch = patch,
+        v0 = v0,
+        v1 = v1,
+        v2 = v2,
+        v3 = v3,
     );
     fs::write(&rc_source, content).expect("无法写入 resource.rc");
 
