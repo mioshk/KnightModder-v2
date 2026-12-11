@@ -953,12 +953,21 @@ impl AppRoot {
         }
         // 列表没有用虚拟容器：只构造可视范围附近的几十行，其余用等高占位撑开滚动区，
         // 避免一帧里把 400+ 行全部建成元素并请求封面。
+        // 不能用 top_item()/bottom_item()：它们数的是当前已构造的子元素（占位 + 几十行），
+        // 不是原始 Mod 行号，滚到深处就会一直渲染顶部附近的行，表现为列表空白。
         const ROW_HEIGHT: f32 = 58.0;
+        const LIST_PADDING: f32 = 6.0;
+        const OVERSCAN_ROWS: usize = 8;
         const MIN_RENDER_ROWS: usize = 24;
-        let first_visible = silk_scroll.top_item().saturating_sub(4).min(rows.len());
-        let last_visible = silk_scroll
-            .bottom_item()
-            .saturating_add(4)
+        // gpui 向下滚动时 offset.y 是负值，自定义滚动条也是按 -offset.y 算进度。
+        let scroll_top = (-f32::from(silk_scroll.offset().y) - LIST_PADDING).max(0.0);
+        let viewport_height = f32::from(silk_scroll.bounds().size.height).max(0.0);
+        let first_visible = (scroll_top / ROW_HEIGHT) as usize;
+        let visible_rows = (viewport_height / ROW_HEIGHT) as usize;
+        let first_visible = first_visible.saturating_sub(OVERSCAN_ROWS).min(rows.len());
+        let last_visible = first_visible
+            .saturating_add(visible_rows)
+            .saturating_add(OVERSCAN_ROWS * 2)
             .max(first_visible.saturating_add(MIN_RENDER_ROWS))
             .min(rows.len());
         if first_visible > 0 {
@@ -1898,8 +1907,8 @@ mod tests {
         for needle in [
             "const ROW_HEIGHT: f32 = 58.0;",
             "const MIN_RENDER_ROWS: usize = 24;",
-            "silk_scroll.top_item()",
-            ".bottom_item()",
+            "-f32::from(silk_scroll.offset().y)",
+            "f32::from(silk_scroll.bounds().size.height)",
             ".skip(first_visible)",
             ".take(last_visible.saturating_sub(first_visible))",
             "ROW_HEIGHT * first_visible as f32",
@@ -1908,6 +1917,10 @@ mod tests {
         ] {
             assert!(code.contains(needle), "缺少可见行渲染约束: {needle}");
         }
+        assert!(
+            !code.contains("silk_scroll.top_item()") && !code.contains("silk_scroll.bottom_item()"),
+            "虚拟列表不能再用当前子元素索引推算原始行号"
+        );
     }
 
     #[test]
