@@ -1,6 +1,6 @@
 //! 本地模组：左侧列表 + 右侧详情。
 //!
-//! 详情卡是这个页面的主入口——打开 Mod 文件夹、改配置文件、看 README、启停、
+//! 详情卡是这个页面的主入口——打开 Mod 文件夹、改配置文件、启停、
 //! 删除都放在这里，列表行只负责「选中」和「有更新时一键更新」。
 
 use std::sync::Arc;
@@ -38,13 +38,21 @@ impl AppRoot {
         let filter = self.state.local_filter;
         let total = self.state.local_mods.len();
         let enabled = self.state.local_mods.iter().filter(|m| m.enabled).count();
+        let game_path = self.state.game_path.clone();
+        let noted = self
+            .state
+            .local_mods
+            .iter()
+            .filter(|m| mods::has_note_data(&game_path, &m.name))
+            .count();
 
         let mut chips = row().gap(px(2.));
-        let labels = common::filter_labels(total, enabled);
+        let labels = common::filter_labels(total, enabled, noted);
         for (value, label) in [
             (Filter::All, labels[0].clone()),
             (Filter::Enabled, labels[1].clone()),
             (Filter::Disabled, labels[2].clone()),
+            (Filter::Noted, labels[3].clone()),
         ] {
             chips = chips.child(
                 chip(label, filter == value)
@@ -129,6 +137,8 @@ impl AppRoot {
                         match this.state.online_index_of(&name_for_update) {
                             Some(idx) => {
                                 this.state.online.query.clear();
+                                let field = this.online_search.clone();
+                                let _ = field.update(cx, |field, cx| field.clear(cx));
                                 this.state.close_dropdowns();
                                 this.state.close_detail();
                                 this.state.page = Page::Online;
@@ -140,7 +150,7 @@ impl AppRoot {
                                 format!(
                                     "「{name_for_update}」不在当前在线目录中，\
                                      可能已下架。可以到「在线模组」搜索，\
-                                     或手动下载后从「安装 Mod 文件」导入。"
+                                     或手动下载后从「手动安装Mod」导入。"
                                 ),
                             ),
                         }
@@ -315,7 +325,11 @@ impl AppRoot {
                         div()
                             .flex_1()
                             .min_w(px(180.))
-                            .child(self.local_search.clone()),
+                            .child(self.search_field_with_clear(
+                                self.local_search.clone(),
+                                "local-search-clear",
+                                cx,
+                            )),
                     )
                     .child(
                         common::install_files_button("btn-install-mod").on_click(cx.listener(
@@ -566,15 +580,11 @@ impl AppRoot {
         let update_to = self.state.online_update_for(&name);
         let version = crate::state::version_transition(&item.version, update_to.as_deref());
         let game_path = self.state.game_path.clone();
-        let meta = mods::metadata_for(&game_path, &name);
-        let repository = meta
-            .as_ref()
-            .map(|(_, _, _, repo)| repo.clone())
-            .unwrap_or_default();
         let path = mods::mod_path(&game_path, &name);
         let config_file = mods::find_config_file(&game_path, &name);
-        let readme = mods::find_readme(&game_path, &name);
-        let settings = mods::settings_dir();
+        let note = mods::read_note_data(&game_path, &name);
+        let has_note = !note.is_empty();
+        let card = self.note_detail_card(&note, "note-detail-image", cx);
         let summary = self.state.local_summary(&name);
         let summary_text = if summary.is_empty() {
             "这个 Mod 没有填写简介。".to_string()
@@ -628,16 +638,7 @@ impl AppRoot {
             )
             .child(divider())
             .child(description_box(summary_text))
-            .child(
-                col()
-                    .gap(px(6.))
-                    .when_some(path.clone(), |d, path| {
-                        d.child(faint(format!("安装位置：{}", path.display())))
-                    })
-                    .when(!repository.is_empty(), |d| {
-                        d.child(faint(format!("仓库：{repository}")))
-                    }),
-            );
+            .when(has_note, |d| d.child(card));
 
         let actions = col()
             .w_full()
@@ -665,45 +666,12 @@ impl AppRoot {
                 "btn-local-config",
                 cx,
             ))
-            .child(
-                row()
-                    .gap(px(6.))
-                    .child({
-                        let local_readme = readme.clone();
-                        let repo = repository.clone();
-                        let mod_name = name.clone();
-                        let available = local_readme.is_some() || !repo.trim().is_empty();
-                        common::readme_button("btn-local-readme", available).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.open_mod_readme(
-                                    mod_name.clone(),
-                                    local_readme.clone(),
-                                    repo.clone(),
-                                    cx,
-                                );
-                            }),
-                        )
-                    })
-                    .child({
-                        let settings = settings.clone();
-                        common::settings_dir_button("btn-local-settings-dir").on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                if settings.is_dir() {
-                                    this.open_in_shell(Some(settings.clone()), "Mod 设置目录");
-                                } else {
-                                    this.state.show_error(
-                                        "设置目录不存在",
-                                        format!(
-                                            "{} 还没生成，进游戏跑一次就会出现。",
-                                            settings.display()
-                                        ),
-                                    );
-                                }
-                                cx.notify();
-                            }),
-                        )
-                    }),
-            );
+            .child(self.note_edit_button(
+                "btn-local-note",
+                name.clone(),
+                game_path.clone(),
+                cx,
+            ));
 
         DetailSections {
             body: body.into_any_element(),

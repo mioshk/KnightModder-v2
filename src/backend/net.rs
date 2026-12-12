@@ -377,7 +377,7 @@ fn agent_direct() -> ureq::Agent {
     agent_builder(METADATA_TIMEOUT).build()
 }
 
-fn agent_for(url: &str) -> ureq::Agent {
+pub(crate) fn agent_for(url: &str) -> ureq::Agent {
     if bypass_system_proxy(url) {
         agent_direct()
     } else {
@@ -941,25 +941,85 @@ pub fn fetch_urls(urls: &[String], timeout: Duration) -> Result<(String, String)
 }
 
 fn github_owner_repo(url: &str) -> Option<String> {
-    let marker = url.to_lowercase().find("github.com")?;
-    let tail = &url[marker + "github.com".len()..];
-    let mut parts = tail
-        .trim_start_matches([':', '/'])
-        .split(['/', '\\'])
-        .filter(|part| !part.is_empty());
-    let owner = parts.next()?.trim();
-    let repo = parts
-        .next()?
-        .split(['?', '#'])
-        .next()
-        .unwrap_or_default()
-        .trim_end_matches(".git")
-        .trim();
-    if owner.is_empty() || repo.is_empty() {
-        None
-    } else {
-        Some(format!("{owner}/{repo}"))
+    let lower = url.to_ascii_lowercase();
+    // README 的基准地址是 raw.githubusercontent.com，旧实现只找 "github.com"，
+    // 点详情页里的相对链接时必然报“仓库地址不是可识别的 GitHub 地址”。
+    // api.github.com 要排在通用 github.com 前面，否则会把 repos 误当成 owner。
+    let markers = [
+        "api.github.com/repos/",
+        "git@github.com:",
+        "github.com/",
+        "raw.githubusercontent.com/",
+        "raw.gitmirror.com/",
+        "jsdelivr.net/gh/",
+        "/gh/",
+    ];
+    for marker in markers {
+        let Some(pos) = lower.find(marker) else { continue };
+        let tail = &url[pos + marker.len()..];
+        let mut parts = tail
+            .trim_start_matches([':', '/'])
+            .split(['/', '\\'])
+            .filter(|part| !part.is_empty());
+        let owner = parts.next()?.trim();
+        let repo = parts
+            .next()?
+            .split(['?', '#', '@'])
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(".git")
+            .trim();
+        if !owner.is_empty() && !repo.is_empty() {
+            return Some(format!("{owner}/{repo}"));
+        }
     }
+    None
+}
+
+/// 从仓库地址或 raw 基准地址得到 GitHub 网页地址，供页内锚点在浏览器里定位标题。
+pub(crate) fn github_web_url(url: &str) -> Option<String> {
+    github_owner_repo(url).map(|owner_repo| format!("https://github.com/{owner_repo}"))
+}
+
+/// 把竞速命中的文档源地址还原成 raw.githubusercontent 基准地址。
+/// README 里的相对图片必须挂在稳定的 canonical 地址上，再交给代理候选列表，
+/// 否则「README 从 ghproxy 命中、图片却只走同一个 ghproxy」会因节点差异漏图。
+pub(crate) fn github_raw_base(source_url: &str) -> Option<String> {
+    let lower = source_url.to_ascii_lowercase();
+    for marker in ["raw.githubusercontent.com/", "raw.gitmirror.com/"] {
+        let Some(pos) = lower.find(marker) else { continue };
+        let tail = &source_url[pos + marker.len()..];
+        let parts: Vec<&str> = tail.split('/').filter(|part| !part.is_empty()).collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let branch = if parts.get(2).is_some_and(|part| part.eq_ignore_ascii_case("refs"))
+            && parts.get(3).is_some_and(|part| part.eq_ignore_ascii_case("heads"))
+            && parts.len() >= 5
+        {
+            parts[4]
+        } else {
+            parts[2]
+        };
+        return Some(format!(
+            "https://raw.githubusercontent.com/{}/{}/{}/",
+            parts[0], parts[1], branch
+        ));
+    }
+    if let Some(pos) = lower.find("/gh/") {
+        let tail = &source_url[pos + 4..];
+        let mut parts = tail.split('/').filter(|part| !part.is_empty());
+        let owner = parts.next().unwrap_or_default();
+        let repo_branch = parts.next().unwrap_or_default();
+        if let Some((repo, branch)) = repo_branch.split_once('@') {
+            if !owner.is_empty() && !repo.is_empty() && !branch.is_empty() {
+                return Some(format!(
+                    "https://raw.githubusercontent.com/{owner}/{repo}/{branch}/"
+                ));
+            }
+        }
+    }
+    None
 }
 
 fn document_names(path: &str) -> Vec<String> {
@@ -1797,6 +1857,34 @@ mod tests {
     use std::collections::VecDeque;
 
     #[test]
+    fn github_owner_repo_accepts_raw_and_proxy_bases() {
+        for url in [
+            "https://github.com/TheMulhima/AdditionalChallenge",
+            "https://github.com/TheMulhima/AdditionalChallenge#available-effects",
+            "git@github.com:TheMulhima/AdditionalChallenge.git",
+            "https://raw.githubusercontent.com/TheMulhima/AdditionalChallenge/master/",
+            "https://raw.gitmirror.com/TheMulhima/AdditionalChallenge/main/",
+            "https://ghproxy.net/https://raw.githubusercontent.com/TheMulhima/AdditionalChallenge/master/README.md",
+            "https://fastly.jsdelivr.net/gh/TheMulhima/AdditionalChallenge@main/README.md",
+            "https://api.github.com/repos/TheMulhima/AdditionalChallenge",
+        ] {
+            assert_eq!(
+                github_owner_repo(url).as_deref(),
+                Some("TheMulhima/AdditionalChallenge"),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn github_web_url_uses_canonical_repo_page() {
+        assert_eq!(
+            github_web_url("https://raw.githubusercontent.com/TheMulhima/AdditionalChallenge/master/").as_deref(),
+            Some("https://github.com/TheMulhima/AdditionalChallenge")
+        );
+    }
+
+    #[test]
     fn modlinks_sources_use_new_repository() {
         assert_eq!(
             modlinks_sources_for("hk-modding/modlinks", MODLINKS_PATH),
@@ -1810,6 +1898,21 @@ mod tests {
                 "https://mirror.ghproxy.com/https://raw.githubusercontent.com/hk-modding/modlinks/refs/heads/main/ModLinks.xml".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn github_raw_base_normalizes_proxy_and_cdn_sources() {
+        let expected = "https://raw.githubusercontent.com/AngelSassin/Abskoth/master/";
+        for source in [
+            "https://raw.githubusercontent.com/AngelSassin/Abskoth/master/readme.md",
+            "https://ghproxy.net/https://raw.githubusercontent.com/AngelSassin/Abskoth/master/readme.md",
+            "https://v4.gh-proxy.org/https://raw.githubusercontent.com/AngelSassin/Abskoth/master/readme.md",
+            "https://raw.gitmirror.com/AngelSassin/Abskoth/master/readme.md",
+            "https://fastly.jsdelivr.net/gh/AngelSassin/Abskoth@master/readme.md",
+            "https://raw.githubusercontent.com/AngelSassin/Abskoth/refs/heads/master/readme.md",
+        ] {
+            assert_eq!(github_raw_base(source).as_deref(), Some(expected), "{source}");
+        }
     }
 
     #[test]

@@ -61,7 +61,6 @@ pub const FS_SM: f32 = 12.0;
 pub const FS_BASE: f32 = 13.0;
 pub const FS_LG: f32 = 15.0;
 pub const FS_XL: f32 = 18.0;
-pub const FS_TITLE: f32 = 24.0;
 
 // 布局
 pub const SIDEBAR_W: f32 = 226.0;

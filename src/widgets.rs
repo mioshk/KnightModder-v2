@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use gpui::{
     div, fill, linear_color_stop, linear_gradient, point, prelude::*, px, rgb, rgba, App, Bounds,
     Div, Element, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollHandle, Style, Svg,
-    Window,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollHandle, Stateful, Style,
+    Svg, Window,
 };
 use image::{DynamicImage, ImageFormat as ImgFormat, Rgba, RgbaImage};
 use qrcode::{Color, QrCode};
@@ -463,6 +463,19 @@ pub fn badge(text: impl Into<gpui::SharedString>, fg: u32, bg: u32) -> Div {
         .child(text.into())
 }
 
+/// 已安装依赖的小标记：绿色实心圆 + 白色勾选，不占用文字宽度。
+pub fn installed_dot() -> Div {
+    div()
+        .size(px(16.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(rgb(SUCCESS))
+        .flex_shrink_0()
+        .child(icon("check", 10., 0xFFFFFF))
+}
+
 /// 分类标签：颜色按 `theme::tag_color` 的关键字规则取。
 pub fn tag(text: impl Into<gpui::SharedString>) -> Div {
     let text = text.into();
@@ -694,55 +707,31 @@ pub fn progress_bar(pct: u32) -> Div {
         )
 }
 
-/// 大数字 + 说明的小统计块（首页横幅里用）。
-pub fn stat_block(
+/// 首页路径设置行：图标 + 固定宽度标签 + 只读路径 + 一组操作按钮。
+pub fn path_setting_row(
+    label: &'static str,
     icon_name: &'static str,
-    value: impl Into<gpui::SharedString>,
-    label: impl Into<gpui::SharedString>,
     color: u32,
+    path: impl Into<gpui::SharedString>,
+    actions: Vec<Stateful<Div>>,
 ) -> Div {
-    row()
-        .flex_1()
-        .min_w(px(0.))
+    let mut line = row()
         .gap(px(8.))
+        .child(icon(icon_name, 14., color))
         .child(
             div()
-                .size(px(28.))
+                .w(px(84.))
                 .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(R_MD))
-                .bg(rgb(BG_SOFT))
-                .border_1()
-                .border_color(rgb(BORDER))
-                .child(icon(icon_name, 14., color)),
+                .text_size(px(FS_SM))
+                .text_color(rgb(TEXT_MUTED))
+                .whitespace_nowrap()
+                .child(label),
         )
-        .child(
-            col()
-                .flex_1()
-                .min_w(px(0.))
-                .gap(px(0.))
-                .child(
-                    div()
-                        .w_full()
-                        .text_size(px(FS_BASE))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(TEXT))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .child(value.into()),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .child(faint(label)),
-                ),
-        )
+        .child(path_box(path));
+    for action in actions {
+        line = line.child(action);
+    }
+    line
 }
 
 /// 本地生成的二维码：直接画成黑白 PNG，避免 gpui 单色 svg() 把整张图染黑。

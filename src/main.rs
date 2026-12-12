@@ -9,6 +9,7 @@ mod log_view;
 mod backend;
 mod pages;
 mod state;
+mod text_area;
 mod text_field;
 mod theme;
 mod widgets;
@@ -86,6 +87,7 @@ fn main() {
             .ok();
 
         text_field::bind_keys(cx);
+        text_area::bind_keys(cx);
         app::bind_ctrl_a(cx, &window);
         cx.activate(true);
     });

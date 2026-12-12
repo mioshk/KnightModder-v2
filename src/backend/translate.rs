@@ -64,7 +64,7 @@ pub fn translate_markdown(markdown: &str) -> Result<String, String> {
         out.extend(parts);
     }
 
-    Ok(repair(&restore(out.join("\n"), &store)))
+    Ok(finalize_translation(out.join("\n"), &store))
 }
 
 /// 批量翻译短文本（列表简介等）。一次请求送多条，返回顺序与入参一致。
@@ -77,7 +77,7 @@ pub fn translate_texts(texts: &[String]) -> Result<Vec<String>, String> {
     Ok(translated
         .into_iter()
         .zip(stores)
-        .map(|(text, store)| repair(&restore(text, &store)))
+        .map(|(text, store)| finalize_translation(text, &store))
         .collect())
 }
 
@@ -311,9 +311,117 @@ fn restore(mut text: String, store: &[String]) -> String {
     text
 }
 
+/// 译者有时会把链接地址的占位符挪到 `[显示文字]` 前面（长句尤其常见），
+/// 例如 `ZX0ZX 有 46 种[可用效果]`，还原后就变成 `(#anchor) 有 46 种[可用效果]`。
+/// 还原前把这类游离的链接后缀挪回最近的方括号后面，保证 Markdown 链接结构不散。
+fn relink_translated_links(text: &str, store: &[String]) -> String {
+    let token_re = Regex::new(r"ZX(\d+)ZX").expect("内置正则必须有效");
+    let spaced_re = Regex::new(r"\]\s+(ZX\d+ZX)").expect("内置正则必须有效");
+    text.split('\n')
+        .map(|line| {
+            let mut line = spaced_re
+                .replace_all(line, |caps: &Captures| format!("]{}", &caps[1]))
+                .to_string();
+            loop {
+                let orphan = token_re.find_iter(&line).find_map(|m| {
+                    let index = m.as_str()[2..m.as_str().len() - 2].parse::<usize>().ok()?;
+                    if !store.get(index).is_some_and(|item| item.starts_with('('))
+                        || line[..m.start()].ends_with(']')
+                    {
+                        return None;
+                    }
+                    Some((m.start(), m.end(), index))
+                });
+                let Some((start, end, index)) = orphan else { break };
+                let Some(close) = nearest_label_close(&line, start) else { break };
+
+                // 译者偶尔会给挪动的占位符补上括号，挪走时一并清掉，避免留下空括号。
+                let mut from = start;
+                let mut to = end;
+                if from == 0 && line[to..].starts_with(' ') {
+                    to += 1;
+                }
+                if line[..start].ends_with('（') && line[end..].starts_with('）') {
+                    from -= '（'.len_utf8();
+                    to += '）'.len_utf8();
+                } else if line[..start].ends_with('(') && line[end..].starts_with(')') {
+                    from -= 1;
+                    to += 1;
+                }
+                let removed = to - from;
+                line.replace_range(from..to, "");
+                let insert_at = if close >= end {
+                    close - removed + 1
+                } else {
+                    close + 1
+                };
+                line.insert_str(insert_at, &store[index]);
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn nearest_label_close(line: &str, token_start: usize) -> Option<usize> {
+    let mut best: Option<(usize, usize)> = None;
+    let mut rest = line;
+    let mut offset = 0;
+    while let Some(open) = rest.find('[') {
+        let absolute_open = offset + open;
+        if absolute_open == 0 || !line.as_bytes()[absolute_open - 1..].starts_with(b"![") {
+            let after_open = &rest[open + 1..];
+            if let Some(close) = after_open.find(']') {
+                let absolute_close = offset + open + 1 + close;
+                let after = &line[absolute_close + 1..];
+                // 已经有链接后缀的方括号不再接收第二个链接。
+                if !after.starts_with('(')
+                    && !after.starts_with("ZX")
+                {
+                    let distance = absolute_close.abs_diff(token_start);
+                    if best.map_or(true, |(current, _)| distance < current) {
+                        best = Some((distance, absolute_close));
+                    }
+                }
+                let consumed = open + 1 + close + 1;
+                rest = &rest[consumed..];
+                offset += consumed;
+                continue;
+            }
+        }
+        let consumed = open + 1;
+        rest = &rest[consumed..];
+        offset += consumed;
+    }
+    best.map(|(_, close)| close)
+}
+
+fn finalize_translation(text: String, store: &[String]) -> String {
+    repair(&restore(relink_translated_links(&text, store), store))
+}
+
+fn looks_like_link_target(target: &str) -> bool {
+    target.starts_with('#')
+        || target.starts_with('/')
+        || target.starts_with("./")
+        || target.starts_with("../")
+        || target.contains("://")
+        || target.contains('/')
+        || target.contains('.')
+}
+
 fn repair(text: &str) -> String {
-    let re = Regex::new(r"\]\s+\(([^\s)]*[/.][^\s)]*)\)").expect("内置正则必须有效");
-    re.replace_all(text, "]($1)").to_string()
+    // 译者也会把半角括号改成全角；#anchor 这类链接此前因不含 / 或 . 修不回来。
+    let re = Regex::new(r"\]\s*[（(]\s*([^\s)）]+)\s*[)）]").expect("内置正则必须有效");
+    re.replace_all(text, |caps: &Captures| {
+        let target = caps[1].trim();
+        if looks_like_link_target(target) {
+            format!("]({target})")
+        } else {
+            caps[0].to_string()
+        }
+    })
+    .to_string()
 }
 
 fn chunk_lines(lines: &[String]) -> Vec<Vec<String>> {
@@ -375,5 +483,49 @@ mod tests {
     #[test]
     fn translate_texts_empty_is_noop() {
         assert!(translate_texts(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn translated_anchor_link_token_moves_back_to_its_label() {
+        let store = vec!["(#available-effects)".to_string()];
+        let translated = "ZX0ZX 有 46 种[可用效果]，每个都可以在模组菜单中单独启用。";
+        assert_eq!(
+            finalize_translation(translated.to_string(), &store),
+            "有 46 种[可用效果](#available-effects)，每个都可以在模组菜单中单独启用。"
+        );
+    }
+
+    #[test]
+    fn translated_link_token_with_fullwidth_parens_is_relinked() {
+        let store = vec!["(#chaos-mode)".to_string()];
+        let translated = "还有一个（ZX0ZX）[混沌模式]，会随机选择效果。";
+        assert_eq!(
+            finalize_translation(translated.to_string(), &store),
+            "还有一个[混沌模式](#chaos-mode)，会随机选择效果。"
+        );
+    }
+
+    #[test]
+    fn translated_link_token_with_space_is_relinked() {
+        let store = vec!["(docs/more.md)".to_string()];
+        let translated = "[更多信息] ZX0ZX，请查看文档。";
+        assert_eq!(
+            finalize_translation(translated.to_string(), &store),
+            "[更多信息](docs/more.md)，请查看文档。"
+        );
+    }
+
+    #[test]
+    fn repair_accepts_anchor_links_and_ignores_plain_parentheses() {
+        assert_eq!(repair("[效果] （#available-effects）"), "[效果](#available-effects)");
+        assert_eq!(repair("[链接] (docs/a.md)"), "[链接](docs/a.md)");
+        assert_eq!(repair("说明] （补充）"), "说明] （补充）");
+    }
+
+    #[test]
+    fn protect_roundtrip_keeps_anchor_links() {
+        let source = "There are 46 [available effects](#available-effects) here.";
+        let (protected, store) = protect(source);
+        assert_eq!(restore(protected, &store), source);
     }
 }

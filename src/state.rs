@@ -114,12 +114,12 @@ pub enum Page {
 
 impl Page {
     pub fn all() -> [Page; 3] {
-        [Page::Home, Page::Local, Page::Online]
+        [Page::Local, Page::Online, Page::Home]
     }
 
     pub fn title(self) -> &'static str {
         match self {
-            Page::Home => "首页",
+            Page::Home => "设置",
             Page::Local => "本地模组",
             Page::Online => "在线模组",
         }
@@ -139,6 +139,46 @@ pub enum Filter {
     All,
     Enabled,
     Disabled,
+    Noted,
+}
+
+/// 两个在线模组页共用的“安装状态”下拉筛选：全部 / 已安装 / 未安装 / 待更新。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(usize)]
+pub enum OnlineInstallFilter {
+    All,
+    Installed,
+    NotInstalled,
+    Outdated,
+}
+
+impl Default for OnlineInstallFilter {
+    fn default() -> Self {
+        Self::All
+    }
+}
+
+impl OnlineInstallFilter {
+    pub const ALL: [Self; 4] = [
+        Self::All,
+        Self::Installed,
+        Self::NotInstalled,
+        Self::Outdated,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Installed => "已安装",
+            Self::NotInstalled => "未安装",
+            Self::Outdated => "待更新",
+        }
+    }
+}
+
+/// 下拉按钮/菜单的统一文案：名称后面跟对应数量。
+pub fn install_filter_labels(counts: [usize; 4]) -> [String; 4] {
+    OnlineInstallFilter::ALL.map(|value| format!("{} {}", value.label(), counts[value as usize]))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -285,6 +325,8 @@ pub struct SettingsState {
     pub quark_logged_in: bool,
     /// 丝之歌在线详情展开时自动执行一键翻译
     pub silk_detail_auto_translate: bool,
+    /// 空洞骑士在线详情展开时自动执行一键翻译
+    pub hollow_detail_auto_translate: bool,
 }
 
 /// 列表一键翻译的两类短文本：Mod 名与简介，共用一次批量请求。
@@ -606,6 +648,16 @@ pub struct Dialog {
     pub choices: Vec<(String, DialogAction)>,
 }
 
+/// 本地 Mod 笔记编辑弹窗：HK 与丝之歌共用，靠 game_path 区分笔记文件。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteEditorState {
+    pub game_path: String,
+    pub name: String,
+    pub initial: String,
+    /// 打开时已有的图片 data URL，编辑器据此恢复缩略图。
+    pub images: Vec<String>,
+}
+
 pub struct DocState {
     pub title: String,
     pub body: String,
@@ -660,6 +712,11 @@ pub struct AppState {
     pub local_sort_open: bool,
     pub online_sort: OnlineSort,
     pub online_sort_open: bool,
+    /// 两个在线页“模组列表”右侧的安装状态筛选下拉。
+    pub online_install_filter: OnlineInstallFilter,
+    pub online_install_filter_open: bool,
+    pub silk_install_filter: OnlineInstallFilter,
+    pub silk_install_filter_open: bool,
     /// 空洞骑士在线筛选：左侧勾选“包含”，右侧 ⊘ 是“排除”，与丝之歌三态一致。
     pub online_included_tags: Vec<String>,
     pub online_excluded_tags: Vec<String>,
@@ -684,6 +741,8 @@ pub struct AppState {
     pub dialog_seq: u64,
     pub dialog: Option<Dialog>,
     pub doc: Option<DocState>,
+    /// 空洞骑士本地详情页打开的多行笔记编辑器；丝之歌页面不设置这个字段。
+    pub note_editor: Option<NoteEditorState>,
     /// 夸克账号昵称（验证通过后才有）
     pub quark_account: Option<String>,
     /// 登录弹窗是否打开
@@ -749,6 +808,10 @@ impl AppState {
             local_sort_open: false,
             online_sort: OnlineSort::Name,
             online_sort_open: false,
+            online_install_filter: OnlineInstallFilter::All,
+            online_install_filter_open: false,
+            silk_install_filter: OnlineInstallFilter::All,
+            silk_install_filter_open: false,
             online_included_tags: Vec::new(),
             online_excluded_tags: Vec::new(),
             online_filter_open: false,
@@ -784,6 +847,7 @@ impl AppState {
                 silk_downloads: config::silksong_download_dir().to_string_lossy().to_string(),
                 quark_logged_in: config::quark_logged_in(),
                 silk_detail_auto_translate: config::silk_detail_auto_translate(),
+                hollow_detail_auto_translate: config::hollow_detail_auto_translate(),
             },
             log: Vec::new(),
             log_open: false,
@@ -791,6 +855,7 @@ impl AppState {
             dialog_seq: 0,
             dialog: None,
             doc: None,
+            note_editor: None,
             quark_account: None,
             login_open: false,
             login_status: LoginStatus::Idle,
@@ -888,15 +953,9 @@ impl AppState {
         self.silk
             .local_selected
             .retain(|key| self.silk.installed.iter().any(|record| &record.key == key));
-        if let Some(target) = self.detail_target.clone() {
-            let still_there = match target {
-                DetailTarget::SilkLocal(key) => {
-                    self.silk.installed.iter().any(|record| record.key == key)
-                }
-                DetailTarget::SilkOnline(_) => true,
-                _ => false,
-            };
-            if !still_there {
+        // 后台刷新丝之歌插件不能顺手关掉空洞骑士详情；只有当前详情项确实消失时才收起。
+        if let Some(DetailTarget::SilkLocal(key)) = self.detail_target.clone() {
+            if !self.silk.installed.iter().any(|record| record.key == key) {
                 self.detail_target = None;
             }
         }
@@ -1052,6 +1111,8 @@ impl AppState {
         self.local_sort_open = false;
         self.online_sort_open = false;
         self.online_filter_open = false;
+        self.online_install_filter_open = false;
+        self.silk_install_filter_open = false;
         self.silk_sort_open = false;
         self.silk_local_sort_open = false;
         self.silk_filter_open = false;
@@ -1136,6 +1197,7 @@ impl AppState {
                 Filter::All => true,
                 Filter::Enabled => m.enabled,
                 Filter::Disabled => !m.enabled,
+                Filter::Noted => mods::has_note_data(&self.game_path, &m.name),
             })
             .filter(|m| query.is_empty() || m.name.to_lowercase().contains(&query))
             .collect();
@@ -1225,6 +1287,10 @@ impl AppState {
                     .any(|tag| m.tags.split(';').any(|t| t.trim() == tag))
             });
         }
+        if self.online_install_filter != OnlineInstallFilter::All {
+            let filter = self.online_install_filter;
+            result.retain(|m| self.hollow_install_status(&m.name) == filter);
+        }
         match self.online_sort {
             OnlineSort::Name => result
                 .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
@@ -1244,6 +1310,49 @@ impl AppState {
             }),
         }
         result
+    }
+
+    /// 空洞骑士在线项的安装状态：有更新优先算作“待更新”，与列表按钮口径一致。
+    /// 这里只用版本号，不读 metadata 文件，避免给每项反复做磁盘 IO。
+    fn hollow_install_status(&self, name: &str) -> OnlineInstallFilter {
+        let key = name_key(name);
+        let Some(local) = self
+            .local_mods
+            .iter()
+            .find(|m| name_key(&m.name) == key)
+            .map(|m| m.version.clone())
+        else {
+            return OnlineInstallFilter::NotInstalled;
+        };
+        let outdated = self
+            .online
+            .mods
+            .iter()
+            .find(|m| name_key(&m.name) == key)
+            .and_then(|m| update_version_for(&local, "", &m.version, ""));
+        if outdated.is_some() {
+            OnlineInstallFilter::Outdated
+        } else {
+            OnlineInstallFilter::Installed
+        }
+    }
+
+    /// 顺序固定为 [全部, 已安装, 未安装, 待更新]，与 OnlineInstallFilter::ALL 对齐。
+    pub fn online_install_counts(&self) -> [usize; 4] {
+        let mut counts = [self.online.mods.len(), 0, 0, 0];
+        for m in &self.online.mods {
+            match self.hollow_install_status(&m.name) {
+                OnlineInstallFilter::Installed => counts[1] += 1,
+                OnlineInstallFilter::NotInstalled => counts[2] += 1,
+                OnlineInstallFilter::Outdated => counts[3] += 1,
+                OnlineInstallFilter::All => {}
+            }
+        }
+        counts
+    }
+
+    pub fn online_install_labels(&self) -> [String; 4] {
+        install_filter_labels(self.online_install_counts())
     }
 
     pub fn selected_online(&self) -> Option<&net::OnlineMod> {
@@ -1300,6 +1409,66 @@ impl AppState {
                     .map(|m| m.version.clone())
             })?;
         update_version_for(&local, "", &online, "")
+    }
+
+    /// 丝之歌在线项的安装状态，口径与列表上的“更新 / 已安装 / 安装”按钮一致。
+    fn silk_install_status(&self, key: &str) -> OnlineInstallFilter {
+        let target = key.trim().to_ascii_lowercase();
+        let Some(local) = self
+            .silk
+            .installed
+            .iter()
+            .find(|record| record.key.trim().eq_ignore_ascii_case(&target))
+            .map(|record| record.version.clone())
+        else {
+            return OnlineInstallFilter::NotInstalled;
+        };
+        let online = self
+            .silk
+            .mods
+            .iter()
+            .find(|m| m.key().eq_ignore_ascii_case(&target))
+            .map(|m| m.version.clone())
+            .or_else(|| {
+                self.silk
+                    .detail
+                    .as_ref()
+                    .filter(|m| m.key().eq_ignore_ascii_case(&target))
+                    .map(|m| m.version.clone())
+            });
+        if online.is_some_and(|version| update_version_for(&local, "", &version, "").is_some()) {
+            OnlineInstallFilter::Outdated
+        } else {
+            OnlineInstallFilter::Installed
+        }
+    }
+
+    /// 顺序固定为 [全部, 已安装, 未安装, 待更新]，与 OnlineInstallFilter::ALL 对齐。
+    pub fn silk_install_counts(&self) -> [usize; 4] {
+        let mut counts = [self.silk.mods.len(), 0, 0, 0];
+        for m in &self.silk.mods {
+            match self.silk_install_status(&m.key()) {
+                OnlineInstallFilter::Installed => counts[1] += 1,
+                OnlineInstallFilter::NotInstalled => counts[2] += 1,
+                OnlineInstallFilter::Outdated => counts[3] += 1,
+                OnlineInstallFilter::All => {}
+            }
+        }
+        counts
+    }
+
+    pub fn silk_install_labels(&self) -> [String; 4] {
+        install_filter_labels(self.silk_install_counts())
+    }
+
+    /// 丝之歌列表的搜索 / 分类 / 安装状态总过滤，供页面和虚拟列表共用。
+    pub fn silk_filtered(&self) -> Vec<&thunderstore::ThunderMod> {
+        let mut result = self.silk.filtered();
+        if self.silk_install_filter != OnlineInstallFilter::All {
+            let filter = self.silk_install_filter;
+            result.retain(|m| self.silk_install_status(&m.key()) == filter);
+        }
+        result
     }
 
     /// 安装时写入 metadata 的安装包哈希。更新判定优先看它：
@@ -1556,9 +1725,10 @@ pub fn version_transition(local_version: &str, update: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_size, update_version_for, version_gt, version_transition, AppState, DetailTarget,
-        DialogAction, DownloadTask, Filter, Game, LocalSort, Mode, OnlineSort, Page, SilkOrdering,
-        SilkState, SilkTranslateField, MODPACKS_SECTION_UUID,
+        format_size, install_filter_labels, update_version_for, version_gt, version_transition,
+        AppState, DetailTarget, DialogAction, DownloadTask, Filter, Game, LocalSort, Mode,
+        OnlineInstallFilter, OnlineSort, Page, SilkOrdering, SilkState, SilkTranslateField,
+        MODPACKS_SECTION_UUID,
     };
     use crate::backend::mods::LocalMod;
     use crate::backend::thunderstore::{InstalledRecord, ThunderMod};
@@ -1709,6 +1879,42 @@ mod tests {
         state.toggle_detail(alpha.clone());
         state.close_detail();
         assert!(state.detail_target.is_none());
+    }
+
+    #[test]
+    fn background_silk_refresh_keeps_unrelated_detail_open() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "km-silk-refresh-detail-{}-{nanos}",
+            std::process::id()
+        ));
+        let mut state = AppState::load();
+        state.silksong_game_path = root.to_string_lossy().into_owned();
+        state.silk.installed.clear();
+
+        for target in [
+            DetailTarget::HollowOnline("Dash".into()),
+            DetailTarget::HollowLocal("Dash".into()),
+            DetailTarget::SilkOnline("team-Dash".into()),
+        ] {
+            state.detail_target = Some(target.clone());
+            state.refresh_silk_installed();
+            assert_eq!(
+                state.detail_target,
+                Some(target),
+                "后台刷新丝之歌插件不能关掉其它详情"
+            );
+        }
+
+        state.detail_target = Some(DetailTarget::SilkLocal("team-missing".into()));
+        state.refresh_silk_installed();
+        assert!(
+            state.detail_target.is_none(),
+            "当前丝之歌本地详情对应的插件消失时才应收起"
+        );
     }
 
     #[test]
@@ -2382,5 +2588,22 @@ mod tests {
         assert_eq!(state.silk_update_for("Team-Alpha"), None);
         state.silk.mods[0].version = "0.9.0".into();
         assert_eq!(state.silk_update_for("Team-Alpha"), None);
+    }
+
+    #[test]
+    fn online_install_filter_labels_keep_fixed_order() {
+        assert_eq!(
+            OnlineInstallFilter::ALL.map(|value| value.label()),
+            ["全部", "已安装", "未安装", "待更新"]
+        );
+        assert_eq!(
+            install_filter_labels([10, 2, 7, 1]),
+            [
+                "全部 10".to_string(),
+                "已安装 2".to_string(),
+                "未安装 7".to_string(),
+                "待更新 1".to_string(),
+            ]
+        );
     }
 }

@@ -2930,8 +2930,9 @@ dependencies = [
 
 [[package]]
 name = "knightmodder"
-version = "2.1.4"
+version = "2.1.5"
 dependencies = [
+ "base64",
  "gpui",
  "image",
  "native-tls",
@@ -2944,6 +2945,7 @@ dependencies = [
  "sha2 0.10.9",
  "unicode-segmentation",
  "ureq",
+ "windows 0.61.3",
  "windows-registry 0.5.3",
  "winres",
  "zip",

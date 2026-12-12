@@ -64,6 +64,8 @@ pub struct TextField {
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+    /// 右侧留给搜索框清除按钮的空间，普通输入框为 0。
+    right_padding: Pixels,
 }
 
 impl TextField {
@@ -78,7 +80,14 @@ impl TextField {
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
+            right_padding: px(0.),
         }
+    }
+
+    /// 为搜索框末尾的清除按钮留出空间，文字不会被圆形按钮盖住。
+    pub fn with_right_padding(mut self, padding: Pixels) -> Self {
+        self.right_padding = padding;
+        self
     }
 
     /// 供全局快捷键判断焦点是否仍在输入框里，避免 Ctrl+A 抢走列表全选。
@@ -90,8 +99,7 @@ impl TextField {
         self.content.to_string()
     }
 
-    /// 清空输入内容（目前没人调用，留着给「清除 Cookie / 重置搜索」这类按钮用）。
-    #[allow(dead_code)]
+    /// 清空输入内容，供搜索框的 X 按钮调用。
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.content = "".into();
         self.selected_range = 0..0;
@@ -593,7 +601,8 @@ impl Render for TextField {
             .cursor(CursorStyle::IBeam)
             .h(px(30.))
             .w_full()
-            .px(px(10.))
+            .pl(px(10.))
+            .pr(self.right_padding)
             .items_center()
             .rounded(px(R_MD))
             .bg(rgb(BG))

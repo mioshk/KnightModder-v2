@@ -106,9 +106,24 @@ pub fn steam_executable() -> Option<PathBuf> {
     exe.is_file().then_some(exe)
 }
 
-/// 空洞骑士根目录判定：认主程序，不认文件夹名。
-/// 用户的目录可能叫 `Hollow.Knight.v1.5.78.11833` 之类的名字。
+/// 目录名是否明显属于丝之歌。用于把两款游戏互斥开，避免丝之歌目录里的
+/// `hollow_knight_Data` 被误认成《空洞骑士》。
+fn looks_like_silksong_name(root: &Path) -> bool {
+    let Some(name) = root.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower.contains("silksong")
+        || (lower.contains("hollow") && lower.contains("knight") && lower.contains("silk"))
+}
+
+/// 空洞骑士根目录判定：必须真的有 `hollow_knight.exe`。
+/// 只有 `hollow_knight_Data/Managed/` 残留、哪怕目录名像版本目录，也不是游戏，不能扫出来。
+/// 明显属于丝之歌的目录一律不认成空洞骑士，即使里面有 `hollow_knight_Data`。
 pub fn is_hollow_root(root: &Path) -> bool {
+    if looks_like_silksong_name(root) {
+        return false;
+    }
     game_exe(root).is_file()
 }
 
@@ -184,15 +199,15 @@ fn fixed_drives() -> Vec<PathBuf> {
         .collect()
 }
 
-/// 自动检测的起点：只按常见文件夹名递归，不读任何启动器配置/注册表。
-/// 学习版、手动解压版、其他平台客户端的副本都能扫到。
+/// 自动检测的浅层起点：盘符根两层 + 常见游戏目录两层。
+/// Steam 官方目录另外走 manifest 精确定位（见 `detect_all_once`），不再深递归整个 Program Files。
 fn common_scan_roots() -> Vec<(PathBuf, usize)> {
     let mut roots: Vec<(PathBuf, usize)> = Vec::new();
 
     for drive in fixed_drives() {
-        // 盘符根只查一层，覆盖直接解压在 D:\Hollow Knight 这类情况；
-        // 更深的目录交给下面各常见根目录，避免重复遍历。
-        roots.push((drive.clone(), 1));
+        // 盘符根扫两层：E:\07_Games\Hollow.Knight.v1.5.78.11833 这种自定义目录也能命中。
+        // 只到二层，且跳过系统/缓存目录，后台线程内完成，不会卡住界面。
+        roots.push((drive.clone(), 2));
         for rel in [
             "Program Files",
             "Program Files (x86)",
@@ -204,7 +219,7 @@ fn common_scan_roots() -> Vec<(PathBuf, usize)> {
         ] {
             let candidate = drive.join(rel);
             if candidate.is_dir() {
-                roots.push((candidate, 5));
+                roots.push((candidate, 2));
             }
         }
     }
@@ -214,7 +229,7 @@ fn common_scan_roots() -> Vec<(PathBuf, usize)> {
         for rel in ["Desktop", "Documents", "Downloads", "Games", "我的游戏"] {
             let candidate = profile.join(rel);
             if candidate.is_dir() {
-                roots.push((candidate, 5));
+                roots.push((candidate, 2));
             }
         }
     }
@@ -239,7 +254,13 @@ pub fn detect_games() -> Vec<PathBuf> {
 
 /// 丝之歌根目录的判定：不同版本/发行渠道的主程序名不完全一致。
 pub fn is_silksong_root(root: &Path) -> bool {
-    root.join("Hollow Knight Silksong.exe").is_file() || root.join("Silksong.exe").is_file()
+    if root.join("Hollow Knight Silksong.exe").is_file() || root.join("Silksong.exe").is_file() {
+        return true;
+    }
+    looks_like_silksong_name(root)
+        && (root.join("Hollow Knight Silksong_Data").is_dir()
+            || root.join("Silksong_Data").is_dir()
+            || root.join("BepInEx").is_dir())
 }
 
 /// 一次遍历同时收集两款游戏的候选，避免各扫一遍磁盘。
@@ -254,12 +275,17 @@ fn scan_dir_tree_both(
     depth_left: usize,
     found: &mut DetectedGames,
 ) {
+    // 两款游戏用各自的判定独立收集；分类器内部已互斥，丝之歌目录不会再被 HK 认领。
+    let mut matched = false;
     if is_hollow_root(root) {
         found.hollow.push(root.to_path_buf());
-        return;
+        matched = true;
     }
     if is_silksong_root(root) {
         found.silksong.push(root.to_path_buf());
+        matched = true;
+    }
+    if matched {
         return;
     }
     if depth_left == 0 || !root.is_dir() {
@@ -272,7 +298,13 @@ fn scan_dir_tree_both(
 
 /// 一次遍历找出本机所有《空洞骑士》/《丝之歌》候选目录。
 pub fn detect_all_once() -> DetectedGames {
-    let roots = common_scan_roots();
+    let mut roots = common_scan_roots();
+    // Steam 官方目录直接读 manifest 定位，避免为了 D:\Programs\Steam\... 深扫整个 Program Files。
+    for appid in ["367520", "1030300"] {
+        if let Some(dir) = official_install_dir_for(appid) {
+            roots.push((dir, 0));
+        }
+    }
     let batches = std::thread::scope(|scope| {
         let handles: Vec<_> = roots
             .iter()
@@ -297,6 +329,10 @@ pub fn detect_all_once() -> DetectedGames {
     }
     found.hollow = dedup_paths(found.hollow);
     found.silksong = dedup_paths(found.silksong);
+    // 扫描根的顺序不等于展示顺序：Steam manifest 根是后追加的。
+    // 最终结果统一按盘符 + 完整路径排，保证 D: 永远在 E: 前面。
+    sort_paths(&mut found.hollow);
+    sort_paths(&mut found.silksong);
     found
 }
 
@@ -312,6 +348,15 @@ fn dedup_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
         }
     }
     unique
+}
+
+/// 按盘符优先、再按完整路径排序；大小写不敏感，符合 Windows 路径习惯。
+fn sort_paths(paths: &mut [PathBuf]) {
+    paths.sort_by(|a, b| {
+        a.to_string_lossy()
+            .to_ascii_lowercase()
+            .cmp(&b.to_string_lossy().to_ascii_lowercase())
+    });
 }
 
 #[cfg(test)]
@@ -336,6 +381,33 @@ mod tests {
     }
 
     #[test]
+    fn hollow_and_silksong_classifiers_are_mutually_exclusive() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("km-exclusive-{}-{nonce}", std::process::id()));
+        // 丝之歌目录也带 hollow_knight_Data，不能被 HK 兜底规则误认。
+        let silk = root.join("Hollow Knight Silksong");
+        std::fs::create_dir_all(silk.join("hollow_knight_Data")).unwrap();
+        std::fs::create_dir_all(silk.join("BepInEx")).unwrap();
+        assert!(!is_hollow_root(&silk), "丝之歌目录不能被空洞骑士扫描认领");
+        assert!(is_silksong_root(&silk));
+
+        let hollow = root.join("Hollow.Knight.v1.5.78.11833");
+        std::fs::create_dir_all(hollow.join("hollow_knight_Data/Managed/Mods")).unwrap();
+        assert!(
+            !is_hollow_root(&hollow),
+            "只有 hollow_knight_Data/Managed 残留、没有主程序的目录不能算游戏"
+        );
+        std::fs::write(hollow.join("hollow_knight.exe"), b"exe").unwrap();
+        assert!(is_hollow_root(&hollow));
+        assert!(!is_silksong_root(&hollow), "空洞骑士目录不能被丝之歌扫描认领");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn dedup_paths_keeps_separate_installs() {
         let first = PathBuf::from("C:\\Games\\Hollow Knight");
         let same = PathBuf::from("c:\\games\\HOLLOW KNIGHT");
@@ -344,6 +416,16 @@ mod tests {
             dedup_paths(vec![first.clone(), same, second.clone()]),
             vec![first, second]
         );
+    }
+
+    #[test]
+    fn detected_paths_are_sorted_by_drive_then_path() {
+        let e = PathBuf::from("E:\\07_Games\\Hollow.Knight.v1.5.78.11833");
+        let d = PathBuf::from("D:\\Programs\\Steam\\steamapps\\common\\Hollow Knight");
+        let c = PathBuf::from("C:\\Games\\Hollow Knight");
+        let mut paths = vec![e.clone(), d.clone(), c.clone()];
+        sort_paths(&mut paths);
+        assert_eq!(paths, vec![c, d, e]);
     }
 
     #[test]
@@ -362,6 +444,49 @@ mod tests {
 
         let found = scan_game_roots(&[(root.clone(), 5)], &is_hollow_root);
         assert_eq!(found, vec![first, second]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn drive_root_depth_two_finds_custom_game_folders() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let drive = std::env::temp_dir().join(format!("km-drive-{}-{nonce}", std::process::id()));
+        let games = drive.join("07_Games");
+        let hollow = games.join("Hollow.Knight.v1.5.78.11833");
+        let silk = games.join("Hollow.Knight.Silksong");
+        std::fs::create_dir_all(&hollow).unwrap();
+        std::fs::create_dir_all(&silk).unwrap();
+        std::fs::write(hollow.join("hollow_knight.exe"), b"exe").unwrap();
+        // 丝之歌故意不放 exe：靠目录名 + BepInEx 也能识别。
+        std::fs::create_dir_all(silk.join("BepInEx")).unwrap();
+
+        let found = scan_game_roots(&[(drive.clone(), 2)], &is_hollow_root);
+        assert_eq!(found, vec![hollow]);
+        let found_silk = scan_game_roots(&[(drive.clone(), 2)], &is_silksong_root);
+        assert_eq!(found_silk, vec![silk]);
+
+        let _ = std::fs::remove_dir_all(&drive);
+    }
+
+    #[test]
+    fn stale_data_only_folder_is_not_detected_as_hollow() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("km-stale-hk-{}-{nonce}", std::process::id()));
+        let stale = root.join("Hollow.Knight.v1.5.78.11833");
+        let real = root.join("Hollow.Knight v1.5.78.11833");
+        std::fs::create_dir_all(stale.join("hollow_knight_Data/Managed/Mods")).unwrap();
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("hollow_knight.exe"), b"exe").unwrap();
+
+        let found = scan_game_roots(&[(root.clone(), 2)], &is_hollow_root);
+        assert_eq!(found, vec![real], "只剩数据目录的旧路径不能再出现在检测结果里");
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -387,16 +512,21 @@ mod tests {
     }
 
     #[test]
-    fn auto_detect_does_not_depend_on_steam_or_gog() {
+    fn auto_detect_uses_manifests_and_shallow_drive_scan() {
         let src = include_str!("steam.rs");
         let end = src.find("mod tests {").unwrap_or(src.len());
         let code = &src[..end];
-        let start = code.find("/// 自动检测的起点").unwrap();
+        let start = code.find("自动检测的浅层起点").unwrap();
         let detection = &code[start..];
-        assert!(!detection.contains("steam_root"));
-        assert!(!detection.contains("steam_libraries"));
+        assert!(detection.contains("official_install_dir_for(appid)"));
+        assert!(detection.contains("[\"367520\", \"1030300\"]"));
         assert!(!detection.contains("GOG.com"));
         assert!(detection.contains("fixed_drives"));
+        assert!(detection.contains("roots.push((drive.clone(), 2))"));
+        assert!(detection.contains("roots.push((candidate, 2))"));
+        assert!(detection.contains("sort_paths(&mut found.hollow)"));
+        assert!(detection.contains("sort_paths(&mut found.silksong)"));
+        assert!(detection.contains("looks_like_silksong_name"));
         assert!(detection.contains("is_hollow_root"));
         assert!(detection.contains("is_silksong_root"));
     }

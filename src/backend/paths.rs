@@ -52,6 +52,11 @@ pub fn metadata_file(game: &Path) -> PathBuf {
     mods_dir(game).join(".metadata.json")
 }
 
+/// 本地模组笔记：与安装元数据分开，避免一键安装覆盖笔记或把手动 Mod 误判为一键安装。
+pub fn notes_file(game: &Path) -> PathBuf {
+    mods_dir(game).join(".notes.json")
+}
+
 pub fn game_exe(game: &Path) -> PathBuf {
     game.join("hollow_knight.exe")
 }

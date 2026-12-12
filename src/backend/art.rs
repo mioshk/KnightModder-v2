@@ -3,6 +3,7 @@
 //! 不再依赖 Steam 接口或用户缓存目录：两张封面跟着源码/安装包一起分发，
 //! 用户断网也能看到。README 里的图片仍按需缓存到 `cache/docimg/`。
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use crate::backend::config;
@@ -12,9 +13,22 @@ use crate::backend::net::{fetch_bytes, proxy_candidates};
 pub const HOLLOW_APPID: u32 = 367520;
 pub const SILKSONG_APPID: u32 = 1030300;
 
+/// 常见 README 有十几张图；旧的 8 张上限会让后半截永远显示成占位文字。
+/// 仍保留上限，避免异常长的文档一次开出过多下载线程。
+const MAX_DOC_IMAGES: usize = 64;
+
 /// 给 `img()` 用的资源路径（AssetSource 里的写法）。
 pub fn header_asset(appid: u32) -> String {
     format!("art/{appid}_header.jpg")
+}
+
+/// HERO 区游戏图标：用户提供的 .ico 已转成透明 PNG 随程序内嵌。
+pub fn hero_icon_asset(silksong: bool) -> String {
+    if silksong {
+        "art/silksong_hero.png".to_string()
+    } else {
+        "art/hollow_hero.png".to_string()
+    }
 }
 
 /// 两张封面都已随程序打包，永远可用。
@@ -27,57 +41,74 @@ pub fn doc_image_dir() -> PathBuf {
     config::app_root().join("cache").join("docimg")
 }
 
+/// 缓存文件名只由 canonical 图片地址决定，下载端和渲染端必须共用这一处。
+fn doc_image_cache_name(base: &str, target: &str) -> String {
+    doc_image_name(&doc_image_url(base, target))
+}
+
 /// 给 `img()` 用的资源路径；文件名只由图片地址决定，可重复渲染。
 pub fn doc_image_asset(base: &str, target: &str) -> String {
-    format!("doc/{}", doc_image_name(&doc_image_url(base, target)))
+    format!("doc/{}", doc_image_cache_name(base, target))
 }
 
 /// 图片是否已经缓存到本机。
 pub fn doc_image_file(base: &str, target: &str) -> PathBuf {
-    doc_image_dir().join(doc_image_name(&doc_image_url(base, target)))
+    doc_image_dir().join(doc_image_cache_name(base, target))
+}
+
+pub(crate) fn doc_image_targets_for_download(markdown: &str) -> Vec<String> {
+    markdown_image_targets(markdown)
+        .into_iter()
+        .take(MAX_DOC_IMAGES)
+        .collect()
+}
+
+/// 下载并缓存单张 README 图片；详情页用它做到「下载一张、显示一张」。
+pub(crate) fn ensure_doc_image(base: &str, target: &str) -> Result<(), String> {
+    if base.trim().is_empty() {
+        return Err("缺少图片基准地址".to_string());
+    }
+    std::fs::create_dir_all(doc_image_dir())
+        .map_err(|e| format!("创建图片缓存目录失败：{e}"))?;
+
+    let urls = doc_image_urls(base, target);
+    // 代理只决定从哪里下载，不参与缓存命名；渲染端按同一个 canonical 地址找文件。
+    let file = doc_image_dir().join(doc_image_cache_name(base, target));
+    if file.exists() {
+        return Ok(());
+    }
+    let mut last_error = "没有可用图片源".to_string();
+    for url in urls {
+        match fetch_bytes(&url) {
+            Ok(bytes) if bytes.len() > 128 && !bytes.starts_with(b"<") => {
+                if std::fs::write(&file, &bytes).is_ok() {
+                    return Ok(());
+                }
+                last_error = "写入缓存失败".to_string();
+            }
+            Ok(_) => last_error = "返回内容不是图片".to_string(),
+            Err(e) => last_error = e,
+        }
+    }
+    Err(last_error)
 }
 
 /// 把 README 里的 `![alt](path)` 图片提前下载到本地。
-/// 失败只记录原因，文档正文照常显示（渲染时会退化成文字说明）。
+/// 失败只记录原因，文档正文照常显示（渲染时不会插入任何文字占位）。
 pub fn ensure_doc_images(markdown: &str, base: &str) -> (usize, Vec<String>) {
-    let targets = markdown_image_targets(markdown);
-    if targets.is_empty() || base.trim().is_empty() {
+    let targets = doc_image_targets_for_download(markdown);
+    if targets.is_empty() {
         return (0, Vec::new());
     }
-    if let Err(e) = std::fs::create_dir_all(doc_image_dir()) {
-        return (0, vec![format!("创建图片缓存目录失败：{e}")]);
-    }
-
     let mut downloaded = 0;
     let mut errors = Vec::new();
     let (tx, rx) = std::sync::mpsc::channel();
     // 并行下载：坏链接最多拖一次超时，而不是 N 张图串起来等 N 次。
-    for target in targets.into_iter().take(8) {
+    for target in targets {
         let base = base.to_string();
         let tx = tx.clone();
         std::thread::spawn(move || {
-            let urls = doc_image_urls(&base, &target);
-            let file = doc_image_dir().join(doc_image_name(&urls[0]));
-            let result = if file.exists() {
-                Ok(())
-            } else {
-                let mut last_error = "没有可用图片源".to_string();
-                let mut saved = false;
-                for url in urls {
-                    match fetch_bytes(&url) {
-                        Ok(bytes) if bytes.len() > 128 && !bytes.starts_with(b"<") => {
-                            if std::fs::write(&file, &bytes).is_ok() {
-                                saved = true;
-                                break;
-                            }
-                            last_error = "写入缓存失败".to_string();
-                        }
-                        Ok(_) => last_error = "返回内容不是图片".to_string(),
-                        Err(e) => last_error = e,
-                    }
-                }
-                if saved { Ok(()) } else { Err(last_error) }
-            };
+            let result = ensure_doc_image(&base, &target);
             let _ = tx.send((target, result));
         });
     }
@@ -123,6 +154,113 @@ fn doc_image_name(url: &str) -> String {
     format!("{hash:016x}.{ext}")
 }
 
+/// README 里直接写 HTML `<img>` 时用到的属性；不解析其他 HTML 标签。
+#[derive(Clone, Debug)]
+pub(crate) struct HtmlImage {
+    pub src: String,
+    pub alt: String,
+    pub width: Option<String>,
+}
+
+pub(crate) fn parse_html_image(tag: &str) -> Option<HtmlImage> {
+    let trimmed = tag.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("<img") {
+        return None;
+    }
+    match trimmed.as_bytes().get(4).copied() {
+        Some(byte) if byte.is_ascii_whitespace() || byte == b'/' || byte == b'>' => {}
+        _ => return None,
+    }
+    let src = html_attr(trimmed, "src")?;
+    if src.trim().is_empty() {
+        return None;
+    }
+    Some(HtmlImage {
+        src,
+        alt: html_attr(trimmed, "alt").unwrap_or_default(),
+        width: html_attr(trimmed, "width"),
+    })
+}
+
+fn html_attr(tag: &str, name: &str) -> Option<String> {
+    let bytes = tag.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len()
+            && (bytes[i].is_ascii_whitespace() || bytes[i] == b'<' || bytes[i] == b'/')
+        {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'>' {
+            break;
+        }
+        let start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+        {
+            i += 1;
+        }
+        let attr = &tag[start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let value = if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != quote {
+                i += 1;
+            }
+            let value = tag[start..i].to_string();
+            if i < bytes.len() {
+                i += 1;
+            }
+            value
+        } else {
+            let start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                i += 1;
+            }
+            tag[start..i].to_string()
+        };
+        if attr.eq_ignore_ascii_case(name) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn html_image_targets(markdown: &str) -> Vec<String> {
+    let lower = markdown.to_ascii_lowercase();
+    let mut targets = Vec::new();
+    let mut offset = 0;
+    while let Some(found) = lower[offset..].find("<img") {
+        let start = offset + found;
+        let Some(end_rel) = lower[start..].find('>') else {
+            break;
+        };
+        let end = start + end_rel;
+        if let Some(image) = parse_html_image(&markdown[start..=end]) {
+            targets.push(image.src);
+        }
+        offset = end + 1;
+    }
+    targets
+}
+
 fn markdown_image_targets(markdown: &str) -> Vec<String> {
     let mut targets = Vec::new();
     for line in markdown.lines() {
@@ -152,6 +290,75 @@ fn markdown_image_targets(markdown: &str) -> Vec<String> {
             i += 1;
         }
     }
+    targets.extend(html_image_targets(markdown));
+    let mut seen = HashSet::new();
+    targets.retain(|target| seen.insert(target.clone()));
     targets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn doc_image_cache_key_ignores_proxy_candidate() {
+        let base = "https://raw.githubusercontent.com/AngelSassin/Abskoth/master/";
+        let target = "images/game_option.png";
+        let canonical = doc_image_url(base, target);
+        let proxies = proxy_candidates(&canonical);
+        assert_ne!(proxies[0], canonical, "GitHub 图片应展开代理候选");
+        assert_ne!(
+            doc_image_name(&proxies[0]),
+            doc_image_name(&canonical),
+            "代理地址不能成为缓存键，否则下载成功也会渲染成占位文字"
+        );
+        assert_eq!(
+            doc_image_asset(base, target),
+            format!("doc/{}", doc_image_name(&canonical))
+        );
+        assert_eq!(
+            doc_image_file(base, target),
+            doc_image_dir().join(doc_image_name(&canonical))
+        );
+    }
+
+    #[test]
+    fn markdown_image_targets_keep_relative_paths() {
+        let markdown = "![one](images/one.png)\ntext ![inline](images/two.png)\n![abs](https://example.com/three.png)";
+        assert_eq!(
+            markdown_image_targets(markdown),
+            vec![
+                "images/one.png".to_string(),
+                "images/two.png".to_string(),
+                "https://example.com/three.png".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn readme_images_are_not_truncated_at_eight() {
+        let markdown = (1..=13)
+            .map(|n| format!("![image {n}](images/image{n}.png)"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(doc_image_targets_for_download(&markdown).len(), 13);
+    }
+
+    #[test]
+    fn html_img_tags_are_downloaded_and_parsed() {
+        let markdown = "<img src=\"media/a.png\" alt=\"A\" width=\"49%\">\n<IMG SRC='media/b.gif' WIDTH=400 />\n![c](images/c.png)";
+        assert_eq!(
+            markdown_image_targets(markdown),
+            vec![
+                "images/c.png".to_string(),
+                "media/a.png".to_string(),
+                "media/b.gif".to_string(),
+            ]
+        );
+        let image = parse_html_image("<img src=\"media/a.png\" alt=\"A\" width=\"49%\">")
+            .expect("应能解析 HTML 图片");
+        assert_eq!(image.alt, "A");
+        assert_eq!(image.width.as_deref(), Some("49%"));
+    }
 }
 

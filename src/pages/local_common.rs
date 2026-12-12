@@ -111,9 +111,9 @@ pub(crate) fn empty_detail(
         .child(muted(message))
 }
 
-/// 顶部「安装 Mod 文件」按钮：文字、图标、主色都只在这里定义一次。
+/// 顶部「手动安装Mod」按钮：文字、图标、主色都只在这里定义一次。
 pub(crate) fn install_files_button(id: &'static str) -> Stateful<Div> {
-    btn_icon("安装 Mod 文件", "install", Btn::Primary).id(id)
+    btn_icon("手动安装Mod", "install", Btn::Primary).id(id)
 }
 
 /// 详情卡里整行的「打开 Mod 文件夹」。
@@ -123,7 +123,7 @@ pub(crate) fn open_mod_folder_button(id: &'static str) -> Stateful<Div> {
         .id(id)
 }
 
-/// 顶部「打开模组目录」按钮，紧跟在「安装 Mod 文件」后面。
+/// 顶部「打开模组目录」按钮，紧跟在「手动安装Mod」后面。
 pub(crate) fn mod_dir_button(id: &'static str) -> Stateful<Div> {
     btn_icon("打开模组目录", "folder", Btn::Subtle).id(id)
 }
@@ -156,23 +156,6 @@ pub(crate) fn config_file_button(
             .id(id)
             .into_any_element()
     }
-}
-
-/// 「README」按钮：本地有说明或仓库链接时高亮，否则只留可点但低亮的样式。
-pub(crate) fn readme_button(id: &'static str, available: bool) -> Stateful<Div> {
-    btn_icon(
-        "README",
-        "book",
-        if available { Btn::Subtle } else { Btn::Ghost },
-    )
-    .flex_1()
-    .text_color(rgb(if available { TEXT } else { TEXT_FAINT }))
-    .id(id)
-}
-
-/// 「设置目录」按钮。
-pub(crate) fn settings_dir_button(id: &'static str) -> Stateful<Div> {
-    btn_icon("设置目录", "grid", Btn::Subtle).flex_1().id(id)
 }
 
 /// 本地页底栏的「启用 / 停用」按钮（单选时显示）。
@@ -407,12 +390,13 @@ pub(crate) fn local_row(
         .into_any_element()
 }
 
-/// 三档筛选的统一文案口径：全部 / 已启用 / 已停用，数量都来自同一处计算。
-pub(crate) fn filter_labels(total: usize, enabled: usize) -> [String; 3] {
+/// 四档筛选的统一文案口径：全部 / 已启用 / 已停用 / 笔记，数量都来自同一处计算。
+pub(crate) fn filter_labels(total: usize, enabled: usize, noted: usize) -> [String; 4] {
     [
         format!("全部 {total}"),
         format!("已启用 {enabled}"),
         format!("已停用 {}", total.saturating_sub(enabled)),
+        format!("笔记 {noted}"),
     ]
 }
 
@@ -528,14 +512,16 @@ mod tests {
     #[test]
     fn filter_labels_keep_disabled_count_non_negative() {
         assert_eq!(
-            filter_labels(5, 2),
+            filter_labels(5, 2, 3),
             [
                 "全部 5".to_string(),
                 "已启用 2".to_string(),
-                "已停用 3".to_string()
+                "已停用 3".to_string(),
+                "笔记 3".to_string(),
             ]
         );
-        assert_eq!(filter_labels(1, 2)[2], "已停用 0");
+        assert_eq!(filter_labels(1, 2, 0)[2], "已停用 0");
+        assert_eq!(filter_labels(1, 2, 0)[3], "笔记 0");
     }
 
     #[test]
@@ -648,7 +634,7 @@ mod tests {
             include_str!("silksong.rs"),
         ];
         for (pattern, expected) in [
-            ("btn_icon(\"安装 Mod 文件\"", 1),
+            ("btn_icon(\"手动安装Mod\"", 1),
             ("btn_icon(\"编辑配置文件\"", 2),
             ("btn_icon(\"打开 Mod 文件夹\"", 1),
             ("btn_icon(\"打开模组目录\"", 1),
@@ -673,6 +659,10 @@ mod tests {
         assert!(block.contains("\"install\""), "安装按钮必须用安装图标");
         assert!(!block.contains("\"download\""), "安装按钮不能再显示下载图标");
         assert!(
+            block.contains("\"手动安装Mod\""),
+            "安装按钮文案必须是手动安装Mod"
+        );
+        assert!(
             !code.contains("pub(crate) fn select_all_button"),
             "本地页不应再提供全选按钮"
         );
@@ -690,7 +680,7 @@ mod tests {
                 .expect("本地页应有打开模组目录按钮");
             assert!(
                 install < mod_dir,
-                "打开模组目录必须紧跟在安装 Mod 文件后面"
+                "打开模组目录必须紧跟在手动安装Mod后面"
             );
             assert_eq!(code.matches("common::mod_dir_button(").count(), 1);
             assert!(

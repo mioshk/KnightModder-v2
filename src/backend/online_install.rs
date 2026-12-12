@@ -169,9 +169,17 @@ pub fn install(
     Ok(last)
 }
 
-/// Mod 目录随第一次安装自动创建，不再拿它当 Modding API 的安装判据。
+/// Mod 目录随第一次安装自动创建，但前提是目标确实是游戏目录。
+/// 否则旧配置里的残留路径会被 `create_dir_all` 重新变成 fake game root，之后再也被扫描认出来。
 fn ensure_mods_dir(game_path: &str) -> Result<PathBuf, String> {
-    let dir = crate::backend::paths::mods_dir(Path::new(game_path));
+    let root = Path::new(game_path);
+    if !crate::backend::steam::is_hollow_root(root) {
+        return Err(format!(
+            "游戏目录无效：没有找到 hollow_knight.exe（{}）。请重新选择《空洞骑士》根目录。",
+            root.display()
+        ));
+    }
+    let dir = crate::backend::paths::mods_dir(root);
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建 Mods 目录失败：{e}"))?;
     Ok(dir)
 }
@@ -473,11 +481,28 @@ mod tests {
                 .unwrap_or_default()
                 .as_nanos()
         ));
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("hollow_knight.exe"), b"exe").unwrap();
         let expected = game.join("hollow_knight_Data").join("Managed").join("Mods");
         let actual = ensure_mods_dir(game.to_string_lossy().as_ref()).unwrap();
         assert_eq!(actual, expected);
         assert!(expected.is_dir());
         let _ = std::fs::remove_dir_all(&game);
+    }
+
+    #[test]
+    fn stale_game_dir_is_not_recreated_on_mod_install() {
+        let game = std::env::temp_dir().join(format!(
+            "km-stale-mods-dir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let err = ensure_mods_dir(game.to_string_lossy().as_ref()).unwrap_err();
+        assert!(err.contains("hollow_knight.exe"));
+        assert!(!game.exists(), "无效路径不能被安装流程凭空创建成游戏目录");
     }
 
     #[test]

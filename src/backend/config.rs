@@ -25,6 +25,39 @@ pub fn config_path() -> PathBuf {
     app_root().join("config.json")
 }
 
+/// 笔记图片独立落盘目录：默认 KnightModder 自己的文件夹（exe 同级 / 项目根）下的 note-images，
+/// 用户可在首页改成任意目录；配置为空时回到默认。
+pub fn note_images_dir() -> PathBuf {
+    let custom = get("note_images_dir_override")
+        .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+        .unwrap_or_default();
+    if custom.is_empty() {
+        app_root().join("note-images")
+    } else {
+        PathBuf::from(custom)
+    }
+}
+
+/// 设置笔记图片目录；传空字符串表示恢复默认。
+pub fn set_note_images_dir(path: &str) -> Result<(), String> {
+    put("note_images_dir_override", Value::String(path.trim().to_string()))
+}
+
+/// 读取某个游戏的笔记文件路径覆盖值；空表示用默认（游戏目录下的 .notes.json）。
+/// game_key 取 "hk" / "silk"。
+pub fn notes_file_override(game_key: &str) -> String {
+    let key = format!("notes_file_{game_key}_override");
+    get(&key)
+        .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+        .unwrap_or_default()
+}
+
+/// 设置某个游戏的笔记文件路径；传空字符串表示恢复默认。
+pub fn set_notes_file_path(game_key: &str, path: &str) -> Result<(), String> {
+    let key = format!("notes_file_{game_key}_override");
+    put(&key, Value::String(path.trim().to_string()))
+}
+
 pub fn load() -> Map<String, Value> {
     std::fs::read_to_string(config_path())
         .ok()
@@ -93,6 +126,17 @@ pub fn silk_detail_auto_translate() -> bool {
 
 pub fn set_silk_detail_auto_translate(enabled: bool) -> Result<(), String> {
     put("silk_detail_auto_translate", Value::Bool(enabled))
+}
+
+/// 空洞骑士在线详情是否自动执行一键翻译。默认关闭，勾选后写回配置长期保留。
+pub fn hollow_detail_auto_translate() -> bool {
+    get("hollow_detail_auto_translate")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+pub fn set_hollow_detail_auto_translate(enabled: bool) -> Result<(), String> {
+    put("hollow_detail_auto_translate", Value::Bool(enabled))
 }
 
 pub fn quark_cookie() -> String {

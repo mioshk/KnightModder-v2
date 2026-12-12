@@ -163,6 +163,16 @@ pub fn open_url(url: &str) -> Result<(), String> {
     shell_open(&browser_url(url))
 }
 
+/// 用户明确要求打开原始网址时用这个：例如 Mod 仓库按钮必须打开 github.com，
+/// 不能被浏览器镜像替换成 bgithub.xyz。
+pub(crate) fn original_url(url: &str) -> String {
+    url.trim().to_string()
+}
+
+pub fn open_url_direct(url: &str) -> Result<(), String> {
+    shell_open(&original_url(url))
+}
+
 /// Unity 单实例 Mutex 探测。用 OpenMutexW 只查询、不创建，零副作用，
 /// 能发现「没有可见进程但锁被占用」的残留实例。
 pub fn game_running() -> bool {
@@ -257,7 +267,7 @@ mod win {
 
 #[cfg(test)]
 mod tests {
-    use super::{browser_url, doorstop_disable_arg_for, GITHUB_WEB_MIRROR};
+    use super::{browser_url, doorstop_disable_arg_for, original_url, GITHUB_WEB_MIRROR};
 
     #[test]
     fn github_pages_open_through_mirror() {
@@ -265,6 +275,13 @@ mod tests {
             browser_url("https://github.com/hk-modding/api/releases"),
             format!("{GITHUB_WEB_MIRROR}hk-modding/api/releases")
         );
+    }
+
+    #[test]
+    fn repository_link_keeps_original_github_url() {
+        let repo = "https://github.com/AngelSassin/Abskoth/";
+        assert_eq!(original_url(repo), repo);
+        assert_ne!(browser_url(repo), repo);
     }
 
     #[test]

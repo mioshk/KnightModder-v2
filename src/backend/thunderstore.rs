@@ -283,21 +283,41 @@ fn http_error(error: ureq::Error) -> String {
 }
 
 fn get_json(url: &str) -> Result<Value, String> {
-    let response = net::agent()
-        .get(url)
-        .set("Accept", "application/json")
-        .set("User-Agent", USER_AGENT)
-        .call()
-        .map_err(http_error)?;
-    let text = response
-        .into_string()
-        .map_err(|e| format!("读取 Thunderstore 响应失败：{e}"))?;
-    serde_json::from_str::<Value>(&text).map_err(|e| {
-        format!(
-            "解析 Thunderstore 数据失败：{e}（前 120 字：{}）",
-            text.chars().take(120).collect::<String>()
-        )
-    })
+    // 必须按目标 URL 选路：thunderstore.io 在直连白名单里，不能固定走系统代理，
+    // 否则用户代理规则一拦，所有列表/详情/README 页面都变成 HTTP 503。
+    let mut last_error = String::new();
+    for attempt in 0..3u32 {
+        let response = net::agent_for(url)
+            .get(url)
+            .set("Accept", "application/json")
+            .set("User-Agent", USER_AGENT)
+            .call();
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                let retryable = matches!(
+                    &error,
+                    ureq::Error::Status(502 | 503 | 504, _)
+                );
+                last_error = http_error(error);
+                if !retryable || attempt == 2 {
+                    return Err(last_error);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200 * (attempt as u64 + 1)));
+                continue;
+            }
+        };
+        let text = response
+            .into_string()
+            .map_err(|e| format!("读取 Thunderstore 响应失败：{e}"))?;
+        return serde_json::from_str::<Value>(&text).map_err(|e| {
+            format!(
+                "解析 Thunderstore 数据失败：{e}（前 120 字：{}）",
+                text.chars().take(120).collect::<String>()
+            )
+        });
+    }
+    Err(last_error)
 }
 
 fn jstr(value: &Value, key: &str) -> String {
@@ -1292,21 +1312,57 @@ fn scan_plugins(root: &Path, known: &[InstalledRecord]) -> Vec<InstalledRecord> 
     found
 }
 
-fn installed_records(game_root: &str) -> Vec<InstalledRecord> {
-    if game_root.trim().is_empty() {
-        return Vec::new();
-    }
-    let root = Path::new(game_root);
+fn stored_records(root: &Path) -> Vec<InstalledRecord> {
     let new_path = metadata_path(root);
     let map = if new_path.is_file() {
         read_records(&new_path)
     } else {
         read_records(&legacy_metadata_path(root))
     };
-    let mut list: Vec<_> = map
-        .into_values()
+    map.into_values()
         .filter(|record| record_still_installed(root, record))
+        .collect()
+}
+
+fn is_scanned_key(key: &str) -> bool {
+    key.starts_with("local-dir-") || key.starts_with("local-dll-")
+}
+
+/// 扫描记录只用于展示用户手动放入的文件，不能和真实安装记录并存。
+/// 否则同一个 Mod 会多出一条“手动安装”的重复项，盖掉真正的一键安装角标。
+fn drop_shadowed_scanned(records: &mut Vec<InstalledRecord>) {
+    let real: Vec<InstalledRecord> = records
+        .iter()
+        .filter(|record| !is_scanned_key(&record.key))
+        .cloned()
         .collect();
+    if real.is_empty() {
+        return;
+    }
+    records.retain(|record| {
+        if !is_scanned_key(&record.key) {
+            return true;
+        }
+        let folder = record.key.strip_prefix("local-dir-").unwrap_or(&record.folder);
+        let covered_by_folder = !folder.is_empty()
+            && real
+                .iter()
+                .any(|r| !r.framework && r.folder.eq_ignore_ascii_case(folder));
+        let covered_by_files = record.files.iter().any(|scanned| {
+            real.iter()
+                .any(|r| record_covers_loose_dll(r, &scanned.rel))
+        });
+        !(covered_by_folder || covered_by_files)
+    });
+}
+
+fn installed_records(game_root: &str) -> Vec<InstalledRecord> {
+    if game_root.trim().is_empty() {
+        return Vec::new();
+    }
+    let root = Path::new(game_root);
+    let mut list = stored_records(root);
+    drop_shadowed_scanned(&mut list);
     let scanned = scan_plugins(root, &list);
     list.extend(scanned);
     sort_installed_records(&mut list);
@@ -2012,9 +2068,12 @@ pub fn install_package(
         enabled: true,
     };
     let _guard = RECORD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut list = load_installed(game_root);
+    // 只持久化真实安装记录；插件目录扫描出来的临时记录不能被写回元数据，
+    // 否则会在一键安装后留下重复的“手动安装”条目。
+    let mut list = stored_records(root);
     list.retain(|r| !r.key.eq_ignore_ascii_case(&record.key));
     list.push(record.clone());
+    drop_shadowed_scanned(&mut list);
     save_installed(root, &list)?;
     Ok(record)
 }
@@ -2033,7 +2092,7 @@ where
         return Err("还没有选择游戏目录".to_string());
     }
     let root = Path::new(game_root);
-    let mut list = load_installed(game_root);
+    let mut list = stored_records(root);
     let mut installed = Vec::new();
 
     for file in files {
@@ -2153,6 +2212,7 @@ where
     if installed.is_empty() {
         return Err("没有可安装的 Mod 文件（仅支持 .zip / .dll）".to_string());
     }
+    drop_shadowed_scanned(&mut list);
     save_installed(root, &list)?;
     Ok(installed)
 }
@@ -2296,10 +2356,11 @@ pub fn uninstall(game_root: &str, key: &str) -> Result<(), String> {
     // 整个包目录树一起删；框架包连 BepInEx 本体一起移除。
     remove_record_dirs(root, &record);
     cleanup_empty_dirs(game_root);
-    let remain: Vec<_> = list
+    let mut remain: Vec<_> = stored_records(root)
         .into_iter()
         .filter(|r| !r.key.eq_ignore_ascii_case(key))
         .collect();
+    drop_shadowed_scanned(&mut remain);
     if remain.is_empty() {
         // 全部卸完时不要再写回元数据，否则会把刚删空的 BepInEx 又创建出来。
         let _ = std::fs::remove_file(metadata_path(root));
@@ -2661,6 +2722,79 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(install_source(&legacy_manual), ModSource::Manual);
+    }
+
+    #[test]
+    fn duplicate_scanned_record_does_not_override_online_badge() {
+        use crate::backend::mods::ModSource;
+
+        let root = temp_root("duplicate-scanned-badge");
+        let plugin = root.join("BepInEx/plugins/SilksongSkinCreators-Stitchwork");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(plugin.join("Stitchwork.dll"), b"dll").unwrap();
+
+        let real = cfg_record(
+            "SilksongSkinCreators-Stitchwork",
+            "Stitchwork",
+            "SilksongSkinCreators-Stitchwork",
+            vec![InstalledFile {
+                rel: "BepInEx/plugins/SilksongSkinCreators-Stitchwork/Stitchwork.dll".into(),
+                sha256: String::new(),
+            }],
+            false,
+        );
+        let mut scanned = real.clone();
+        scanned.key = "local-dir-SilksongSkinCreators-Stitchwork".into();
+        scanned.namespace = "手动安装".into();
+        scanned.files.clear();
+        scanned.installed_at.clear();
+        save_installed(&root, &[real, scanned]).unwrap();
+
+        let list = load_installed(root.to_str().unwrap());
+        let matches: Vec<_> = list.iter().filter(|r| r.name == "Stitchwork").collect();
+        assert_eq!(matches.len(), 1, "同一个 Mod 不应同时有手动和一键安装记录");
+        assert_eq!(install_source(matches[0]), ModSource::OneClick);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn one_click_install_does_not_persist_scanned_manual_record() {
+        use crate::backend::mods::ModSource;
+
+        let root = temp_root("install-no-scanned-record");
+        let existing = root.join("BepInEx/plugins/Owner-Stitch");
+        std::fs::create_dir_all(&existing).unwrap();
+        std::fs::write(existing.join("Old.dll"), b"old").unwrap();
+
+        let package = root.join("Stitch.zip");
+        {
+            let file = std::fs::File::create(&package).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let options: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file("README.md", options).unwrap();
+            zip.write_all(b"# Stitch").unwrap();
+            zip.finish().unwrap();
+        }
+        let item = ThunderMod {
+            namespace: "Owner".into(),
+            name: "Stitch".into(),
+            version: "1.0.0".into(),
+            ..Default::default()
+        };
+        let record = install_package(&package, root.to_str().unwrap(), &item).unwrap();
+        assert_eq!(install_source(&record), ModSource::OneClick);
+
+        let saved = read_records(&metadata_path(&root));
+        assert!(
+            !saved.keys().any(|key| key.starts_with("local-dir-") && key.ends_with("-Stitch")),
+            "一键安装不能把扫描出来的手动记录写回元数据"
+        );
+        let list = load_installed(root.to_str().unwrap());
+        let matches: Vec<_> = list.iter().filter(|r| r.name == "Stitch").collect();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(install_source(matches[0]), ModSource::OneClick);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3104,6 +3238,27 @@ mod tests {
         assert!(record.description.contains("SoloMod.dll"));
         assert!(root.join("BepInEx/plugins/SoloMod/SoloMod.dll").is_file());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn thunderstore_json_requests_use_per_url_route_and_retry_5xx() {
+        let src = include_str!("thunderstore.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = code
+            .find("fn get_json(")
+            .expect("应有 Thunderstore JSON 请求入口");
+        let end = code[start..]
+            .find("\nfn ")
+            .map(|offset| start + offset)
+            .unwrap_or(code.len());
+        let block = &code[start..end];
+        assert!(
+            block.contains("net::agent_for(url)"),
+            "必须按目标 URL 选路，不能固定走系统代理"
+        );
+        assert!(!block.contains("net::agent()"), "不能再用 GitHub 路由请求 Thunderstore");
+        assert!(block.contains("for attempt in 0..3u32"), "5xx 应自动重试");
+        assert!(block.contains("ureq::Error::Status(502 | 503 | 504, _)"));
     }
 
     #[test]

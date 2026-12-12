@@ -286,7 +286,15 @@ impl AppRoot {
                         // 与丝之歌在线页完全同一工具栏：搜索独占首行，按钮放第二行。
                         online_toolbar()
                             .child(
-                                row().child(div().flex_1().min_w(px(0.)).child(self.online_search.clone())),
+                                row().child(
+                                    div().flex_1().min_w(px(0.)).child(
+                                        self.search_field_with_clear(
+                                            self.online_search.clone(),
+                                            "online-search-clear",
+                                            cx,
+                                        ),
+                                    ),
+                                ),
                             )
                             // 第二行：排序 / 筛选 / 刷新 / 数量（去掉一键翻译）。
                             .child(
@@ -372,7 +380,26 @@ impl AppRoot {
                                     .child(icon("box", 17., ACCENT))
                                     .child(title("模组列表"))
                                     .child(div().flex_1())
-                                    .child(faint(format!("{} / {total}", rows_data.len()))),
+                                    .child({
+                                        let labels = self.state.online_install_labels();
+                                        let label =
+                                            labels[self.state.online_install_filter as usize]
+                                                .clone();
+                                        btn(format!("{label}  ▾"), Btn::Subtle)
+                                            .id("btn-online-install-filter")
+                                            .on_click(cx.listener(
+                                                |this, event: &gpui::ClickEvent, _, cx| {
+                                                    let pos = event.position();
+                                                    this.state.close_dropdowns();
+                                                    this.state.dropdown_origin = Some(gpui::point(
+                                                        pos.x - px(70.),
+                                                        pos.y + px(20.),
+                                                    ));
+                                                    this.state.online_install_filter_open = true;
+                                                    cx.notify();
+                                                },
+                                            ))
+                                    }),
                             )
                             .child(
                                 div()
@@ -404,7 +431,7 @@ impl AppRoot {
             )
     }
 
-    /// 抽屉内容：依赖、联动与说明滚动，安装 / README 按钮固定底栏。
+    /// 抽屉内容：依赖、联动与 README 直接内嵌滚动，安装 / 外链按钮固定底栏。
     pub(crate) fn hollow_online_detail(
         &mut self,
         key: &str,
@@ -438,6 +465,14 @@ impl AppRoot {
         let version = item.version.clone();
         let summary = item.summary().to_string();
         let repository = item.repository.clone();
+        // 详情一打开就补齐 README；已缓存或正在加载时 ensure 会直接跳过。
+        self.ensure_hollow_online_readme(name.clone(), repository.clone(), cx);
+        let readme = self.hollow_online_readmes.get(&name).cloned();
+        let auto_translate = self.state.settings.hollow_detail_auto_translate;
+        let readme_translating = self.hollow_detail_translating.as_deref() == Some(name.as_str());
+        let showing_readme_translated =
+            self.hollow_detail_showing_translated.as_deref() == Some(name.as_str());
+        let readme_translation = self.hollow_detail_translations.get(&name).cloned();
         let installed = self.state.installed_version(&item.name);
         let update_to = self.state.online_update_for(&item.name);
         let task = self.state.online.tasks.get(&item.name).cloned();
@@ -465,101 +500,110 @@ impl AppRoot {
             ""
         };
 
-        let mut deps_row = col().gap(px(4.));
+        // 与丝之歌详情一致：分隔线 + section_head + badge 芯片，不再用竖排圆点列表。
+        let mut deps_row = col().w_full().gap(px(6.));
         if !item.dependencies.is_empty() {
-            let mut list = col().gap(px(4.));
+            let mut deps = row().gap(px(5.)).flex_wrap();
             for dep in &item.dependencies {
-                let dep_color = if self.state.has_installed(dep) {
-                    (SUCCESS, SUCCESS)
-                } else if self
-                    .state
-                    .online
-                    .mods
-                    .iter()
-                    .any(|m| crate::state::name_key(&m.name) == crate::state::name_key(dep))
-                {
-                    (TEXT_MUTED, TEXT_FAINT)
+                let label = crate::pages::silksong::clean_md(dep);
+                if self.state.has_installed(&label) {
+                    deps = deps.child(
+                        row()
+                            .gap(px(4.))
+                            .child(badge(label, SUCCESS, SUCCESS_SOFT))
+                            .child(installed_dot()),
+                    );
                 } else {
-                    (DANGER, DANGER)
-                };
-                list = list.child(
-                    row()
-                        .gap(px(6.))
-                        .child(dot(dep_color.0))
-                        .child(
-                            div()
-                                .text_size(px(FS_XS))
-                                .text_color(rgb(dep_color.1))
-                                .child(dep.clone()),
-                        ),
-                );
+                    deps = deps.child(badge(label, ACCENT, ACCENT_SOFT));
+                }
             }
             deps_row = deps_row
-                .child(
-                    div()
-                        .text_size(px(FS_SM))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(TEXT))
-                        .child("依赖"),
-                )
-                .child(list);
+                .child(divider())
+                .child(section_head("link", "依赖"))
+                .child(deps);
         }
 
-        let mut integrations_row = col().gap(px(4.));
+        let mut integrations_row = col().w_full().gap(px(6.));
         if !item.integrations.is_empty() {
-            let mut list = col().gap(px(4.));
+            let mut integrations = row().gap(px(5.)).flex_wrap();
             for (integration_index, integration) in item.integrations.iter().enumerate() {
-                let integration_color = if self.state.has_installed(integration) {
-                    (SUCCESS, SUCCESS)
-                } else if self
-                    .state
-                    .online
-                    .mods
-                    .iter()
-                    .any(|m| crate::state::name_key(&m.name) == crate::state::name_key(integration))
-                {
-                    (TEXT_MUTED, TEXT_FAINT)
-                } else {
-                    (DANGER, DANGER)
-                };
                 let target = integration.clone();
-                list = list.child(
-                    row()
-                        .gap(px(6.))
-                        .cursor_pointer()
-                        .id(("integration", integration_index))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.state.online.query.clear();
-                            if let Some(index) = this.state.online_index_of(&target) {
-                                this.state.online.selected = index;
-                                this.state.detail_target =
-                                    Some(DetailTarget::HollowOnline(target.clone()));
-                            } else {
-                                this.state.log_info(format!(
-                                    "联动 Mod「{target}」不在当前目录中"
-                                ));
-                            }
-                            cx.notify();
-                        }))
-                        .child(dot(integration_color.0))
-                        .child(
-                            div()
-                                .text_size(px(FS_XS))
-                                .text_color(rgb(integration_color.1))
-                                .child(integration.clone()),
-                        ),
+                integrations = integrations.child(
+                    badge(
+                        crate::pages::silksong::clean_md(integration),
+                        ACCENT,
+                        ACCENT_SOFT,
+                    )
+                    .id(("hollow-integration", integration_index))
+                    .cursor_pointer()
+                    // 常态与「依赖」完全一致：蓝字 + 深蓝底。
+                    // 基础 text_color 会压住 hover 字色，所以只把底色提亮一档，蓝字仍清晰。
+                    .hover(|s| s.bg(rgb(0x20345A)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.online.query.clear();
+                        let field = this.online_search.clone();
+                        let _ = field.update(cx, |field, cx| field.clear(cx));
+                        if let Some(index) = this.state.online_index_of(&target) {
+                            this.state.online.selected = index;
+                            this.state.detail_target =
+                                Some(DetailTarget::HollowOnline(target.clone()));
+                        } else {
+                            this.state.log_info(format!(
+                                "联动 Mod「{target}」不在当前目录中"
+                            ));
+                        }
+                        cx.notify();
+                    })),
                 );
             }
             integrations_row = integrations_row
-                .child(
-                    div()
-                        .text_size(px(FS_SM))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(TEXT))
-                        .child(format!("联动 Mod · {}", item.integrations.len())),
-                )
-                .child(list);
+                .child(divider())
+                .child(section_head("link", "联动"))
+                .child(integrations);
         }
+
+        let readme_body: AnyElement = match readme {
+            Some(Ok((text, base_url))) if !text.trim().is_empty() => {
+                let display = if showing_readme_translated {
+                    readme_translation.clone().unwrap_or_else(|| text.clone())
+                } else {
+                    text.clone()
+                };
+                crate::app::markdown_view(
+                    &display,
+                    &base_url,
+                    crate::theme::DETAIL_DRAWER_W - 56.0,
+                    cx,
+                )
+                .into_any_element()
+            }
+            Some(Ok(_)) => div()
+                .w_full()
+                .text_size(px(FS_SM))
+                .text_color(rgb(TEXT_MUTED))
+                .child("这个 Mod 没有提供 README 文档。")
+                .into_any_element(),
+            Some(Err(error)) => div()
+                .w_full()
+                .text_size(px(FS_SM))
+                .text_color(rgb(DANGER))
+                .child(format!("README 加载失败：{error}"))
+                .into_any_element(),
+            None => div()
+                .w_full()
+                .text_size(px(FS_SM))
+                .text_color(rgb(TEXT_MUTED))
+                .child(if repository.trim().is_empty() {
+                    "这个 Mod 没有提供仓库地址，无法加载 README。"
+                } else {
+                    "README 加载中…"
+                })
+                .into_any_element(),
+        };
+        let translate_body = match self.hollow_online_readmes.get(&name) {
+            Some(Ok((text, _))) => text.clone(),
+            _ => String::new(),
+        };
 
         let body = col()
             .w_full()
@@ -613,27 +657,50 @@ impl AppRoot {
                             .child(badge(format!("大小 {size}"), TEAL, TEAL_SOFT)),
                     ),
             )
-            .child(divider())
             .child(description_box(if summary.is_empty() {
                 "这个 Mod 没有填写简介。".to_string()
             } else {
                 summary
             }))
             .child(deps_row)
-            .child(integrations_row);
+            .child(integrations_row)
+            .child(divider())
+            .child(section_head("book", "说明（README）"))
+            .child(readme_body);
 
+        let translate_name = name.clone();
         let actions = col()
             .w_full()
             .gap(px(8.))
+            .child(
+                row()
+                    .id("hollow-detail-auto-translate")
+                    .h(px(28.))
+                    .gap(px(8.))
+                    .items_center()
+                    .cursor_pointer()
+                    .px(px(2.))
+                    .rounded(px(R_SM))
+                    .hover(|s| s.bg(rgb(RAISED)))
+                    .child(filter_checkbox(auto_translate))
+                    .child(
+                        div()
+                            .text_size(px(FS_SM))
+                            .text_color(rgb(if auto_translate { SUCCESS } else { TEXT_MUTED }))
+                            .child("总是打开一键翻译"),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_hollow_detail_auto_translate(cx);
+                    })),
+            )
             .child(if let Some(task) = task {
                 let pause_key = item.name.clone();
                 let cancel_key = item.name.clone();
-                let pct = task.percent();
                 let status = task.status_text();
                 let paused = task.paused;
                 col()
                     .gap(px(6.))
-                    .child(progress_bar(pct))
+                    .child(progress_bar(task.percent()))
                     .child(
                         row()
                             .gap(px(6.))
@@ -643,11 +710,11 @@ impl AppRoot {
                                     .flex_1()
                                     .text_size(px(FS_XS))
                                     .text_color(rgb(TEXT_MUTED))
-                                    .child(format!("{status} · {pct}%")),
+                                    .child(status),
                             )
                             .child(
                                 btn(if paused { "继续" } else { "暂停" }, Btn::Subtle)
-                                    .w(px(64.))
+                                    .w(px(72.))
                                     .id("online-detail-pause")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.toggle_online_pause(pause_key.clone(), cx);
@@ -655,7 +722,7 @@ impl AppRoot {
                             )
                             .child(
                                 btn("取消", Btn::Subtle)
-                                    .w(px(64.))
+                                    .w(px(72.))
                                     .id("online-detail-cancel")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.cancel_online(cancel_key.clone(), cx);
@@ -663,56 +730,79 @@ impl AppRoot {
                             ),
                     )
                     .into_any_element()
-            } else if installed.is_some() && update_to.is_none() {
-                div().into_any_element()
-            } else if update_to.is_some() && can_install {
-                btn_icon(
-                    format!("更新到 v{}", update_to.clone().unwrap_or_default()),
-                    "download",
-                    Btn::Primary,
-                )
-                .w_full()
-                .id("btn-online-install")
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.install_online(selected_index, cx);
-                    cx.notify();
-                }))
-                .into_any_element()
-            } else if update_to.is_some() {
-                btn_disabled_icon(install_disabled_hint, "download")
+            } else if let Some(update) = update_to.clone() {
+                if can_install {
+                    btn_icon(format!("更新到 v{update}"), "download", Btn::Primary)
+                        .w_full()
+                        .id("online-detail-install")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.install_online(selected_index, cx);
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                } else {
+                    btn_disabled_icon(install_disabled_hint, "download")
+                        .w_full()
+                        .id("online-detail-install")
+                        .into_any_element()
+                }
+            } else if installed.is_some() {
+                btn_disabled("已安装")
                     .w_full()
+                    .text_color(rgb(SUCCESS))
+                    .id("online-detail-install")
+                    .into_any_element()
+            } else if can_install {
+                let install_index = selected_index;
+                btn_icon("安装", "download", Btn::Primary)
+                    .w_full()
+                    .id("online-detail-install")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.install_online(install_index, cx);
+                        cx.notify();
+                    }))
                     .into_any_element()
             } else {
-                div().into_any_element()
+                btn_disabled_icon(install_disabled_hint, "download")
+                    .w_full()
+                    .id("online-detail-install")
+                    .into_any_element()
+            })
+            .when(!repository.is_empty(), |actions| {
+                let repo = repository.clone();
+                actions.child(
+                    btn_icon("在 GitHub 打开", "external", Btn::Subtle)
+                        .w_full()
+                        .id("online-detail-open")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Err(e) = crate::backend::launch::open_url_direct(&repo) {
+                                this.state.log_error(e);
+                            }
+                            cx.notify();
+                        })),
+                )
             })
             .child(
-                row()
-                    .gap(px(6.))
-                    .flex_wrap()
-                    .when(!repository.is_empty(), |d| {
-                        let repo = repository.clone();
-                        let mod_name = name.clone();
-                        d.child(
-                            btn_icon("README 文档", "book", Btn::Subtle)
-                                .id("btn-online-readme")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_mod_readme(mod_name.clone(), None, repo.clone(), cx);
-                                })),
-                        )
-                    })
-                    .when(!repository.is_empty(), |d| {
-                        let repo = repository.clone();
-                        d.child(
-                            btn_icon("Mod 仓库", "github", Btn::Subtle)
-                                .id("btn-online-repo")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Err(e) = crate::backend::launch::open_url(&repo) {
-                                        this.state.log_error(e);
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                    }),
+                btn_icon(
+                    if readme_translating {
+                        "翻译中…".to_string()
+                    } else if showing_readme_translated {
+                        "显示原文".to_string()
+                    } else {
+                        "一键翻译".to_string()
+                    },
+                    "sparkle",
+                    Btn::Subtle,
+                )
+                .w_full()
+                .id("hollow-detail-translate")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_hollow_detail_translate(
+                        translate_name.clone(),
+                        translate_body.clone(),
+                        cx,
+                    );
+                })),
             );
 
         DetailSections {
@@ -737,11 +827,14 @@ mod tests {
                 && code.contains(".child(badge("),
             "工具栏应与丝之歌同款：搜索独占一行，第二行带数量徽章"
         );
+        let detail_start = code
+            .find("pub(crate) fn hollow_online_detail(")
+            .unwrap_or(code.len());
+        let toolbar_code = &code[..detail_start];
         assert!(
-            !code.contains("silk-list-translate")
-                && !code.contains("toggle_silk_list_translate")
-                && !code.contains("btn_icon(\"一键翻译\""),
-            "空洞骑士在线页不应有一键翻译按钮"
+            !toolbar_code.contains("silk-list-translate")
+                && !toolbar_code.contains("toggle_silk_list_translate"),
+            "一键翻译只能放在详情抽屉，不能塞进在线列表工具栏"
         );
         assert!(
             !code.contains("OnlineFilter") && !code.contains("online_chips"),
@@ -771,6 +864,17 @@ mod tests {
             "列表标题必须用与顶部相同的图标尺寸/间距，并随 18px 列表边距一起对齐"
         );
         assert!(
+            code.contains("btn-online-install-filter")
+                && code.contains("online_install_labels()")
+                && !code.contains("faint(format!(\"{} / {total}\", rows_data.len()))"),
+            "模组列表右侧应是带数量的安装状态下拉，不再是 x/total 文本"
+        );
+        assert!(
+            !code.contains(".silk_filtered()")
+                && code.contains("self.state.online_install_filter as usize"),
+            "空洞在线列表应按当前安装状态筛选"
+        );
+        assert!(
             code.contains(".track_scroll(&scroll_bounds)")
                 && code.contains("Scrollbar::new_with_bounds("),
             "在线列表滚动条必须按卡片几何定位，不能压住列表行"
@@ -781,7 +885,7 @@ mod tests {
             .find("} else if self.state.online_filter_open {")
             .expect("应有筛选下拉");
         let menu_end = app[menu_start..]
-            .find("} else if self.state.online_sort_open {")
+            .find("} else if self.state.online_install_filter_open {")
             .map(|offset| menu_start + offset)
             .unwrap_or(app.len());
         let menu = &app[menu_start..menu_end];
@@ -796,6 +900,21 @@ mod tests {
                 && menu.contains("Scrollbar::new(filter_scroll, filter_scrollbar_drag)"),
             "空洞骑士筛选弹窗必须和丝之歌同款：复选框、⊘ 排除、固定清除按钮、滚动条"
         );
+        let install_start = app
+            .find("} else if self.state.online_install_filter_open {")
+            .expect("应有安装状态下拉");
+        let install_end = app[install_start..]
+            .find("} else if self.state.silk_install_filter_open {")
+            .map(|offset| install_start + offset)
+            .unwrap_or(app.len());
+        let install = &app[install_start..install_end];
+        assert!(
+            install.contains("online-install-filter-menu")
+                && install.contains("online_install_labels()")
+                && install.contains("OnlineInstallFilter::ALL.iter().zip(labels)")
+                && install.contains("online-install-filter-option"),
+            "安装状态下拉应列出全部/已安装/未安装/待更新及各自数量"
+        );
         let state = include_str!("../state.rs");
         let state = state.split("#[cfg(test)]").next().unwrap_or(state);
         assert!(
@@ -805,6 +924,96 @@ mod tests {
                 && state.contains("pub online_included_tags:")
                 && state.contains("pub online_excluded_tags:"),
             "状态里应彻底删除 OnlineFilter 和单标签，改为包含/排除双集合"
+        );
+    }
+
+    #[test]
+    fn hollow_online_detail_shows_inline_readme_and_silk_style_actions() {
+        let src = include_str!("online.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = code
+            .find("pub(crate) fn hollow_online_detail(")
+            .expect("应有空洞骑士在线详情");
+        let detail = &code[start..];
+        for needle in [
+            "self.ensure_hollow_online_readme(name.clone(), repository.clone(), cx)",
+            "self.hollow_online_readmes.get(&name).cloned()",
+            "crate::app::markdown_view(",
+            "crate::theme::DETAIL_DRAWER_W - 56.0",
+            "section_head(\"book\", \"说明（README）\")",
+        ] {
+            assert!(detail.contains(needle), "详情应自动加载并内嵌 README: {needle}");
+        }
+        let deps = detail.find(".child(deps_row)").expect("详情应保留依赖区");
+        let integrations = detail
+            .find(".child(integrations_row)")
+            .expect("详情应保留联动区");
+        let readme = detail
+            .find("section_head(\"book\", \"说明（README）\")")
+            .expect("详情应有 README 区");
+        assert!(
+            deps < integrations && integrations < readme,
+            "依赖和联动必须放在简介后、README 前"
+        );
+        for needle in [
+            "section_head(\"link\", \"依赖\")",
+            "section_head(\"link\", \"联动\")",
+            "crate::pages::silksong::clean_md(dep)",
+            "crate::pages::silksong::clean_md(integration)",
+        ] {
+            assert!(
+                detail.contains(needle),
+                "空洞详情依赖/联动应与丝之歌同为分隔线 + 标题 + badge 芯片: {needle}"
+            );
+        }
+        assert!(
+            !detail.contains("btn-online-readme")
+                && !detail.contains("open_mod_readme")
+                && !detail.contains("\"README 文档\""),
+            "README 不能再靠点击按钮弹窗"
+        );
+        for needle in [
+            ".w_full()",
+            "btn_icon(\"安装\", \"download\", Btn::Primary)",
+            "btn_disabled(\"已安装\")",
+            ".id(\"online-detail-install\")",
+            "btn_icon(\"在 GitHub 打开\", \"external\", Btn::Subtle)",
+            ".id(\"online-detail-open\")",
+            "crate::backend::launch::open_url_direct(&repo)",
+            "id(\"hollow-detail-auto-translate\")",
+            "总是打开一键翻译",
+            "toggle_hollow_detail_auto_translate(cx)",
+            "id(\"hollow-detail-translate\")",
+            "toggle_hollow_detail_translate(",
+        ] {
+            assert!(detail.contains(needle), "详情按钮应复刻丝之歌整行样式: {needle}");
+        }
+    }
+
+    #[test]
+    fn hollow_integration_hover_keeps_text_readable() {
+        let src = include_str!("online.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = code
+            .find("let mut integrations = row()")
+            .expect("应有联动标签渲染");
+        let end = code
+            .find("integrations_row = integrations_row")
+            .expect("应能定位联动标签末尾");
+        let block = &code[start..end];
+        assert!(
+            block.contains("ACCENT,") && block.contains("ACCENT_SOFT,"),
+            "联动标签常态必须与依赖一致：蓝字 + 深蓝底"
+        );
+        assert!(
+            block.contains(".hover(|s| s.bg(rgb(0x20345A)))"),
+            "悬停只把底色提亮一档，保持蓝字清晰"
+        );
+        assert!(
+            !block.contains(".hover(|s| s.bg(rgb(ACCENT_HOVER)))")
+                && !block.contains(".text_color(rgb(BG))")
+                && !block.contains("ACCENT_DEEP"),
+            "不能再出现浅蓝底蓝字，也不能改常态文字颜色"
         );
     }
 }

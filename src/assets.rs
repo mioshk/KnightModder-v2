@@ -28,6 +28,8 @@ const ICONS: &[(&str, &[u8])] = icon_set![
 const ART: &[(&str, &[u8])] = &[
     ("367520_header.jpg", include_bytes!("../assets/art/367520_header.jpg") as &[u8]),
     ("1030300_header.jpg", include_bytes!("../assets/art/1030300_header.jpg") as &[u8]),
+    ("hollow_hero.png", include_bytes!("../assets/art/hollow_hero.png") as &[u8]),
+    ("silksong_hero.png", include_bytes!("../assets/art/silksong_hero.png") as &[u8]),
 ];
 
 pub struct Assets;
@@ -91,6 +93,16 @@ mod tests {
         let assets = Assets;
         for path in ["art/367520_header.jpg", "art/1030300_header.jpg"] {
             let bytes = assets.load(path).unwrap().expect("内置封面缺失");
+            assert!(bytes.len() > 1024);
+        }
+    }
+
+    #[test]
+    fn hero_game_icons_are_bundled() {
+        let assets = Assets;
+        for path in ["art/hollow_hero.png", "art/silksong_hero.png"] {
+            let bytes = assets.load(path).unwrap().expect("HERO 游戏图标缺失");
+            assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G']));
             assert!(bytes.len() > 1024);
         }
     }

@@ -2,7 +2,7 @@
 //! 数据换成 Thunderstore 社区包。
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
@@ -13,7 +13,7 @@ use gpui::{
 use crate::app::AppRoot;
 use crate::backend::mods::ModSource;
 use crate::backend::thunderstore::{self, ThunderMod};
-use crate::backend::{config, launch};
+use crate::backend::{art, config, launch, mods};
 use crate::pages::detail::DetailSections;
 use crate::pages::local_common as common;
 use crate::state::{version_transition, DetailTarget, Dialog, DialogAction};
@@ -50,18 +50,120 @@ fn silk_list_display_texts(
 
 impl AppRoot {
     pub(crate) fn silk_home_view(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let path = if self.state.silksong_game_path.is_empty() {
-            "未选择游戏路径".to_string()
-        } else {
+        let has_path = !self.state.silksong_game_path.is_empty();
+        let path = if has_path {
             self.state.silksong_game_path.clone()
-        };
-        let installed = self.state.silk.installed.len();
-        let downloads = self.state.settings.silk_downloads.clone();
-        let plugins = if self.state.silksong_game_path.is_empty() {
-            "选择目录后显示".to_string()
         } else {
-            format!("{}\\BepInEx\\plugins", self.state.silksong_game_path.trim_end_matches(['\\', '/']))
+            "未选择游戏路径".to_string()
         };
+        let downloads = self.state.settings.silk_downloads.clone();
+        let plugins = if has_path {
+            format!(
+                "{}\\BepInEx\\plugins",
+                self.state.silksong_game_path.trim_end_matches(['\\', '/'])
+            )
+        } else {
+            "选择目录后显示".to_string()
+        };
+
+        // 丝之歌与空洞骑士各有独立笔记文件，但共用同一个图片目录。
+        let note_path = if has_path || !config::notes_file_override("silk").is_empty() {
+            mods::notes_file_for_key("silk", Path::new(&self.state.silksong_game_path))
+                .to_string_lossy()
+                .to_string()
+        } else {
+            "未选择游戏路径".to_string()
+        };
+        let image_dir = config::note_images_dir().to_string_lossy().to_string();
+
+        // ---------- HERO：游戏图标 + 标题 + 快捷操作 ----------
+        let hero = card()
+            .relative()
+            .w_full()
+            .p(px(18.))
+            .gap(px(16.))
+            .overflow_hidden()
+            .child(
+                div()
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(12.))
+                    .bottom(px(12.))
+                    .w(px(3.))
+                    .rounded_full()
+                    .bg(rgb(if has_path { VIOLET } else { TEXT_FAINT })),
+            )
+            .child(
+                row()
+                    .gap(px(16.))
+                    .flex_wrap()
+                    .items_center()
+                    .child(
+                        div()
+                            .size(px(64.))
+                            .flex_shrink_0()
+                            .p(px(10.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(R_LG))
+                            .bg(rgb(VIOLET_SOFT))
+                            .border_1()
+                            .border_color(rgb(BORDER_STRONG))
+                            .child(
+                                img(art::hero_icon_asset(true))
+                                    .w_full()
+                                    .h_full()
+                                    .object_fit(ObjectFit::Contain),
+                            ),
+                    )
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w(px(280.))
+                            .gap(px(6.))
+                            .items_start()
+                            .child(
+                                div()
+                                    .text_size(px(FS_XL))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT))
+                                    .child("空洞骑士：丝之歌"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(FS_BASE))
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child("Thunderstore 插件、BepInEx 与笔记，集中在这里打理。"),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .flex_shrink_0()
+                            .child(
+                                btn_icon("启动游戏", "play", Btn::Subtle)
+                                    .id("silk-hero-launch")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.launch_game(false, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                btn_icon("打开目录", "folder", Btn::Ghost)
+                                    .id("silk-hero-open-dir")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let dir = PathBuf::from(&this.state.silksong_game_path);
+                                        this.open_in_shell(if dir.as_os_str().is_empty() {
+                                            None
+                                        } else {
+                                            Some(dir)
+                                        }, "游戏目录");
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
 
         div()
             .id("silk-home-scroll")
@@ -71,30 +173,7 @@ impl AppRoot {
                 col()
                     .gap(px(14.))
                     .p(px(20.))
-                    .child(
-                        card().p(px(12.)).child(
-                            row()
-                                .gap(px(14.))
-                                .items_center()
-                                .child(
-                                    col().gap(px(6.)).child(
-                                        row()
-                                            .gap(px(8.))
-                                            .child(
-                                                div()
-                                                    .text_size(px(FS_TITLE))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(TEXT))
-                                                    .child("空洞骑士：丝之歌"),
-                                            )
-                                            .child(badge("BepInEx", ACCENT_HOVER, ACCENT_SOFT)),
-                                    ),
-                                )
-                                .child(div().flex_1())
-                                .child(stat_block("box", format!("{installed}"), "已装插件", ACCENT_HOVER))
-                                .child(stat_block("cloud", "TS", "Thunderstore", CYAN)),
-                        ),
-                    )
+                    .child(hero)
                     .child(
                         card()
                             .p(px(16.))
@@ -128,6 +207,75 @@ impl AppRoot {
                             )
                             .child(divider())
                             .child(faint(format!("插件目录：{plugins}"))),
+                    )
+                    .child(
+                        card()
+                            .p(px(16.))
+                            .gap(px(10.))
+                            .child(section_head("book", "笔记与图片"))
+                            .child(path_setting_row(
+                                "丝之歌笔记",
+                                "book",
+                                ACCENT_HOVER,
+                                note_path,
+                                vec![
+                                    btn("更改", Btn::Subtle)
+                                        .id("silk-btn-note-file-change")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pick_notes_file("silk", cx);
+                                            cx.notify();
+                                        })),
+                                    btn("打开", Btn::Ghost)
+                                        .id("silk-btn-note-file-open")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let file = mods::notes_file_for_key(
+                                                "silk",
+                                                Path::new(&this.state.silksong_game_path),
+                                            );
+                                            let parent = file
+                                                .parent()
+                                                .filter(|p| !p.as_os_str().is_empty())
+                                                .map(|p| p.to_path_buf());
+                                            this.open_in_shell(parent, "笔记目录");
+                                            cx.notify();
+                                        })),
+                                    btn("恢复默认", Btn::Ghost)
+                                        .id("silk-btn-note-file-reset")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.reset_notes_file("silk", cx);
+                                            cx.notify();
+                                        })),
+                                ],
+                            ))
+                            .child(path_setting_row(
+                                "笔记图片",
+                                "image",
+                                SUCCESS,
+                                image_dir,
+                                vec![
+                                    btn("更改", Btn::Subtle)
+                                        .id("silk-btn-note-images-change")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pick_note_images_dir(cx);
+                                            cx.notify();
+                                        })),
+                                    btn("打开", Btn::Ghost)
+                                        .id("silk-btn-note-images-open")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let dir = config::note_images_dir();
+                                            let _ = std::fs::create_dir_all(&dir);
+                                            this.open_in_shell(Some(dir), "笔记图片目录");
+                                            cx.notify();
+                                        })),
+                                    btn("恢复默认", Btn::Ghost)
+                                        .id("silk-btn-note-images-reset")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.reset_note_images_dir(cx);
+                                            cx.notify();
+                                        })),
+                                ],
+                            ))
+                            .child(faint("恢复默认只切换路径，不会删除已经写好的笔记或图片。")),
                     )
                     .child(
                         card()
@@ -197,6 +345,13 @@ impl AppRoot {
             .silk
             .filtered_installed()
             .into_iter()
+            .filter(|record| {
+                self.state.silk.local_kind != 3
+                    || mods::has_note_data(
+                        &self.state.silksong_game_path,
+                        &record.key,
+                    )
+            })
             .map(|record| {
                 let icon = mod_info
                     .get(&record.key.to_ascii_lowercase())
@@ -445,7 +600,11 @@ impl AppRoot {
                 div()
                     .flex_1()
                     .min_w(px(180.))
-                    .child(self.silk_local_search.clone()),
+                    .child(self.search_field_with_clear(
+                        self.silk_local_search.clone(),
+                        "silk-local-search-clear",
+                        cx,
+                    )),
             )
             .child(
                 common::install_files_button("silk-btn-install-mod").on_click(cx.listener(
@@ -464,14 +623,25 @@ impl AppRoot {
                 ),
             );
 
-        // 第二行：与空洞骑士一致的全部 / 已启用 / 已停用。
+        // 第二行：与空洞骑士一致的全部 / 已启用 / 已停用 / 笔记。
         let kind = self.state.silk.local_kind;
+        let silk_game_path = self.state.silksong_game_path.clone();
+        let noted = installed
+            .iter()
+            .filter(|r| mods::has_note_data(&silk_game_path, &r.key))
+            .count();
         let labels = common::filter_labels(
             installed.len(),
             installed.iter().filter(|r| r.enabled).count(),
+            noted,
         );
         let mut chips = row().gap(px(2.)).flex_shrink_0();
-        for (value, label) in [(0u8, labels[0].clone()), (1, labels[1].clone()), (2, labels[2].clone())] {
+        for (value, label) in [
+            (0u8, labels[0].clone()),
+            (1, labels[1].clone()),
+            (2, labels[2].clone()),
+            (3, labels[3].clone()),
+        ] {
             chips = chips.child(
                 chip(label, kind == value)
                     .id(("silk-local-kind", value as usize))
@@ -748,12 +918,17 @@ impl AppRoot {
         } else {
             game_root.join("BepInEx").join("plugins").join(&record.folder)
         };
-        let config_dir = game_root.join("BepInEx").join("config");
         let config_file = if self.state.silksong_game_path.is_empty() {
             None
         } else {
             thunderstore::find_config_file(&self.state.silksong_game_path, &record)
         };
+
+        let note_key = record.key.clone();
+        let note_game_path = self.state.silksong_game_path.clone();
+        let note = mods::read_note_data(&note_game_path, &note_key);
+        let has_note = !note.is_empty();
+        let note_card = self.note_detail_card(&note, "silk-note-detail-image", cx);
 
         let body = col()
             .w_full()
@@ -818,7 +993,8 @@ impl AppRoot {
             .child(faint(format!(
                 "作者 / 团队：{} · 安装于 {}",
                 record.namespace, record.installed_at
-            )));
+            )))
+            .when(has_note, |d| d.child(note_card));
 
         let actions = col()
             .w_full()
@@ -839,14 +1015,6 @@ impl AppRoot {
                 "silk-local-config",
                 cx,
             ))
-            .child({
-                let target = config_dir.clone();
-                common::settings_dir_button("silk-local-settings-dir")
-                    .w_full()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_silk_folder(target.to_string_lossy().into_owned(), cx);
-                    }))
-            })
             .when_some(update_to.clone(), |col, update| {
                 col.child(
                     common::update_button(
@@ -858,7 +1026,13 @@ impl AppRoot {
                         this.update_silk(key_for_update.clone(), cx);
                     })),
                 )
-            });
+            })
+            .child(self.note_edit_button(
+                "btn-silk-note",
+                note_key.clone(),
+                note_game_path.clone(),
+                cx,
+            ));
 
         DetailSections {
             body: body.into_any_element(),
@@ -900,8 +1074,7 @@ impl AppRoot {
         let translated_descriptions = self.state.silk.translated_descriptions.clone();
         let rows: Vec<(String, String, String, String, String, u64, String, bool, Option<String>)> = self
             .state
-            .silk
-            .filtered()
+            .silk_filtered()
             .into_iter()
             .map(|m| {
                 let installed = self.state.silk_installed_version(&m.key());
@@ -989,6 +1162,8 @@ impl AppRoot {
                 .is_detail_target(&DetailTarget::SilkOnline(key.clone()));
             let task = self.state.silk.tasks.get(key).cloned();
             let pick_key = key.clone();
+            let install_key = key.clone();
+            let update_to = self.state.silk_update_for(key);
             // 按钮和选中区是兄弟节点：嵌套 click 在 gpui 下常只有一层收到事件。
             let action: AnyElement = if let Some(task) = task {
                 let pause_key = key.clone();
@@ -1030,8 +1205,30 @@ impl AppRoot {
                             })),
                     )
                     .into_any_element()
+            } else if update_to.is_some() {
+                btn("更新", Btn::Subtle)
+                    .w(px(64.))
+                    .id(("silk-online-row-action", index))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.install_silk(install_key.clone(), cx);
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            } else if installed.is_some() {
+                btn_disabled("已安装")
+                    .w(px(64.))
+                    .text_color(rgb(SUCCESS))
+                    .id(("silk-online-row-action", index))
+                    .into_any_element()
             } else {
-                div().into_any_element()
+                btn("安装", Btn::Primary)
+                    .w(px(64.))
+                    .id(("silk-online-row-action", index))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.install_silk(install_key.clone(), cx);
+                        cx.notify();
+                    }))
+                    .into_any_element()
             };
             list = list.child(
                 row()
@@ -1124,7 +1321,11 @@ impl AppRoot {
                                 div()
                                     .flex_1()
                                     .min_w(px(0.))
-                                    .child(self.silk_search.clone()),
+                                    .child(self.search_field_with_clear(
+                                        self.silk_search.clone(),
+                                        "silk-search-clear",
+                                        cx,
+                                    )),
                             ),
                     )
                     // 第二行：排序 / 筛选 / 翻译 / 刷新 / 数量。
@@ -1229,7 +1430,25 @@ impl AppRoot {
                             .child(icon("box", 17., ACCENT))
                             .child(title("模组列表"))
                             .child(div().flex_1())
-                            .child(faint(format!("{} / {total}", rows.len()))),
+                            .child({
+                                let labels = self.state.silk_install_labels();
+                                let label =
+                                    labels[self.state.silk_install_filter as usize].clone();
+                                btn(format!("{label}  ▾"), Btn::Subtle)
+                                    .id("btn-silk-install-filter")
+                                    .on_click(cx.listener(
+                                        |this, event: &gpui::ClickEvent, _, cx| {
+                                            let pos = event.position();
+                                            this.state.close_dropdowns();
+                                            this.state.dropdown_origin = Some(gpui::point(
+                                                pos.x - px(70.),
+                                                pos.y + px(20.),
+                                            ));
+                                            this.state.silk_install_filter_open = true;
+                                            cx.notify();
+                                        },
+                                    ))
+                            }),
                     )
                     .child(
                         div()
@@ -1306,7 +1525,6 @@ impl AppRoot {
             body_text
         };
         let detail_translating = self.state.silk.detail_translating;
-        let detail_ready = !item.download_url.is_empty();
         let website = item.website_url.clone();
         let mut header_links = row()
             .gap(px(6.))
@@ -1401,7 +1619,23 @@ impl AppRoot {
         if !item.dependencies.is_empty() {
             let mut deps = row().gap(px(5.)).flex_wrap();
             for dep in &item.dependencies {
-                deps = deps.child(badge(clean_md(dep), ACCENT, ACCENT_SOFT));
+                let label = clean_md(dep);
+                let installed = thunderstore::parse_dependency(dep)
+                    .and_then(|(namespace, name, _)| {
+                        self.state
+                            .silk_installed_version(&format!("{namespace}-{name}"))
+                    })
+                    .is_some();
+                if installed {
+                    deps = deps.child(
+                        row()
+                            .gap(px(4.))
+                            .child(badge(label, SUCCESS, SUCCESS_SOFT))
+                            .child(installed_dot()),
+                    );
+                } else {
+                    deps = deps.child(badge(label, ACCENT, ACCENT_SOFT));
+                }
             }
             body = body
                 .child(divider())
@@ -1483,11 +1717,6 @@ impl AppRoot {
                 btn_disabled("已安装")
                     .w_full()
                     .text_color(rgb(SUCCESS))
-                    .id("silk-online-install")
-                    .into_any_element()
-            } else if self.state.silk.detail_loading && !detail_ready {
-                btn_disabled("详情加载中…")
-                    .w_full()
                     .id("silk-online-install")
                     .into_any_element()
             } else {
@@ -1669,7 +1898,7 @@ fn meta_chip(text: impl Into<gpui::SharedString>) -> Div {
 }
 
 /// 极简 Markdown 清理：去掉标题/引用/列表标记与链接语法，保留可读文字。
-fn clean_md(line: &str) -> String {
+pub(crate) fn clean_md(line: &str) -> String {
     let mut text = line.trim();
     loop {
         let next = text
@@ -1724,7 +1953,8 @@ fn clean_md(line: &str) -> String {
 }
 
 /// 把 README 按行渲染成有层级的文本，避免整块原始 Markdown 糊在一起。
-fn readme_view(body: &str) -> Div {
+/// 空洞骑士在线详情也复用这份渲染，保证两种详情的说明区样式一致。
+pub(crate) fn readme_view(body: &str) -> Div {
     let mut view = col().gap(px(5.));
     for raw in body.lines() {
         let trimmed = raw.trim();
@@ -1881,6 +2111,32 @@ mod tests {
                 && before_header.contains(".gap(px(10.))"),
             "列表标题必须用与顶部相同的图标尺寸/间距，并随 18px 列表边距一起对齐"
         );
+        assert!(
+            code.contains("btn-silk-install-filter")
+                && code.contains("silk_install_labels()")
+                && !code.contains("faint(format!(\"{} / {total}\", rows.len()))"),
+            "模组列表右侧应是带数量的安装状态下拉，不再是 x/total 文本"
+        );
+        assert!(
+            code.contains(".silk_filtered()") && !code.contains(".silk\n            .filtered()"),
+            "丝之歌在线列表应按当前安装状态筛选"
+        );
+        let app = include_str!("../app.rs");
+        let app = app.split("#[cfg(test)]").next().unwrap_or(app);
+        let install_start = app
+            .find("} else if self.state.silk_install_filter_open {")
+            .expect("应有丝之歌安装状态下拉");
+        let install_end = app[install_start..]
+            .find("} else if self.state.online_sort_open {")
+            .map(|offset| install_start + offset)
+            .unwrap_or(app.len());
+        let install = &app[install_start..install_end];
+        assert!(
+            install.contains("silk-install-filter-menu")
+                && install.contains("silk_install_labels()")
+                && install.contains("silk-install-filter-option"),
+            "丝之歌安装状态下拉应列出全部/已安装/未安装/待更新及各自数量"
+        );
         let widgets = include_str!("../widgets.rs");
         let widgets = widgets.split("#[cfg(test)]").next().unwrap_or(widgets);
         let container_start = widgets
@@ -1920,6 +2176,47 @@ mod tests {
         assert!(
             !code.contains("silk_scroll.top_item()") && !code.contains("silk_scroll.bottom_item()"),
             "虚拟列表不能再用当前子元素索引推算原始行号"
+        );
+    }
+
+    #[test]
+    fn silk_online_rows_have_same_install_action_as_hollow() {
+        let src = include_str!("silksong.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        for needle in [
+            "(\"silk-online-row-action\", index)",
+            "btn(\"更新\", Btn::Subtle)",
+            "btn_disabled(\"已安装\")",
+            "btn(\"安装\", Btn::Primary)",
+            "this.install_silk(install_key.clone(), cx)",
+        ] {
+            assert!(code.contains(needle), "丝之歌在线行缺少动作按钮: {needle}");
+        }
+        assert!(
+            code.matches("this.install_silk(install_key.clone(), cx)").count() >= 2,
+            "安装和更新都应直接调用 install_silk"
+        );
+    }
+
+    #[test]
+    fn silk_detail_install_button_is_clickable_before_detail_loads() {
+        let src = include_str!("silksong.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = code
+            .find("fn silk_online_detail(")
+            .expect("应有丝之歌在线详情抽屉");
+        let end = code
+            .find("fn pick_silk_download_dir(")
+            .expect("应能定位详情抽屉末尾");
+        let detail = &code[start..end];
+        assert!(
+            !detail.contains("详情加载中…"),
+            "详情未加载完不能再禁用安装按钮"
+        );
+        assert!(
+            detail.contains("btn_icon(\"安装\", \"download\", Btn::Primary)")
+                && detail.contains("this.install_silk(install_key.clone(), cx)"),
+            "详情打开时就应显示可点击的安装按钮"
         );
     }
 

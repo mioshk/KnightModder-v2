@@ -7,29 +7,34 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use image::GenericImageView;
+
 use gpui::{
     div, img, linear_color_stop, linear_gradient, prelude::*, px, rgb,
-    rgba, AnyElement, App, ClipboardItem, Context, Div, Entity, FocusHandle,
-    Focusable, FontWeight, IntoElement, ObjectFit, Render, ScrollHandle, UniformListScrollHandle,
-    Window, WindowHandle,
+    rgba, AnyElement, App, ClipboardEntry, ClipboardItem, Context, CursorStyle, Div, Entity,
+    ExternalPaths, FocusHandle, Focusable, FontWeight, ImageFormat, IntoElement, ObjectFit, Render,
+    ScrollHandle, UniformListScrollHandle, Window, WindowHandle,
 };
 
 use crate::backend::{
-    api, art, config, launch, mods, net, online_install, quark, quark_login, refs, steam,
-    thunderstore, Msg,
+    api, art, clipboard_image, config, launch, mods, net, online_install, quark, quark_login, refs,
+    steam, thunderstore, Msg,
 };
+use crate::backend::mods::ModNote;
 use crate::log_view::{LogLineData, LogView};
 use crate::pages::local_common;
 use crate::backend::net::DownloadControl;
 use crate::state::{
     AppState, DetailTarget, Dialog, DialogAction, DownloadTask, Game, LocalSort, LoginStatus,
-    LogLevel, OnlineSort, Page, SilkOrdering, SilkTranslateField,
+    LogLevel, NoteEditorState, OnlineInstallFilter, OnlineSort, Page, SilkOrdering,
+    SilkTranslateField,
 };
+use crate::text_area::TextArea;
 use crate::text_field::TextField;
 use crate::theme::*;
 use crate::widgets::*;
 
-pub const APP_VERSION: &str = "2.1.4";
+pub const APP_VERSION: &str = "2.1.5";
 
 /// 暂时隐藏所有夸克登录入口；以后需要恢复时改成 `true` 即可，登录实现保持原样。
 const QUARK_LOGIN_UI_ENABLED: bool = false;
@@ -47,6 +52,8 @@ enum LocalWatchChange {
     Hollow,
     Silk,
 }
+
+const NOTE_EDITOR_PLACEHOLDER: &str = "记录用法、配置要点、需要手动记住的步骤…";
 
 impl LocalWatchSnapshot {
     fn capture() -> Self {
@@ -78,23 +85,109 @@ pub fn bind_ctrl_a(cx: &mut App, window: &WindowHandle<AppRoot>) {
         return;
     };
     let main_window_id = window.window_id();
+
+    // 笔记编辑器打开时，Ctrl+A / Delete / Backspace 必须只作用于编辑器内部。
+    // 用 intercept（在 action 分发之前）抢先处理并 stop_propagation，
+    // 否则焦点落在图片块或弹层背景上时，Ctrl+A 会穿透到底层把 Mod 列表全选。
+    let editor_root = root.clone();
+    cx.intercept_keystrokes(move |event, window, cx| {
+        if window.window_handle().window_id() != main_window_id {
+            return;
+        }
+        if editor_root.read(cx).state.note_editor.is_none() {
+            return;
+        }
+        let stroke = &event.keystroke;
+        let plain_ctrl = stroke.modifiers.control
+            && !stroke.modifiers.alt
+            && !stroke.modifiers.platform
+            && !stroke.modifiers.shift;
+
+        // 编辑器打开时 Ctrl+A 只全选文字输入框，绝不穿透到底层把 Mod 列表全选。
+        if plain_ctrl && stroke.key.eq_ignore_ascii_case("a") {
+            editor_root.update(cx, |this, cx| this.select_all_note_editor(cx));
+            cx.stop_propagation();
+        }
+    })
+    .detach();
+
     cx.observe_keystrokes(move |event, window, cx| {
         if window.window_handle().window_id() != main_window_id {
             return;
         }
         let stroke = &event.keystroke;
-        if !stroke.modifiers.control
-            || stroke.modifiers.alt
-            || stroke.modifiers.platform
-            || !stroke.key.eq_ignore_ascii_case("a")
+        // 编辑器打开时，所有按键已由上面的拦截器处理，这里不再碰底下列表。
+        if root.read(cx).state.note_editor.is_some() {
+            if !stroke.key.eq_ignore_ascii_case("escape")
+                && !(stroke.modifiers.control
+                    && !stroke.modifiers.alt
+                    && !stroke.modifiers.platform
+                    && !stroke.modifiers.shift
+                    && stroke.key.eq_ignore_ascii_case("v"))
+            {
+                return;
+            }
+        }
+        let plain_ctrl = stroke.modifiers.control
+            && !stroke.modifiers.alt
+            && !stroke.modifiers.platform
+            && !stroke.modifiers.shift;
+
+        if stroke.key.eq_ignore_ascii_case("escape")
+            && root.read(cx).note_image_viewer.is_some()
         {
+            let _ = root.update(cx, |this, cx| this.close_note_image_viewer(cx));
+            cx.stop_propagation();
             return;
         }
-        if event
-            .context_stack
-            .iter()
-            .any(|ctx| ctx.contains("TextField") || ctx.contains("LogView"))
+
+        // 笔记编辑器打开时，Ctrl+V 优先接受剪贴板图片；处理成功就不再走文本粘贴。
+        if plain_ctrl
+            && stroke.key.eq_ignore_ascii_case("v")
+            && root.read(cx).state.note_editor.is_some()
         {
+            // 先走原生剪贴板：gpui 不认 CF_DIB，系统截图 / 微信截图会在这里命中。
+            if let Some(url) = clipboard_image::screenshot_data_url() {
+                let handled =
+                    root.update(cx, |this, cx| this.paste_note_image_url(url, window, cx));
+                if handled {
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+            let image = cx.read_from_clipboard().and_then(|item| {
+                item.entries().iter().find_map(|entry| match entry {
+                    ClipboardEntry::Image(image) => Some(image.clone()),
+                    ClipboardEntry::String(_) => None,
+                })
+            });
+            if let Some(image) = image {
+                let handled =
+                    root.update(cx, |this, cx| this.paste_note_image(&image, window, cx));
+                if handled {
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+            // 有些截图工具只把图片文件路径放进剪贴板：读文件插入，但绝不把路径写进文本。
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                if let Some(url) = AppRoot::clipboard_image_url_from_text(&text) {
+                    let handled =
+                        root.update(cx, |this, cx| this.paste_note_image_url(url, window, cx));
+                    if handled {
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+            }
+        }
+
+        if !plain_ctrl || !stroke.key.eq_ignore_ascii_case("a") {
+            return;
+        }
+        if event.context_stack.iter().any(|ctx| {
+            ctx.contains("TextField") || ctx.contains("TextArea") || ctx.contains("LogView")
+        }) {
             return;
         }
         let root = root.clone();
@@ -142,10 +235,29 @@ pub struct AppRoot {
     pub silk_search: Entity<TextField>,
     /// 丝之歌本地模组页搜索框
     pub silk_local_search: Entity<TextField>,
+    /// 笔记编辑器：纯文字输入框（只放文字），图片集中放在输入框下方。
+    pub note_text_field: Option<Entity<TextArea>>,
+    /// 笔记编辑器集中展示的图片 data URL，按插入顺序排列。
+    pub note_image_urls: Vec<String>,
+    /// 已经把哪个 Mod 的笔记原文装进编辑器，避免每次重绘都覆盖用户输入。
+    pub note_loaded_key: Option<String>,
+    /// data URL → 可直接用于 img() 的图片资源，避免每次重绘重新解码。
+    pub note_image_assets: HashMap<String, Arc<gpui::Image>>,
+    /// data URL → 图片原始宽高，用于按原始比例显示，不必每次重绘重新解码。
+    pub note_image_sizes: HashMap<String, (u32, u32)>,
+    /// 点击笔记图片后打开的原图查看器：(data URL, 原始宽高)。
+    pub note_image_viewer: Option<(String, (u32, u32))>,
     /// 老安装记录没有完整 README 时，按包键缓存补全的说明。
     pub silk_local_readmes: HashMap<String, String>,
     pub silk_local_readme_loading: Option<String>,
     pub silk_local_readme_seq: u64,
+    /// 空洞骑士在线详情打开时自动加载 README：按 Mod 名缓存正文/图片基址或错误，避免重复联网。
+    pub hollow_online_readmes: HashMap<String, Result<(String, String), String>>,
+    pub hollow_online_readme_loading: HashSet<String>,
+    /// 空洞骑士详情一键翻译：译文按 Mod 名缓存，显示/进行中状态也按名字区分。
+    pub hollow_detail_translations: HashMap<String, String>,
+    pub hollow_detail_showing_translated: Option<String>,
+    pub hollow_detail_translating: Option<String>,
     /// 每次会话只做一次启动检查；筛选/搜索都走本地计算。
     pub silk_startup_check_done: bool,
     /// 列表请求序号：显式刷新时旧响应直接丢弃，避免覆盖新结果。
@@ -200,8 +312,7 @@ pub struct AppRoot {
     /// 空洞骑士列表体积预取：序号用于丢弃旧批次，cancel 用于中止旧线程。
     pub online_size_seq: u64,
     pub online_size_cancel: Arc<AtomicBool>,
-    /// 自动检测候选缓存：启动时后台预热，点击时直接读，不再同步扫盘。
-    pub detected_dirs: Arc<Mutex<Option<(std::time::Instant, steam::DetectedGames)>>>,
+    /// 自动检测：启动时后台预热文件系统缓存；用户点击时始终重新扫描，不读旧结果。
     pub detected_dirs_inflight: Arc<AtomicBool>,
     pub pending_detect_game: Option<Game>,
     /// 本地列表的焦点锚点：点列表行/切到本地页时把焦点从搜索框移走，
@@ -211,18 +322,30 @@ pub struct AppRoot {
 
 impl AppRoot {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let local_search = cx.new(|cx| TextField::new("搜索本地 Mod…", cx));
+        let local_search = cx.new(|cx| {
+            TextField::new("搜索本地 Mod…", cx).with_right_padding(px(30.))
+        });
         cx.observe(&local_search, |this, field, cx| {
-            this.state.local_query = field.read(cx).content();
+            let query = field.read(cx).content();
+            if this.state.local_query == query {
+                return;
+            }
+            this.state.local_query = query;
             this.state.online.selected = 0;
             this.state.close_detail();
             cx.notify();
         })
         .detach();
 
-        let online_search = cx.new(|cx| TextField::new("搜索在线 Mod…", cx));
+        let online_search = cx.new(|cx| {
+            TextField::new("搜索在线 Mod…", cx).with_right_padding(px(30.))
+        });
         cx.observe(&online_search, |this, field, cx| {
-            this.state.online.query = field.read(cx).content();
+            let query = field.read(cx).content();
+            if this.state.online.query == query {
+                return;
+            }
+            this.state.online.query = query;
             this.state.online.selected = 0;
             this.state.close_detail();
             cx.notify();
@@ -231,18 +354,30 @@ impl AppRoot {
 
         let login_field = cx.new(|cx| TextField::new("粘贴夸克 Cookie（__pus=…; __puus=…）", cx));
 
-        let silk_search = cx.new(|cx| TextField::new("搜索 Thunderstore Mod…", cx));
+        let silk_search = cx.new(|cx| {
+            TextField::new("搜索 Thunderstore Mod…", cx).with_right_padding(px(30.))
+        });
         cx.observe(&silk_search, |this, field, cx| {
             // 全量列表已在内存里，搜索即时生效，不再防抖请求服务器。
-            this.state.silk.query = field.read(cx).content();
+            let query = field.read(cx).content();
+            if this.state.silk.query == query {
+                return;
+            }
+            this.state.silk.query = query;
             this.state.close_detail();
             cx.notify();
         })
         .detach();
 
-        let silk_local_search = cx.new(|cx| TextField::new("搜索已安装插件…", cx));
+        let silk_local_search = cx.new(|cx| {
+            TextField::new("搜索已安装插件…", cx).with_right_padding(px(30.))
+        });
         cx.observe(&silk_local_search, |this, field, cx| {
-            this.state.silk.local_query = field.read(cx).content();
+            let query = field.read(cx).content();
+            if this.state.silk.local_query == query {
+                return;
+            }
+            this.state.silk.local_query = query;
             this.state.close_detail();
             cx.notify();
         })
@@ -262,9 +397,20 @@ impl AppRoot {
             login_field,
             silk_search,
             silk_local_search,
+            note_text_field: None,
+            note_image_urls: Vec::new(),
+            note_loaded_key: None,
+            note_image_assets: HashMap::new(),
+            note_image_sizes: HashMap::new(),
+            note_image_viewer: None,
             silk_local_readmes: HashMap::new(),
             silk_local_readme_loading: None,
             silk_local_readme_seq: 0,
+            hollow_online_readmes: HashMap::new(),
+            hollow_online_readme_loading: HashSet::new(),
+            hollow_detail_translations: HashMap::new(),
+            hollow_detail_showing_translated: None,
+            hollow_detail_translating: None,
             silk_startup_check_done: false,
             silk_list_seq: 0,
             silk_detail_seq: 0,
@@ -300,7 +446,6 @@ impl AppRoot {
             online_scrollbar_drag: Arc::new(Mutex::new(None)),
             online_size_seq: 0,
             online_size_cancel: Arc::new(AtomicBool::new(false)),
-            detected_dirs: Arc::new(Mutex::new(None)),
             detected_dirs_inflight: Arc::new(AtomicBool::new(false)),
             pending_detect_game: None,
             local_list_focus: cx.focus_handle(),
@@ -386,6 +531,41 @@ impl AppRoot {
             self.startup_update_checked = true;
             self.check_update_silent(cx);
         }
+    }
+
+    /// 四个搜索框共用的清空按钮：X 始终显示（空框时更淡），点击后走 TextField::clear，
+    /// 由原有 observer 同步状态并收起详情。
+    pub(crate) fn search_field_with_clear(
+        &self,
+        field: Entity<TextField>,
+        id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let has_text = !field.read(cx).content().is_empty();
+        let icon_color = if has_text { TEXT } else { TEXT_MUTED };
+        let clear = field.clone();
+        // 圆形按钮画在输入框内部右侧；TextField 已用 with_right_padding 预留 30px。
+        let clear_button = div()
+            .absolute()
+            .right(px(6.))
+            .top(px(6.))
+            .size(px(18.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(rgb(if has_text { RAISED } else { PANEL }))
+            .border_1()
+            .border_color(rgb(if has_text { BORDER_STRONG } else { BORDER }))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(ACCENT_SOFT)).border_color(rgb(ACCENT)))
+            .id(id)
+            .on_click(cx.listener(move |_, _, _, cx| {
+                let _ = clear.update(cx, |field, cx| field.clear(cx));
+            }))
+            .child(icon("close", 10., icon_color));
+
+        div().relative().w_full().child(field).child(clear_button)
     }
 
     /// 后台只读轮询两款游戏的本地模组目录：外部资源管理器增删 Mod 后自动刷新。
@@ -801,31 +981,16 @@ impl AppRoot {
         .detach();
     }
 
-    /// 空洞骑士页：只扫描空洞骑士，不混入丝之歌候选。
+    /// 空洞骑士页：用户点击时始终重新扫描，绝不读 10 分钟缓存里的旧路径。
     pub fn auto_detect_hollow_dirs(&mut self, cx: &mut Context<Self>) {
-        if let Some(found) = self.cached_detected_dirs() {
-            self.show_detected_dir_picker(Game::Hollow, found.hollow, cx);
-            return;
-        }
         self.start_detection(Some(Game::Hollow), cx);
         self.show_detecting(Game::Hollow, cx);
     }
 
-    /// 丝之歌页：只扫描丝之歌，不混入空洞骑士候选。
+    /// 丝之歌页：用户点击时始终重新扫描，绝不读 10 分钟缓存里的旧路径。
     pub fn auto_detect_silksong_dirs(&mut self, cx: &mut Context<Self>) {
-        if let Some(found) = self.cached_detected_dirs() {
-            self.show_detected_dir_picker(Game::Silksong, found.silksong, cx);
-            return;
-        }
         self.start_detection(Some(Game::Silksong), cx);
         self.show_detecting(Game::Silksong, cx);
-    }
-
-    fn cached_detected_dirs(&self) -> Option<steam::DetectedGames> {
-        let guard = self.detected_dirs.lock().ok()?;
-        guard.as_ref().and_then(|(at, games)| {
-            (at.elapsed() < Duration::from_secs(600)).then(|| games.clone())
-        })
     }
 
     fn show_detecting(&mut self, game: Game, cx: &mut Context<Self>) {
@@ -833,7 +998,7 @@ impl AppRoot {
         self.state.dialog = Some(Dialog {
             id: self.state.next_dialog_id(),
             title: format!("自动检测《{game_name}》目录"),
-            body: format!("正在后台检测《{game_name}》目录，请稍候…"),
+            body: format!("正在重新扫描《{game_name}》目录，请稍候…"),
             danger: false,
             confirm_label: None,
             action: DialogAction::Dismiss,
@@ -872,9 +1037,6 @@ impl AppRoot {
                     cx.notify();
                     return;
                 };
-                if let Ok(mut cache) = this.detected_dirs.lock() {
-                    *cache = Some((std::time::Instant::now(), found.clone()));
-                }
                 if let Some(game) = this.pending_detect_game.take() {
                     let installs = match game {
                         Game::Hollow => found.hollow,
@@ -904,25 +1066,19 @@ impl AppRoot {
             return;
         }
 
-        let mut body = format!(
-            "检测到 {} 个《{game_name}》候选，请确认后选择一个：\n\n",
-            installs.len()
-        );
+        let mut body = format!("检测出以下《{game_name}》目录：\n");
         let mut choices = Vec::with_capacity(installs.len());
         for (index, path) in installs.iter().enumerate() {
+            let number = index + 1;
             let path = path.to_string_lossy().into_owned();
-            body.push_str(&format!(
-                "{}. {}\n   这个目录是不是你的《{game_name}》目录？\n\n",
-                index + 1,
-                path
-            ));
+            body.push_str(&format!("{number}. {path}\n"));
             choices.push((
-                format!("使用第 {} 个", index + 1),
-                DialogAction::UseDetectedDir {
-                    game,
-                    path: path.clone(),
-                },
+                format!("选择第{number}个"),
+                DialogAction::UseDetectedDir { game, path },
             ));
+        }
+        while body.ends_with("\n\n") {
+            body.pop();
         }
 
         self.state.dialog = Some(Dialog {
@@ -1073,6 +1229,98 @@ impl AppRoot {
         if let Err(e) = launch::open_path(&path) {
             self.state.log_error(e);
         }
+    }
+
+    /// 首页「笔记路径」的更改：选择已有的 .notes.json，或选择任意目标文件。
+    pub(crate) fn pick_notes_file(&mut self, game_key: &'static str, cx: &mut Context<Self>) {
+        let prompt = if game_key == "silk" {
+            "选择丝之歌笔记文件"
+        } else {
+            "选择空洞骑士笔记文件"
+        };
+        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                if let Some(path) = paths.first() {
+                    let text = path.to_string_lossy().to_string();
+                    this.update(cx, |this, cx| {
+                        match config::set_notes_file_path(game_key, &text) {
+                            Ok(()) => this
+                                .state
+                                .log_success(format!("笔记路径已更新：{text}")),
+                            Err(e) => this.state.log_error(e),
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 首页「笔记路径」的恢复默认：清空覆盖值，回到游戏目录里的 .notes.json。
+    pub(crate) fn reset_notes_file(&mut self, game_key: &'static str, cx: &mut Context<Self>) {
+        let label = if game_key == "silk" {
+            "丝之歌笔记"
+        } else {
+            "空洞骑士笔记"
+        };
+        match config::set_notes_file_path(game_key, "") {
+            Ok(()) => self
+                .state
+                .log_success(format!("{label}已恢复默认路径")),
+            Err(e) => self.state.log_error(e),
+        }
+        cx.notify();
+    }
+
+    /// 首页「笔记图片」的更改：目录可以不存在，写入笔记时会自动创建。
+    pub(crate) fn pick_note_images_dir(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择笔记图片目录".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                if let Some(path) = paths.first() {
+                    let text = path.to_string_lossy().to_string();
+                    this.update(cx, |this, cx| {
+                        match config::set_note_images_dir(&text) {
+                            Ok(()) => this
+                                .state
+                                .log_success(format!("笔记图片目录已更新：{text}")),
+                            Err(e) => this.state.log_error(e),
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 首页「笔记图片」的恢复默认：回到 KnightModder 文件夹下的 note-images。
+    pub(crate) fn reset_note_images_dir(&mut self, cx: &mut Context<Self>) {
+        let path = match config::set_note_images_dir("") {
+            Ok(()) => config::note_images_dir(),
+            Err(e) => {
+                self.state.log_error(e);
+                cx.notify();
+                return;
+            }
+        };
+        self.state
+            .log_success(format!("笔记图片目录已恢复默认：{}", path.display()));
+        cx.notify();
     }
 
     /// 后台拉取在线目录：启动时用 ETag 条件请求，缓存没变就不重下整份 XML。
@@ -1772,12 +2020,7 @@ impl AppRoot {
             .filter(|m| m.key() == key)
             .or_else(|| self.state.silk.mods.iter().find(|m| m.key() == key).cloned());
         let Some(item) = item else { return };
-        if item.download_url.trim().is_empty() {
-            self.state
-                .show_error("无法安装", "该 Mod 的下载信息尚未加载完成，请稍后再试。");
-            cx.notify();
-            return;
-        }
+        // 列表项可能还没有 download_url；安装后端会按包索引/详情缓存补齐，这里不拦截。
         let game_path = self.state.silksong_game_path.clone();
         let label = format!("{} · {}", item.namespace, item.name);
         let control = DownloadControl::default();
@@ -2693,32 +2936,146 @@ impl AppRoot {
         self.open_document("关于 KnightModder".to_string(), doc.path, doc.repo, cx);
     }
 
-    pub fn open_mod_readme(&mut self, name: String, local: Option<PathBuf>, repo: String, cx: &mut Context<Self>) {
-        let title = format!("README · {name}");
-        if let Some(path) = local.filter(|path| path.is_file()) {
-            self.open_document(title, path.to_string_lossy().to_string(), String::new(), cx);
-        } else if !repo.trim().is_empty() {
-            self.open_document(title, "README.md".to_string(), repo, cx);
-        } else {
-            self.state.doc = Some(crate::state::DocState {
-                title,
-                body: String::new(),
-                original_body: String::new(),
-                translated: None,
-                translatable: false,
-                showing_translated: false,
-                translating: false,
-                source: String::new(),
-                base_url: String::new(),
-                loading: false,
-                error: Some("没有找到本地 README，在线目录也没有提供仓库地址。".to_string()),
+    /// 空洞骑士在线详情打开时自动取仓库 README；同一 Mod 只取一次，结果按名字缓存。
+    /// 正文走 GitHub 代理/镜像竞速，图片改为后台补缓存，避免等图片下载完才显示文字。
+    pub fn ensure_hollow_online_readme(&mut self, name: String, repo: String, cx: &mut Context<Self>) {
+        if repo.trim().is_empty()
+            || self.hollow_online_readmes.contains_key(&name)
+            || self.hollow_online_readme_loading.contains(&name)
+        {
+            return;
+        }
+        self.hollow_online_readme_loading.insert(name.clone());
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            let (text, source_url) = net::fetch_github_file(&repo, "README.md")?;
+            let base_url = net::github_raw_base(&source_url).unwrap_or_else(|| {
+                source_url
+                    .rsplit_once('/')
+                    .map(|(base, _)| format!("{base}/"))
+                    .unwrap_or_default()
             });
+            Ok::<(String, String), String>((text, base_url))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            // 每张图单独下载、下载完立即通知刷新；像浏览器一样逐张出现，不再等最后一张。
+            if let Ok((body, base_url)) = result.clone() {
+                for target in art::doc_image_targets_for_download(&body) {
+                    let base = base_url.clone();
+                    let view = this.clone();
+                    cx.spawn(async move |cx| {
+                        let download = cx
+                            .background_executor()
+                            .spawn(async move { art::ensure_doc_image(&base, &target) });
+                        let _ = download.await;
+                        let _ = view.update(cx, |_, cx| cx.notify());
+                    })
+                    .detach();
+                }
+            }
+            let should_auto_translate = matches!(&result, Ok((body, _)) if !body.trim().is_empty());
+            let _ = this.update(cx, |this, cx| {
+                this.hollow_online_readme_loading.remove(&name);
+                this.hollow_online_readmes.insert(name.clone(), result);
+                if should_auto_translate {
+                    this.maybe_auto_translate_hollow_detail(&name, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 空洞骑士详情一键翻译：译文/原文切换，译文按 Mod 名缓存。
+    pub fn toggle_hollow_detail_translate(&mut self, name: String, body: String, cx: &mut Context<Self>) {
+        if self.hollow_detail_translating.as_deref() == Some(name.as_str()) {
+            return;
+        }
+        if self.hollow_detail_showing_translated.as_deref() == Some(name.as_str())
+            && self.hollow_detail_translations.contains_key(&name)
+        {
+            self.hollow_detail_showing_translated = None;
             cx.notify();
             return;
         }
-        if let Some(doc) = self.state.doc.as_mut() {
-            doc.translatable = true;
+        if self.hollow_detail_translations.contains_key(&name) {
+            self.hollow_detail_showing_translated = Some(name);
+            cx.notify();
+            return;
         }
+        if body.trim().is_empty() {
+            return;
+        }
+        self.hollow_detail_translating = Some(name.clone());
+        cx.notify();
+        let exec = cx.background_executor().clone();
+        let task = exec.spawn(async move { crate::backend::translate::translate_markdown(&body) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.hollow_detail_translating = None;
+                let still_same = matches!(
+                    this.state.detail_target.as_ref(),
+                    Some(DetailTarget::HollowOnline(k)) if k == &name
+                );
+                let mut error = None;
+                if still_same {
+                    match result {
+                        Ok(text) => {
+                            this.hollow_detail_translations.insert(name.clone(), text);
+                            this.hollow_detail_showing_translated = Some(name.clone());
+                        }
+                        Err(e) => error = Some(format!("未能完成翻译：{e}\n请检查网络后重试。")),
+                    }
+                }
+                if let Some(message) = error {
+                    this.state.show_error("翻译失败", message);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 空洞骑士在线详情“总是打开一键翻译”开关：写回配置，下次启动仍生效。
+    pub fn toggle_hollow_detail_auto_translate(&mut self, cx: &mut Context<Self>) {
+        let enabled = !self.state.settings.hollow_detail_auto_translate;
+        if let Err(e) = config::set_hollow_detail_auto_translate(enabled) {
+            self.state.log_error(format!("保存自动翻译设置失败：{e}"));
+            cx.notify();
+            return;
+        }
+        self.state.settings.hollow_detail_auto_translate = enabled;
+        if enabled {
+            if let Some(DetailTarget::HollowOnline(key)) = self.state.detail_target.clone() {
+                self.maybe_auto_translate_hollow_detail(&key, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 打开空洞骑士详情或 README 加载完成时按开关自动翻译；已有译文/正在翻译时不重复触发。
+    pub fn maybe_auto_translate_hollow_detail(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.state.settings.hollow_detail_auto_translate
+            || self.hollow_detail_translating.is_some()
+            || !matches!(
+                self.state.detail_target.as_ref(),
+                Some(DetailTarget::HollowOnline(k)) if k == key
+            )
+        {
+            return;
+        }
+        let body = match self.hollow_online_readmes.get(key) {
+            Some(Ok((body, _))) if !body.trim().is_empty() => body.clone(),
+            _ => return,
+        };
+        let already_showing = self.hollow_detail_showing_translated.as_deref() == Some(key)
+            && self.hollow_detail_translations.contains_key(key);
+        if already_showing {
+            return;
+        }
+        self.toggle_hollow_detail_translate(key.to_string(), body, cx);
     }
 
     /// 执行弹窗上确认按钮对应的动作。
@@ -3065,7 +3422,7 @@ impl AppRoot {
         for page in Page::all() {
             let active = self.state.page == page;
             let icon_name = match page {
-                Page::Home => "home",
+                Page::Home => "sliders",
                 Page::Local => "box",
                 Page::Online => "cloud",
             };
@@ -3340,7 +3697,7 @@ impl AppRoot {
     fn header(&mut self, cx: &mut Context<Self>) -> Div {
         let page = self.state.page;
         let icon_name = match page {
-            Page::Home => "home",
+            Page::Home => "sliders",
             Page::Local => "box",
             Page::Online => "cloud",
         };
@@ -3723,12 +4080,609 @@ impl AppRoot {
             )
     }
 
+    /// data URL → 可渲染图片；同一张图片只解码一次，并记下原始宽高。
+    pub(crate) fn note_image_asset(&mut self, url: &str) -> Option<Arc<gpui::Image>> {
+        if let Some(image) = self.note_image_assets.get(url) {
+            return Some(image.clone());
+        }
+        let (mime, bytes) = mods::parse_image_data_url(url)?;
+        let format = ImageFormat::from_mime_type(&mime)?;
+        let size = note_image_size_from_bytes(&bytes);
+        let image = Arc::new(gpui::Image::from_bytes(format, bytes));
+        self.note_image_assets.insert(url.to_string(), image.clone());
+        self.note_image_sizes.insert(url.to_string(), size);
+        Some(image)
+    }
+
+    /// 按图片原始宽高算显示尺寸，只受最大宽高限制，不再拉伸成固定比例。
+    pub(crate) fn note_image_display_size(
+        &self,
+        url: &str,
+        max_width: f32,
+        max_height: f32,
+    ) -> (f32, f32) {
+        let (width, height) = self
+            .note_image_sizes
+            .get(url)
+            .copied()
+            .unwrap_or((max_width as u32, max_height as u32));
+        fit_image_size(width, height, max_width, max_height)
+    }
+
+    fn note_image_dimensions(url: &str) -> Option<(u32, u32)> {
+        let (_, bytes) = mods::parse_image_data_url(url)?;
+        image::load_from_memory(&bytes).ok().map(|image| image.dimensions())
+    }
+
+    pub(crate) fn open_note_image_viewer(&mut self, url: String, cx: &mut Context<Self>) {
+        let dimensions = Self::note_image_dimensions(&url).unwrap_or((960, 540));
+        self.note_image_viewer = Some((url, dimensions));
+        cx.notify();
+    }
+
+    fn close_note_image_viewer(&mut self, cx: &mut Context<Self>) {
+        if self.note_image_viewer.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// HK 与丝之歌共用的笔记详情卡片，避免两边样式/行为各写一份后走偏。
+    pub(crate) fn note_detail_card(
+        &mut self,
+        note: &mods::ModNote,
+        image_id_prefix: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut card = div()
+            .w_full()
+            .mt(px(2.))
+            .p(px(12.))
+            .rounded(px(R_MD))
+            .bg(rgb(ACCENT_SOFT))
+            .border_1()
+            .border_color(rgb(BORDER_STRONG))
+            .text_size(px(FS_BASE))
+            .line_height(px(19.))
+            .text_color(rgb(TEXT));
+        card = card.child(
+            div()
+                .text_size(px(FS_XS))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(ACCENT_HOVER))
+                .child("我的笔记"),
+        );
+        for (index, piece) in mods::split_note(note).into_iter().enumerate() {
+            match piece {
+                mods::NotePiece::Text(text) => {
+                    for line in text.lines() {
+                        card = card.child(div().pt(px(4.)).child(line.to_string()));
+                    }
+                }
+                mods::NotePiece::Image(url) => {
+                    let (display_width, display_height) =
+                        self.note_image_display_size(&url, 200., 160.);
+                    let Some(image) = self.note_image_asset(&url) else {
+                        continue;
+                    };
+                    let open_url = url.clone();
+                    card = card.child(
+                        div().py(px(4.)).child(
+                            div()
+                                .w(px(display_width))
+                                .h(px(display_height))
+                                .rounded(px(R_SM))
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(rgb(BORDER))
+                                .bg(rgb(BG))
+                                .cursor(CursorStyle::PointingHand)
+                                .id((image_id_prefix, index))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_note_image_viewer(open_url.clone(), cx);
+                                }))
+                                .child(
+                                    img(image)
+                                        .w_full()
+                                        .h_full()
+                                        .object_fit(ObjectFit::Contain),
+                                ),
+                        ),
+                    );
+                }
+            }
+        }
+        card
+    }
+
+    /// 两页共用的笔记编辑按钮；只由调用方提供 id、游戏路径和 Mod 名。
+
+    pub(crate) fn note_edit_button(
+        &self,
+        id: &'static str,
+        note_name: String,
+        game_path: String,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        btn_icon("为这个Mod编辑笔记", "book", Btn::Primary)
+            .w_full()
+            .id(id)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let saved = mods::read_note_data(&game_path, &note_name);
+                this.state.note_editor = Some(NoteEditorState {
+                    game_path: game_path.clone(),
+                    name: note_name.clone(),
+                    initial: saved.text,
+                    images: saved.images,
+                });
+                cx.notify();
+            }))
+    }
+
+    fn new_note_text_field(
+        &self,
+        text: &str,
+        placeholder: &str,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextArea> {
+        let placeholder = placeholder.to_string();
+        let field = cx.new(move |cx| TextArea::new(placeholder, cx));
+        field.update(cx, |field, cx| {
+            field.set_bare(cx);
+            field.set_content(text, cx);
+        });
+        field
+    }
+
+    fn note_image_count(&self) -> usize {
+        self.note_image_urls.len()
+    }
+
+    /// 分排装载：所有文字拼成一个纯文字输入框，图片集中放到下方列表。
+    fn load_note_blocks(&mut self, note: &ModNote, window: &mut Window, cx: &mut Context<Self>) {
+        let mut text = String::new();
+        let mut images = Vec::new();
+        for piece in mods::split_note(note) {
+            match piece {
+                mods::NotePiece::Text(part) => text.push_str(&part),
+                mods::NotePiece::Image(url) => images.push(url),
+            }
+        }
+        for url in &images {
+            self.note_image_asset(url);
+        }
+        let field = self.new_note_text_field(&text, NOTE_EDITOR_PLACEHOLDER, cx);
+        let handle = field.read(cx).focus_handle().clone();
+        window.focus(&handle);
+        self.note_text_field = Some(field);
+        self.note_image_urls = images;
+    }
+
+    /// 分排保存：纯文字输入框内容 + 集中图片列表。
+    fn note_pieces_from_blocks(&self, cx: &App) -> Vec<mods::NotePiece> {
+        let mut pieces = Vec::new();
+        if let Some(field) = &self.note_text_field {
+            let text = field.read(cx).content();
+            if !text.trim().is_empty() {
+                pieces.push(mods::NotePiece::Text(text));
+            }
+        }
+        for url in &self.note_image_urls {
+            pieces.push(mods::NotePiece::Image(url.clone()));
+        }
+        pieces
+    }
+
+    /// 剪贴板里只有图片路径时，读出图片本身；路径文本不进入输入框。
+    fn clipboard_image_url_from_text(text: &str) -> Option<String> {
+        let trimmed = text.trim().trim_matches(|c| c == '"' || c == '\'');
+        let trimmed = trimmed.strip_prefix("file:///").unwrap_or(trimmed);
+        if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+            return None;
+        }
+        let path = PathBuf::from(trimmed);
+        if !path.is_file() {
+            return None;
+        }
+        let mime = mods::image_mime_for_path(&path)?;
+        let bytes = std::fs::read(&path).ok()?;
+        if bytes.len() > mods::MAX_NOTE_IMAGE_BYTES {
+            return None;
+        }
+        Some(mods::image_data_url(mime, &bytes))
+    }
+
+    /// 添加一张 data URL 图片到当前笔记；分排模式下图片统一追加到图片列表。
+    fn add_note_image_url(
+        &mut self,
+        url: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.state.note_editor.is_none() {
+            return false;
+        }
+        if self.note_image_count() >= mods::MAX_NOTE_IMAGES {
+            self.state.show_error(
+                "图片太多",
+                format!("一条笔记最多放 {} 张图片。", mods::MAX_NOTE_IMAGES),
+            );
+            cx.notify();
+            return false;
+        }
+        let Some((mime, bytes)) = mods::parse_image_data_url(&url) else {
+            self.state.show_error("图片无法识别", "只支持 PNG / JPG / WebP / GIF / BMP / TIFF。");
+            cx.notify();
+            return false;
+        };
+        if bytes.len() > mods::MAX_NOTE_IMAGE_BYTES {
+            self.state.show_error("图片太大", "单张图片不能超过 8 MB。");
+            cx.notify();
+            return false;
+        }
+        let Some(format) = ImageFormat::from_mime_type(&mime) else {
+            self.state.show_error("图片格式不支持", "只支持 PNG / JPG / WebP / GIF / BMP / TIFF。");
+            cx.notify();
+            return false;
+        };
+        let size = note_image_size_from_bytes(&bytes);
+        self.note_image_assets
+            .insert(url.clone(), Arc::new(gpui::Image::from_bytes(format, bytes)));
+        self.note_image_sizes.insert(url.clone(), size);
+        self.note_image_urls.push(url);
+        cx.notify();
+        true
+    }
+
+    fn add_note_image_files(
+        &mut self,
+        paths: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) {
+        let mut errors = Vec::new();
+        for path in paths {
+            let Some(mime) = mods::image_mime_for_path(path) else {
+                errors.push(format!("{}：不支持的图片格式", path.display()));
+                continue;
+            };
+            let bytes = match std::fs::read(path) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    errors.push(format!("{}：读取失败（{e}）", path.display()));
+                    continue;
+                }
+            };
+            if bytes.len() > mods::MAX_NOTE_IMAGE_BYTES {
+                errors.push(format!("{}：超过 8 MB", path.display()));
+                continue;
+            }
+            if self.note_image_count() >= mods::MAX_NOTE_IMAGES {
+                errors.push("一条笔记最多放 12 张图片".to_string());
+                break;
+            }
+            self.add_note_image_url(mods::image_data_url(mime, &bytes), cx);
+        }
+        if !errors.is_empty() {
+            self.state.show_error("部分图片没有添加", errors.join("\n"));
+        }
+        cx.notify();
+    }
+
+    /// 全局 Ctrl+V 捕获到的剪贴板图片。返回 true 表示已消费这次粘贴。
+    fn paste_note_image(
+        &mut self,
+        image: &gpui::Image,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.state.note_editor.is_none() {
+            return false;
+        }
+        if self.note_image_count() >= mods::MAX_NOTE_IMAGES {
+            self.state.show_error(
+                "图片太多",
+                format!("一条笔记最多放 {} 张图片。", mods::MAX_NOTE_IMAGES),
+            );
+            cx.notify();
+            return true;
+        }
+        if image.bytes.len() > mods::MAX_NOTE_IMAGE_BYTES {
+            self.state.show_error("图片太大", "单张图片不能超过 8 MB。");
+            cx.notify();
+            return true;
+        }
+        let url = mods::image_data_url(image.format.mime_type(), &image.bytes);
+        self.add_note_image_url(url, cx)
+    }
+
+    /// 原生剪贴板读到的图片 data URL，走同一套大小 / 数量校验。
+    fn paste_note_image_url(
+        &mut self,
+        url: String,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.add_note_image_url(url, cx)
+    }
+
+    /// 点 X 删除一张图片；文字输入框完全不受影响。
+    fn remove_note_image(&mut self, image_index: usize, cx: &mut Context<Self>) {
+        if image_index >= self.note_image_urls.len() {
+            return;
+        }
+        let url = self.note_image_urls.remove(image_index);
+        self.note_image_assets.remove(&url);
+        self.note_image_sizes.remove(&url);
+        cx.notify();
+    }
+
+    /// 编辑器级全选：分排后只全选文字输入框，图片不参与选中。
+    fn select_all_note_editor(&mut self, cx: &mut Context<Self>) {
+        if let Some(field) = &self.note_text_field {
+            field.update(cx, |field, cx| field.select_all_text(cx));
+        }
+    }
+
+    fn pick_note_images(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("选择笔记图片".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                let _ = this.update(cx, |this, cx| this.add_note_image_files(&paths, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// 本地 Mod 笔记编辑弹层。HK 与丝之歌共用，按游戏路径 + Mod 名区分装载内容。
+    /// 本地 Mod 笔记编辑弹层（HK / 丝之歌共用）：上方纯文字输入框，下方集中放图片。
+    fn note_editor_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let Some(editor) = self.state.note_editor.clone() else {
+            return div();
+        };
+        let editor_key = format!("{}\u{1f}{}", editor.game_path, editor.name);
+        let fresh = self.note_loaded_key.as_deref() != Some(editor_key.as_str());
+        if fresh {
+            let initial = ModNote {
+                text: editor.initial.clone(),
+                images: editor.images.clone(),
+            };
+            self.load_note_blocks(&initial, window, cx);
+            self.note_loaded_key = Some(editor_key);
+        }
+        let short_name = truncate_display_width(&editor.name, 26);
+        let title = format!("编辑笔记 · {}", short_name);
+        let this = cx.entity();
+
+        // 上方：纯文字输入框
+        let mut editor_body = div()
+            .id("note-editor-scroll")
+            .h(px(180.))
+            .min_h(px(0.))
+            .w_full()
+            .overflow_y_scroll()
+            .rounded(px(R_MD))
+            .bg(rgb(BG))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .p(px(2.))
+            .cursor(CursorStyle::IBeam);
+        if let Some(field) = &self.note_text_field {
+            editor_body = editor_body.child(field.clone());
+        }
+
+        // 下方：图片集中展示，每张右上角 X 删除
+        let mut image_grid = div().w_full().flex().flex_wrap().items_start().gap(px(8.));
+        for (index, url) in self.note_image_urls.clone().into_iter().enumerate() {
+            let Some(image) = self.note_image_asset(&url) else {
+                continue;
+            };
+            let (display_width, display_height) =
+                self.note_image_display_size(&url, 180., 140.);
+            let open_url = url.clone();
+            image_grid = image_grid.child(
+                div()
+                    .relative()
+                    .w(px(display_width))
+                    .h(px(display_height))
+                    .rounded(px(R_SM))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(BG))
+                    .cursor(CursorStyle::PointingHand)
+                    .id(("note-open-image", index))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_note_image_viewer(open_url.clone(), cx);
+                    }))
+                    .child(
+                        img(image)
+                            .w_full()
+                            .h_full()
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(4.))
+                            .right(px(4.))
+                            .size(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(rgba(0x000000CC))
+                            .text_color(rgb(0xFFFFFF))
+                            .cursor(CursorStyle::PointingHand)
+                            .child("×")
+                            .id(("note-remove-image", index))
+                            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.remove_note_image(index, cx);
+                            })),
+                    ),
+            );
+        }
+
+        div()
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x000000AA))
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+            .can_drop(|value, _, _| value.is::<ExternalPaths>())
+            .on_drop(move |paths: &ExternalPaths, _window, cx| {
+                let paths = paths.paths().to_vec();
+                let _ = this.update(cx, |this, cx| this.add_note_image_files(&paths, cx));
+            })
+            .child(
+                col()
+                    .w(px(680.))
+                    .h(px(560.))
+                    .gap(px(12.))
+                    .p(px(20.))
+                    .rounded(px(R_XL))
+                    .bg(rgb(PANEL))
+                    .border_1()
+                    .border_color(rgb(BORDER_STRONG))
+                    .child(
+                        row()
+                            .gap(px(9.))
+                            .child(note_title_row(&title))
+                            .child(div().flex_1())
+                            .child(
+                                btn_icon("上传图片", "image", Btn::Subtle)
+                                    .id("note-upload")
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.pick_note_images(cx);
+                                    })),
+                            )
+                            .child(
+                                btn("取消", Btn::Subtle)
+                                    .id("note-cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_note_editor(cx);
+                                    })),
+                            )
+                            .child(
+                                btn("保存", Btn::Primary)
+                                    .id("note-save")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_note_editor(cx);
+                                    })),
+                            ),
+                    )
+                    .child(divider())
+                    .child(editor_body)
+                    .child(image_grid),
+            )
+    }
+
+    /// 笔记图片原图查看器：比编辑弹层更靠后绘制，点空白或 Esc 关闭。
+    fn note_image_viewer_overlay(&mut self, cx: &mut Context<Self>) -> Div {
+        let Some((url, (width, height))) = self.note_image_viewer.clone() else {
+            return div();
+        };
+        let Some(image) = self.note_image_asset(&url) else {
+            return div();
+        };
+        let scale = (1100.0 / width.max(1) as f32)
+            .min(720.0 / height.max(1) as f32)
+            .min(1.0);
+        let display_width = (width as f32 * scale).max(1.0);
+        let display_height = (height as f32 * scale).max(1.0);
+        let this = cx.entity();
+
+        div()
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x000000E6))
+            .on_any_mouse_down(move |_, _, cx| {
+                let _ = this.update(cx, |this, cx| this.close_note_image_viewer(cx));
+            })
+            .child(
+                col()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                            .child(
+                                img(image)
+                                    .w(px(display_width))
+                                    .h(px(display_height))
+                                    .object_fit(ObjectFit::Contain)
+                                    .rounded(px(R_SM)),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(px(10.))
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(FS_XS))
+                                    .text_color(rgb(TEXT_FAINT))
+                                    .child(format!(
+                                        "原始尺寸 {} × {} · 点击空白处或 Esc 关闭",
+                                        width, height
+                                    )),
+                            )
+                            .child(
+                                btn("关闭", Btn::Subtle)
+                                    .id("note-image-viewer-close")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_note_image_viewer(cx);
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    fn save_note_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.state.note_editor.clone() else {
+            return;
+        };
+        let pieces = self.note_pieces_from_blocks(&*cx);
+        let note = mods::note_from_pieces(&pieces);
+        match mods::write_note_data(&editor.game_path, &editor.name, &note) {
+            Ok(()) => {
+                self.state.log_success(format!("已保存笔记：{}", editor.name));
+                self.state.toast = Some("笔记已保存".to_string());
+                self.state.note_editor = None;
+                self.note_loaded_key = None;
+                self.note_text_field = None;
+                self.note_image_urls.clear();
+            }
+            Err(e) => self.state.show_error("保存笔记失败", e),
+        }
+        cx.notify();
+    }
+
+    fn cancel_note_editor(&mut self, cx: &mut Context<Self>) {
+        self.state.note_editor = None;
+        self.note_loaded_key = None;
+        self.note_text_field = None;
+        self.note_image_urls.clear();
+        cx.notify();
+    }
+
     fn doc_overlay(&mut self, cx: &mut Context<Self>) -> Div {
         let Some(doc) = self.state.doc.as_ref() else {
             return div();
         };
         let title = doc.title.clone();
-        let source = doc.source.clone();
         let loading = doc.loading;
         let error = doc.error.clone();
         let body = doc.body.clone();
@@ -3755,7 +4709,7 @@ impl AppRoot {
                 )
                 .into_any_element()
         } else {
-            markdown_view(&body, &base_url, cx).into_any_element()
+            markdown_view(&body, &base_url, 764.0, cx).into_any_element()
         };
 
         div()
@@ -3810,26 +4764,6 @@ impl AppRoot {
                                         this.state.doc = None;
                                         cx.notify();
                                     })),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .gap(px(6.))
-                            .child(icon("cloud", 13., ACCENT))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .text_size(px(FS_XS))
-                                    .text_color(rgb(TEXT_FAINT))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(if source.is_empty() {
-                                        "远程文档".to_string()
-                                    } else {
-                                        source
-                                    }),
                             ),
                     )
                     .child(divider())
@@ -4000,6 +4934,48 @@ impl AppRoot {
                         .on_click(cx.listener(|this, _, _, cx| this.clear_online_filters(cx)))
                         .child("清除全部筛选"),
                 );
+            menu
+        } else if self.state.online_install_filter_open {
+            let mut menu = dropdown_panel()
+                .id("online-install-filter-menu")
+                .min_w(px(150.))
+                .overflow_y_scroll();
+            let labels = self.state.online_install_labels();
+            let current = self.state.online_install_filter;
+            for (index, (value, label)) in OnlineInstallFilter::ALL.iter().zip(labels).enumerate() {
+                let value = *value;
+                menu = menu.child(
+                    dropdown_item(label, current == value)
+                        .id(("online-install-filter-option", index))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.online_install_filter = value;
+                            this.state.close_dropdowns();
+                            this.state.online.selected = 0;
+                            cx.notify();
+                        })),
+                );
+            }
+            menu
+        } else if self.state.silk_install_filter_open {
+            let mut menu = dropdown_panel()
+                .id("silk-install-filter-menu")
+                .min_w(px(150.))
+                .overflow_y_scroll();
+            let labels = self.state.silk_install_labels();
+            let current = self.state.silk_install_filter;
+            for (index, (value, label)) in OnlineInstallFilter::ALL.iter().zip(labels).enumerate() {
+                let value = *value;
+                menu = menu.child(
+                    dropdown_item(label, current == value)
+                        .id(("silk-install-filter-option", index))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.silk_install_filter = value;
+                            this.state.close_dropdowns();
+                            this.state.silk.selected = None;
+                            cx.notify();
+                        })),
+                );
+            }
             menu
         } else if self.state.online_sort_open {
             let mut menu = dropdown_panel()
@@ -4433,7 +5409,83 @@ impl AppRoot {
     }
 }
 
-fn markdown_view(markdown: &str, base_url: &str, cx: &mut Context<AppRoot>) -> Div {
+/// 图片未就绪时渲染完全空白的零高度元素：像浏览器一样等文件到手再出现，
+/// 不留骨架块、黑框或文字占位。
+fn doc_image_blank() -> Div {
+    div().h(px(0.))
+}
+
+/// 按容器宽度和图片原始比例算出高度。
+/// 不能只写 `w_full()`：gpui 遇到相对宽度时会把高度回落到原图像素高度，长方形图片上下就会空一大截。
+fn doc_image_height(content_width: f32, width: u32, height: u32) -> f32 {
+    if width == 0 || height == 0 {
+        return 0.0;
+    }
+    content_width * height as f32 / width as f32
+}
+
+/// 图片元素必须有稳定 ID，gpui 才会给多帧 GIF 请求动画帧。
+fn doc_image_id(key: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in key.bytes() {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+/// 缓存文件存在时按原图比例算高度；缺图或尺寸未知时保持零高度，不撑出可见占位。
+fn doc_image_display_height(file: &std::path::Path, width: f32) -> f32 {
+    image::image_dimensions(file)
+        .map(|(w, h)| doc_image_height(width, w, h))
+        .unwrap_or(0.0)
+}
+
+/// HTML `<img width="49%">` / `width="400"` 转成实际像素宽度。
+fn doc_html_image_width(image_width: f32, spec: Option<&str>) -> f32 {
+    let Some(spec) = spec else {
+        return image_width;
+    };
+    let spec = spec.trim();
+    if let Some(percent) = spec.strip_suffix('%') {
+        let value = percent.trim().parse::<f32>().unwrap_or(100.0).clamp(1.0, 100.0);
+        return (image_width * value / 100.0).max(1.0);
+    }
+    let pixels = spec
+        .trim_end_matches("px")
+        .trim()
+        .parse::<f32>()
+        .unwrap_or(image_width);
+    pixels.clamp(1.0, image_width)
+}
+
+/// README 里直接写 HTML `<img>` 时走同一套缓存，不把标签显示成文字。
+fn doc_html_image_element(meta: art::HtmlImage, base_url: &str, image_width: f32) -> AnyElement {
+    let width = doc_html_image_width(image_width, meta.width.as_deref());
+    let file = art::doc_image_file(base_url, &meta.src);
+    let height = doc_image_display_height(&file, width);
+    if !file.is_file() {
+        // 关键：文件没下载好时不要创建 img()，否则 gpui 会把加载失败永久缓存。
+        return doc_image_blank().into_any_element();
+    }
+    let id = doc_image_id(&format!("{}\0{}", meta.src, meta.alt));
+    img(art::doc_image_asset(base_url, &meta.src))
+        .id(("doc-html-img", id))
+        .w(px(width))
+        .h(px(height))
+        .object_fit(ObjectFit::Contain)
+        .with_loading(move || doc_image_blank().into_any_element())
+        .with_fallback(move || doc_image_blank().into_any_element())
+        .into_any_element()
+}
+
+/// README 渲染（含图片）：文档弹窗与空洞骑士在线详情共用，图片来自本地缓存。
+pub(crate) fn markdown_view(
+    markdown: &str,
+    base_url: &str,
+    image_width: f32,
+    cx: &mut Context<AppRoot>,
+) -> Div {
     let mut content = col().gap(px(9.)).p(px(8.)).w_full();
     let mut paragraph = Vec::new();
     let mut in_code = false;
@@ -4450,7 +5502,7 @@ fn markdown_view(markdown: &str, base_url: &str, cx: &mut Context<AppRoot>) -> D
         paragraph.clear();
         let mut lines = col().gap(px(2.)).w_full();
         for line in text.split('\n') {
-            lines = lines.child(inline_markdown_view(line, base_url, cx));
+            lines = lines.child(inline_markdown_view(line, base_url, image_width, cx));
         }
         content.child(
             div()
@@ -4481,7 +5533,7 @@ fn markdown_view(markdown: &str, base_url: &str, cx: &mut Context<AppRoot>) -> D
                             .text_size(px(FS_BASE))
                             .line_height(px(20.))
                             .text_color(rgb(TEXT_MUTED))
-                            .child(inline_markdown_view(text, base_url, cx)),
+                            .child(inline_markdown_view(text, base_url, image_width, cx)),
                     ),
             );
         }
@@ -4513,7 +5565,7 @@ fn markdown_view(markdown: &str, base_url: &str, cx: &mut Context<AppRoot>) -> D
                         .text_size(px(FS_SM))
                         .font_weight(if row_index == 0 { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                         .text_color(rgb(if row_index == 0 { TEXT } else { TEXT_MUTED }))
-                        .child(inline_markdown_view(&cell, base_url, cx)),
+                        .child(inline_markdown_view(&cell, base_url, image_width, cx)),
                 );
             }
             table = table.child(row_element);
@@ -4530,7 +5582,7 @@ fn markdown_view(markdown: &str, base_url: &str, cx: &mut Context<AppRoot>) -> D
         let quote = std::mem::take(lines).join("\n");
         let mut quote_lines = col().gap(px(2.)).w_full();
         for line in quote.split('\n') {
-            quote_lines = quote_lines.child(inline_markdown_view(line, base_url, cx));
+            quote_lines = quote_lines.child(inline_markdown_view(line, base_url, image_width, cx));
         }
         content = content.child(
             div()
@@ -4597,29 +5649,22 @@ fn markdown_view(markdown: &str, base_url: &str, cx: &mut Context<AppRoot>) -> D
             content = flush_table(content, &mut table_lines, cx);
             content = flush_quote(content, &mut quote_lines, cx);
             let file = art::doc_image_file(base_url, &target);
-            if file.is_file() {
-                content = content.child(
-                    div()
-                        .w_full()
-                        .rounded(px(R_MD))
-                        .overflow_hidden()
-                        .bg(rgb(BG_SOFT))
-                        .child(
-                            img(art::doc_image_asset(base_url, &target))
-                                .w_full()
-                                .h(px(260.))
-                                .object_fit(ObjectFit::Contain),
-                        ),
-                );
+            let height = doc_image_display_height(&file, image_width);
+            // 缓存就绪前保持空白：提前创建 img() 会把「文件不存在」的错误永久留在 gpui 图片缓存里。
+            let element: AnyElement = if file.is_file() {
+                let id = doc_image_id(&format!("{}\0{}", target, alt));
+                img(art::doc_image_asset(base_url, &target))
+                    .id(("doc-img", id))
+                    .w_full()
+                    .h(px(height))
+                    .object_fit(ObjectFit::Contain)
+                    .with_loading(move || doc_image_blank().into_any_element())
+                    .with_fallback(move || doc_image_blank().into_any_element())
+                    .into_any_element()
             } else {
-                content = content.child(
-                    div()
-                        .w_full()
-                        .text_size(px(FS_SM))
-                        .text_color(rgb(TEXT_FAINT))
-                        .child(format!("图片：{alt}（{target}）")),
-                );
-            }
+                doc_image_blank().into_any_element()
+            };
+            content = content.child(element);
         } else if let Some(quote) = trimmed.strip_prefix("> ").or_else(|| trimmed.strip_prefix('>')) {
             content = flush_paragraph(content, &mut paragraph, cx);
             content = flush_list(content, &mut list_lines, cx);
@@ -4644,6 +5689,7 @@ fn markdown_view(markdown: &str, base_url: &str, cx: &mut Context<AppRoot>) -> D
                     .child(inline_markdown_view(
                         heading.trim_matches('#').trim(),
                         base_url,
+                        image_width,
                         cx,
                     )),
             );
@@ -4712,13 +5758,37 @@ fn heading_line(line: &str) -> Option<(usize, &str)> {
     }
 }
 
-fn inline_markdown_view(text: &str, base_url: &str, cx: &mut Context<AppRoot>) -> Div {
+fn inline_markdown_view(
+    text: &str,
+    base_url: &str,
+    image_width: f32,
+    cx: &mut Context<AppRoot>,
+) -> Div {
     let mut line = row().flex_wrap().items_start().w_full();
     let mut plain = String::new();
     let mut has_link = false;
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
     while i < chars.len() {
+        // README 作者有时直接写 HTML `<img>`；不能在界面上把标签原文显示出来。
+        if chars[i] == '<' {
+            let mut end = i + 1;
+            while end < chars.len() && chars[end] != '>' {
+                end += 1;
+            }
+            if end < chars.len() {
+                let tag: String = chars[i..=end].iter().collect();
+                if let Some(meta) = art::parse_html_image(&tag) {
+                    if !plain.is_empty() {
+                        line = line.child(div().child(std::mem::take(&mut plain)));
+                    }
+                    has_link = true;
+                    line = line.child(doc_html_image_element(meta, base_url, image_width));
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
         // `[显示文字](地址)` 渲染成可点击链接；相对 .md 仍在应用内打开。
         if chars[i] == '[' && i + 1 < chars.len() {
             let mut close = i + 1;
@@ -4741,7 +5811,11 @@ fn inline_markdown_view(text: &str, base_url: &str, cx: &mut Context<AppRoot>) -
                             line = line.child(div().child(std::mem::take(&mut plain)));
                         }
                         has_link = true;
-                        let label = if raw_label.is_empty() { url.clone() } else { raw_label };
+                        let label = if raw_label.is_empty() {
+                            "链接".to_string()
+                        } else {
+                            raw_label
+                        };
                         line = line.child(doc_link_element(label, url, base_url, cx));
                         i = end + 1;
                         continue;
@@ -4789,20 +5863,39 @@ fn doc_link_element(
         .child(label)
         .id(("doc-link", id_hash))
         .on_click(cx.listener(move |this, _, _, cx| {
-            if click_url.starts_with("http://") || click_url.starts_with("https://") {
-                if let Err(e) = launch::open_url(&click_url) {
+            if click_url.starts_with('#') {
+                // README 里的 `[文字](#anchor)` 是页内标题跳转，不是相对文档路径。
+                // 交给 GitHub 网页版定位，并打开原始 github.com 地址：镜像站可能打不开。
+                if let Some(repo) = net::github_web_url(&click_base) {
+                    let target = format!("{repo}{click_url}");
+                    if let Err(e) = launch::open_url_direct(&target) {
+                        this.state.log_error(e);
+                    } else {
+                        this.state.log_info(format!("已在浏览器打开文档锚点：{target}"));
+                    }
+                } else {
+                    this.state.log_info(format!("当前文档没有在线仓库，无法跳转锚点：{click_url}"));
+                }
+            } else if click_url.starts_with("http://") || click_url.starts_with("https://") {
+                // README 里的外链同样保留作者写的原始地址，不替换成第三方镜像。
+                if let Err(e) = launch::open_url_direct(&click_url) {
                     this.state.log_error(e);
                 } else {
                     this.state.log_info(format!("已打开链接：{click_url}"));
                 }
             } else if !click_base.trim().is_empty() {
-                this.state.log_info(format!("在应用内打开文档：{click_url}"));
-                this.open_document(
-                    click_label.clone(),
-                    click_url.clone(),
-                    click_base.clone(),
-                    cx,
-                );
+                let path = click_url.split('#').next().unwrap_or(click_url.as_str());
+                if path.is_empty() {
+                    this.state.log_error(format!("无法打开链接：{click_url}"));
+                } else {
+                    this.state.log_info(format!("在应用内打开文档：{path}"));
+                    this.open_document(
+                        click_label.clone(),
+                        path.to_string(),
+                        click_base.clone(),
+                        cx,
+                    );
+                }
             } else {
                 this.state.log_error(format!("无法打开链接：{click_url}"));
             }
@@ -4811,11 +5904,14 @@ fn doc_link_element(
 }
 
 fn fetch_document(repo_url: &str, path: &str) -> Result<(String, String, String), String> {
+    let path = path.split('#').next().unwrap_or(path);
     let (text, source_url) = net::fetch_github_file(repo_url, path)?;
-    let base_url = source_url
-        .rsplit_once('/')
-        .map(|(base, _)| format!("{base}/"))
-        .unwrap_or_default();
+    let base_url = net::github_raw_base(&source_url).unwrap_or_else(|| {
+        source_url
+            .rsplit_once('/')
+            .map(|(base, _)| format!("{base}/"))
+            .unwrap_or_default()
+    });
     // 图片和正文一起缓存好再显示，避免弹窗刚打开时只有一串 ![alt](path)。
     art::ensure_doc_images(&text, &base_url);
     Ok((text, source_url, base_url))
@@ -4926,6 +6022,74 @@ pub(crate) fn title_row(title: &str, danger: bool) -> Div {
         )
 }
 
+/// 从图片字节读取原始宽高；读取失败时给 1×1，避免调用方用固定尺寸兜底。
+fn note_image_size_from_bytes(bytes: &[u8]) -> (u32, u32) {
+    image::load_from_memory(bytes)
+        .map(|image| image.dimensions())
+        .unwrap_or((1, 1))
+}
+
+/// 等比缩放图片到最大宽高内；不拉伸，不放大超过原始尺寸。
+fn fit_image_size(width: u32, height: u32, max_width: f32, max_height: f32) -> (f32, f32) {
+    let width = width.max(1) as f32;
+    let height = height.max(1) as f32;
+    let scale = (max_width / width)
+        .min(max_height / height)
+        .min(1.0);
+    ((width * scale).max(1.0), (height * scale).max(1.0))
+}
+
+/// 按显示宽度截断，中文/全角按 2 格算；超长时显式补省略号。
+fn truncate_display_width(text: &str, max_width: usize) -> String {
+    let char_width = |c: char| if c.is_ascii() { 1 } else { 2 };
+    if text.chars().map(char_width).sum::<usize>() <= max_width {
+        return text.to_string();
+    }
+    let budget = max_width.saturating_sub(2);
+    let mut out = String::new();
+    let mut used = 0usize;
+    for c in text.chars() {
+        let w = char_width(c);
+        if used + w > budget {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+/// 笔记编辑弹窗标题：Mod 名可能很长，固定宽度并省略，避免挤掉右侧按钮。
+fn note_title_row(title: &str) -> Div {
+    row()
+        .w(px(340.))
+        .min_w(px(0.))
+        .gap(px(9.))
+        .child(
+            div()
+                .size(px(28.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(R_MD))
+                .bg(rgb(ACCENT_SOFT))
+                .child(icon("sparkle", 15., ACCENT_HOVER)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(FS_LG))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(TEXT))
+                .child(title.to_string()),
+        )
+}
+
 /// "1.5.78.11833" → "1.5.78"（侧边栏地方小，只留主版本）。
 fn short_version(version: &str) -> String {
     version.split('.').take(3).collect::<Vec<_>>().join(".")
@@ -5005,6 +6169,12 @@ impl Render for AppRoot {
 
         if let Some(menu) = self.dropdown_overlay(cx) {
             root = root.child(menu);
+        }
+        if self.state.note_editor.is_some() {
+            root = root.child(self.note_editor_overlay(window, cx));
+        }
+        if self.note_image_viewer.is_some() {
+            root = root.child(self.note_image_viewer_overlay(cx));
         }
         if self.state.dialog.is_some() {
             root = root.child(self.dialog_overlay(cx));
@@ -5141,6 +6311,35 @@ mod tests {
         // 一处给按钮点击，一处给 API 装完后的自动启动。
         assert_eq!(src.matches("this.launch_game(").count(), 2);
         assert!(!src.contains("btn_icon(\"启动游戏\""));
+    }
+
+    #[test]
+    fn settings_nav_is_last_with_sliders_icon() {
+        let state = include_str!("state.rs");
+        let state_code = state.split("#[cfg(test)]").next().unwrap_or(state);
+        let all = state_code
+            .find("pub fn all()")
+            .expect("应有侧边栏页签顺序");
+        let local_at = state_code[all..].find("Page::Local").unwrap();
+        let online_at = state_code[all..].find("Page::Online").unwrap();
+        let home_at = state_code[all..].find("Page::Home").unwrap();
+        assert!(
+            local_at < online_at && online_at < home_at,
+            "设置必须排在在线模组下面"
+        );
+        assert!(state_code.contains("Page::Home => \"设置\""));
+
+        let src = include_str!("app.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert_eq!(
+            code.matches("Page::Home => \"sliders\"").count(),
+            2,
+            "侧边栏和顶栏都要换成设置图标"
+        );
+        assert!(!code.contains("Page::Home => \"home\""));
+        assert!(!code.contains("备注"), "备注功能应统一叫笔记");
+        assert!(!code.contains("点图看大图"), "笔记编辑页不再显示删除提示");
+        assert!(!code.contains("点右上角"), "笔记编辑页不再显示删除提示");
     }
 
     #[test]
@@ -5289,25 +6488,315 @@ mod tests {
     }
 
     #[test]
-    fn app_version_is_2_1_4() {
-        assert_eq!(APP_VERSION, "2.1.4");
+    fn app_version_is_2_1_5() {
+        assert_eq!(APP_VERSION, "2.1.5");
+    }
+
+    #[test]
+    fn silk_install_accepts_listing_item_without_download_url() {
+        let src = include_str!("app.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = code
+            .find("pub fn install_silk(")
+            .expect("应有丝之歌安装入口");
+        let end = code
+            .find("pub fn toggle_silk_pause(")
+            .expect("应能定位安装入口末尾");
+        let block = &code[start..end];
+        assert!(
+            !block.contains("下载信息尚未加载完成"),
+            "列表项缺少 download_url 时不能再拦截安装"
+        );
+        assert!(
+            block.contains("let Some(item) = item else { return };")
+                && block.contains("install_from_thunderstore("),
+            "安装应直接交给后端解析包索引/详情缓存"
+        );
+    }
+
+    #[test]
+    fn hollow_online_readme_is_cached_through_proxy_without_waiting_for_images() {
+        let src = include_str!("app.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            code.contains(
+                "pub hollow_online_readmes: HashMap<String, Result<(String, String), String>>"
+            ) && code.contains("pub hollow_online_readme_loading: HashSet<String>"),
+            "应为空洞骑士在线详情准备按 Mod 名缓存的 README 状态"
+        );
+        let start = code
+            .find("pub fn ensure_hollow_online_readme(")
+            .expect("应有空洞骑士在线详情 README 加载入口");
+        let end = code
+            .find("pub fn toggle_hollow_detail_translate(")
+            .expect("应能定位加载入口末尾");
+        let block = &code[start..end];
+        for needle in [
+            "self.hollow_online_readmes.contains_key(&name)",
+            "self.hollow_online_readme_loading.contains(&name)",
+            "net::fetch_github_file(&repo, \"README.md\")",
+            "net::github_raw_base(&source_url)",
+            "art::doc_image_targets_for_download(&body)",
+            "art::ensure_doc_image(&base, &target)",
+            "this.hollow_online_readmes.insert(name.clone(), result)",
+            "this.maybe_auto_translate_hollow_detail(&name, cx)",
+        ] {
+            assert!(block.contains(needle), "README 加载/缓存逻辑缺失: {needle}");
+        }
+        assert!(
+            !block.contains("fetch_document(") && !block.contains("art::ensure_doc_images("),
+            "详情页不能再等所有图片下载完才显示正文，应逐张下载逐张刷新"
+        );
+        let net = include_str!("backend/net.rs");
+        let fetch_start = net
+            .find("pub fn fetch_github_file(")
+            .expect("应有 GitHub 文档拉取函数");
+        let fetch = &net[fetch_start..];
+        assert!(
+            fetch.contains("ghproxy.net")
+                && fetch.contains("raw.gitmirror.com")
+                && fetch.contains("jsdelivr"),
+            "详情 README 必须继续走代理/镜像多源竞速"
+        );
+    }
+
+    #[test]
+    fn readme_images_keep_original_aspect_ratio() {
+        let src = include_str!("app.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = code
+            .find("let file = art::doc_image_file(base_url, &target);")
+            .expect("Markdown 渲染应有文档图片分支");
+        let end = start + code[start..]
+            .find("} else if let Some(quote)")
+            .expect("应能定位图片分支末尾");
+        let image = &code[start..end];
+        assert!(
+            image.contains("img(art::doc_image_asset(base_url, &target))")
+                && image.contains(".w_full()")
+                && image.contains(".h(px(height))")
+                && image.contains(".id((\"doc-img\", id))")
+                && image.contains("file.is_file()"),
+            "图片应按容器宽度和原始比例显示，且必须有 ID 才能播放 GIF"
+        );
+        assert!(
+            image.contains("doc_image_display_height(&file, image_width)")
+                && image.contains(".with_loading(")
+                && image.contains(".with_fallback("),
+            "图片应按真实尺寸渲染，并在解码期间保持空白占位"
+        );
+        assert!(
+            !image.contains("format!(\"图片：") && !image.contains(".h(px(260.))"),
+            "不能再有文字占位或固定高度容器"
+        );
+    }
+
+    #[test]
+    fn images_are_not_created_before_cache_exists() {
+        let src = include_str!("app.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let html_start = code
+            .find("fn doc_html_image_element(")
+            .expect("应有 HTML 图片渲染入口");
+        let html_end = code
+            .find("/// README 渲染（含图片）")
+            .expect("应能定位 HTML 图片渲染末尾");
+        let html = &code[html_start..html_end];
+        assert!(
+            html.contains("if !file.is_file()")
+                && html.contains("return doc_image_blank().into_any_element()"),
+            "文件未下载时不能创建 img()，否则 gpui 会永久缓存加载失败"
+        );
+        let md_start = code
+            .find("let file = art::doc_image_file(base_url, &target);")
+            .expect("应有 Markdown 图片分支");
+        let md_end = md_start + code[md_start..]
+            .find("} else if let Some(quote)")
+            .expect("应能定位 Markdown 图片分支末尾");
+        let markdown = &code[md_start..md_end];
+        assert!(
+            markdown.contains("if file.is_file()")
+                && markdown.contains("doc_image_blank().into_any_element()"),
+            "Markdown 图片同样要等缓存就绪后再创建 img()"
+        );
+    }
+
+    #[test]
+    fn missing_readme_images_have_no_visible_placeholder() {
+        let src = include_str!("app.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = code
+            .find("fn doc_image_blank()")
+            .expect("应有空白图片占位入口");
+        let end = code
+            .find("/// 按容器宽度和图片原始比例算出高度。")
+            .expect("应能定位空白图片占位末尾");
+        let blank = &code[start..end];
+        assert!(
+            blank.contains("div().h(px(0.))")
+                && !blank.contains(".bg(")
+                && !blank.contains(".border")
+                && !blank.contains("rounded"),
+            "README 图片未加载时不能出现骨架块、描边或黑框"
+        );
+        assert!(
+            !code.contains("doc_image_skeleton")
+                && !code.contains("DOC_IMAGE_PLACEHOLDER_H"),
+            "不应再保留固定高度骨架占位"
+        );
+    }
+
+    #[test]
+    fn doc_image_height_matches_aspect_ratio() {
+        assert!((doc_image_height(300.0, 1920, 1080) - 168.75).abs() < 0.01);
+        assert!((doc_image_height(300.0, 600, 600) - 300.0).abs() < 0.01);
+        assert_eq!(doc_image_height(300.0, 0, 100), 0.0);
+    }
+
+    #[test]
+    fn search_observers_ignore_noop_notifications() {
+        let src = include_str!("app.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+        for needle in [
+            "ifthis.state.local_query==query{return;}",
+            "ifthis.state.online.query==query{return;}",
+            "ifthis.state.silk.query==query{return;}",
+            "ifthis.state.silk.local_query==query{return;}",
+        ] {
+            assert!(
+                compact.contains(needle),
+                "搜索框无变化通知不能再关闭详情: {needle}"
+            );
+        }
+    }
+
+    #[test]
+    fn all_search_fields_have_clear_button() {
+        let app = include_str!("app.rs");
+        let app_code = app.split("#[cfg(test)]").next().unwrap_or(app);
+        assert!(
+            app_code.contains("pub(crate) fn search_field_with_clear(")
+                && app_code.contains("field.clear(cx)"),
+            "搜索框清空按钮应走 TextField::clear"
+        );
+        assert!(
+            app_code.contains(".child(clear_button)")
+                && !app_code.contains(".when(has_text, |d| d.child(clear_button))"),
+            "X 按钮必须始终显示，不能再依赖 has_text 条件渲染"
+        );
+        assert_eq!(
+            app_code.matches("TextField::new(\"搜索").count(),
+            4,
+            "四个搜索框都要接入 X 清空按钮"
+        );
+        assert_eq!(
+            app_code.matches(".with_right_padding(px(30.))").count(),
+            4,
+            "四个搜索框都要为框内圆形按钮预留空间"
+        );
+        let clear_start = app_code
+            .find("let clear_button = div()")
+            .expect("应有清除按钮定义");
+        let clear_end = clear_start
+            + app_code[clear_start..]
+                .find(".child(icon(\"close\"")
+                .expect("应能定位清除按钮末尾");
+        let clear = &app_code[clear_start..clear_end];
+        for needle in [
+            ".right(px(6.))",
+            ".top(px(6.))",
+            ".rounded_full()",
+            ".border_1()",
+            ".bg(rgb(",
+        ] {
+            assert!(clear.contains(needle), "清除按钮缺少圆形按钮样式: {needle}");
+        }
+        assert!(
+            app_code.contains("div().relative().w_full().child(field).child(clear_button)")
+                && !app_code.contains(".child(div().pr(px(28.)).child(field))"),
+            "X 按钮必须画在输入框内部，不能再靠外层 padding 挤到框外"
+        );
+        let local = include_str!("pages/local.rs");
+        let online = include_str!("pages/online.rs");
+        let silk = include_str!("pages/silksong.rs");
+        let uses = local.matches("search_field_with_clear(").count()
+            + online.matches("search_field_with_clear(").count()
+            + silk.matches("search_field_with_clear(").count();
+        assert_eq!(uses, 4, "四个搜索框都要接入 X 清空按钮");
+    }
+
+    #[test]
+    fn doc_html_image_width_respects_percent_and_pixels() {
+        assert!((doc_html_image_width(304.0, Some("49%")) - 148.96).abs() < 0.01);
+        assert_eq!(doc_html_image_width(304.0, Some("400")), 304.0);
+        assert_eq!(doc_html_image_width(304.0, Some("120px")), 120.0);
+        assert_eq!(doc_html_image_width(304.0, None), 304.0);
+    }
+
+    #[test]
+    fn html_img_tags_are_rendered_instead_of_shown_as_text() {
+        let src = include_str!("app.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            code.contains("art::parse_html_image(&tag)")
+                && code.contains("doc_html_image_element(meta, base_url, image_width)"),
+            "行内解析应把 HTML img 渲染成图片"
+        );
+        assert!(
+            !code.contains("child(format!(\"图片："),
+            "README 不能再把图片显示成文字占位"
+        );
+    }
+
+    #[test]
+    fn hollow_detail_translate_and_auto_toggle_are_wired() {
+        let src = include_str!("app.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        for needle in [
+            "pub hollow_detail_translations: HashMap<String, String>",
+            "pub hollow_detail_showing_translated: Option<String>",
+            "pub hollow_detail_translating: Option<String>",
+            "pub(crate) fn markdown_view(",
+        ] {
+            assert!(code.contains(needle), "详情翻译/图片渲染状态缺失: {needle}");
+        }
+        let start = code
+            .find("pub fn toggle_hollow_detail_translate(")
+            .expect("应有空洞详情一键翻译");
+        let end = code
+            .find("pub fn apply_dialog(")
+            .expect("应能定位翻译方法末尾");
+        let block = &code[start..end];
+        for needle in [
+            "crate::backend::translate::translate_markdown(&body)",
+            "this.hollow_detail_translations.insert(name.clone(), text)",
+            "this.hollow_detail_showing_translated = Some(name.clone())",
+            "config::set_hollow_detail_auto_translate(enabled)",
+            "pub fn maybe_auto_translate_hollow_detail(",
+        ] {
+            assert!(block.contains(needle), "一键翻译逻辑缺失: {needle}");
+        }
+        let config = include_str!("backend/config.rs");
+        assert!(config.contains("pub fn hollow_detail_auto_translate()"));
+        assert!(config.contains("pub fn set_hollow_detail_auto_translate(enabled: bool)"));
     }
 
     #[test]
     fn startup_update_payload_opens_dialog_only_for_newer_version() {
         use crate::backend::net::UpdateInfo;
 
-        let current = "2.1.4";
+        let current = "2.1.5";
         let fake = UpdateInfo {
-            version: "2.1.5".into(),
+            version: "2.1.6".into(),
             changelog: "修好了下载，界面也更好用了。".into(),
             link: "https://example.com/KnightModder.exe".into(),
             release_page: String::new(),
         };
         let (body, url) = AppRoot::startup_update_payload(&fake, current)
             .expect("发现新版本时应生成弹窗内容");
+        assert!(body.contains("v2.1.6"));
         assert!(body.contains("v2.1.5"));
-        assert!(body.contains("v2.1.4"));
         assert!(body.contains("修好了下载"));
         assert!(url.as_ref().unwrap().contains("example.com"));
 
@@ -5316,13 +6805,13 @@ mod tests {
         state.show_update_available(body, url);
         let dialog = state.dialog.as_ref().expect("新版本应自动弹出更新窗口");
         assert_eq!(dialog.title, "发现新版本");
-        assert!(dialog.body.contains("v2.1.5"));
+        assert!(dialog.body.contains("v2.1.6"));
         assert!(matches!(
             dialog.action,
             crate::state::DialogAction::ShowQr(_)
         ));
 
-        for older in [current, "2.1.3"] {
+        for older in [current, "2.1.4"] {
             let stale = UpdateInfo {
                 version: older.into(),
                 changelog: "旧版本不应该弹窗。".into(),
@@ -5585,11 +7074,42 @@ mod tests {
         assert!(code.contains("pub fn auto_detect_hollow_dirs"));
         assert!(code.contains("pub fn auto_detect_silksong_dirs"));
         assert!(!code.contains("detect_all_games"));
-        assert!(code.contains("这个目录是不是你的《{game_name}》目录？"));
+        assert!(code.contains("检测出以下《{game_name}》目录："));
+        assert!(code.contains("body.push_str(&format!(\"{number}. {path}\\n\"))"));
+        assert!(code.contains("format!(\"选择第{number}个\")"));
         assert!(code.contains("DialogAction::UseDetectedDir"));
         assert!(code.contains("current.action = action.clone()"));
         assert!(code.contains("self.start_detection(None, cx)"), "启动时应后台预热检测");
-        assert!(code.contains("cached_detected_dirs"), "点击时应优先读缓存");
+        let hollow_click = code
+            .find("pub fn auto_detect_hollow_dirs")
+            .expect("应有空洞骑士自动检测入口");
+        let hollow_scan = code[hollow_click..]
+            .find("self.start_detection(Some(Game::Hollow), cx)")
+            .expect("点击空洞骑士自动检测必须重新扫描");
+        let hollow_tip = code[hollow_click..]
+            .find("self.show_detecting(Game::Hollow, cx)")
+            .expect("点击空洞骑士自动检测必须显示扫描提示");
+        assert!(hollow_scan < hollow_tip, "空洞骑士应先启动扫描再显示提示");
+
+        let silk_click = code
+            .find("pub fn auto_detect_silksong_dirs")
+            .expect("应有丝之歌自动检测入口");
+        let silk_scan = code[silk_click..]
+            .find("self.start_detection(Some(Game::Silksong), cx)")
+            .expect("点击丝之歌自动检测必须重新扫描");
+        let silk_tip = code[silk_click..]
+            .find("self.show_detecting(Game::Silksong, cx)")
+            .expect("点击丝之歌自动检测必须显示扫描提示");
+        assert!(silk_scan < silk_tip, "丝之歌应先启动扫描再显示提示");
+
+        assert!(
+            !code.contains("cached_detected_dirs"),
+            "点击自动检测不得读取旧缓存"
+        );
+        assert!(
+            code.contains("正在重新扫描《{game_name}》目录，请稍候…"),
+            "扫描提示应明确说明正在重新扫描"
+        );
         assert!(code.contains("detect_all_once"), "两款游戏应一次遍历同时收集");
     }
 
@@ -5598,11 +7118,14 @@ mod tests {
         let home = include_str!("pages/home.rs");
         let code = home.split("#[cfg(test)]").next().unwrap_or(home);
         assert!(code.contains("let has_path = !self.state.game_path.is_empty();"));
-        assert!(code.contains("badge(\"未选择\", TEXT_MUTED, RAISED)"));
+        assert!(code.contains("let version_line = if !has_path"));
+        assert!(code.contains("请选择游戏根目录（里面要有 {exe_hint}）"));
+        assert!(!code.contains("badge(\"未选择\""), "HERO 不再用徽标表达未选择");
+        assert!(!code.contains("badge(\"版本不符\""), "HERO 不再用徽标表达版本不符");
         assert!(code.contains("let status_color = if !has_path"));
         let has_path_at = code.find("let has_path").unwrap();
-        let mismatch_at = code.find("badge(\"版本不符\"").unwrap();
-        assert!(has_path_at < mismatch_at, "版本不符徽章必须在有路径分支内");
+        let empty_hint_at = code.find("请选择游戏根目录").unwrap();
+        assert!(has_path_at < empty_hint_at, "未选择路径必须先于空路径提示");
 
         let online = include_str!("pages/online.rs");
         let online_code = online.split("#[cfg(test)]").next().unwrap_or(online);
@@ -5611,5 +7134,516 @@ mod tests {
         let path_at = online_code.find("if self.state.game_path.is_empty()").unwrap();
         let mismatch_at = online_code.find("\"版本不符，无法更新\"").unwrap();
         assert!(path_at < mismatch_at);
+    }
+
+    #[test]
+    fn readme_anchor_links_open_github_instead_of_fetching_a_document() {
+        let src = include_str!("app.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = code
+            .find("fn doc_link_element(")
+            .expect("应有 README 链接渲染入口");
+        let end = code
+            .find("fn fetch_document(")
+            .expect("应能定位链接渲染末尾");
+        let block = &code[start..end];
+        assert!(
+            block.contains("if click_url.starts_with('#')")
+                && block.contains("net::github_web_url(&click_base)")
+                && block.contains("let target = format!(\"{repo}{click_url}\")")
+                && block.contains("launch::open_url_direct(&target)"),
+            "页内锚点应转换为原始 GitHub 网页地址并在浏览器打开"
+        );
+        assert!(
+            block.contains("launch::open_url_direct(&click_url)"),
+            "README 普通外链也必须打开原始地址，不能替换成镜像"
+        );
+        assert!(
+            block.contains("click_url.split('#').next()"),
+            "相对文档链接带锚点时必须去掉片段再请求"
+        );
+        let fetch_start = code
+            .find("fn fetch_document(")
+            .expect("应有文档拉取入口");
+        let fetch = &code[fetch_start..];
+        assert!(
+            fetch.contains("path.split('#').next()"),
+            "文档拉取入口也要防住带 # 的路径"
+        );
+        let net = include_str!("backend/net.rs");
+        assert!(
+            net.contains("pub(crate) fn github_web_url(")
+                && net.contains("\"raw.githubusercontent.com/\""),
+            "raw 基准地址必须能还原为 GitHub 网页地址"
+        );
+    }
+
+    #[test]
+    fn document_overlay_never_shows_source_url() {
+        let src = include_str!("app.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = code
+            .find("fn doc_overlay(")
+            .expect("应有文档弹窗渲染入口");
+        let end = code
+            .find("/// 下拉菜单作为最后绘制的浮层")
+            .expect("应能定位文档弹窗末尾");
+        let block = &code[start..end];
+        assert!(
+            !block.contains("doc.source.clone()")
+                && !block.contains("child(if source.is_empty()")
+                && !block.contains("icon(\"cloud\""),
+            "教程/关于文档弹窗不能再显示来源网址"
+        );
+        assert!(
+            code.contains("\"链接\".to_string()")
+                && !code.contains("{ url.clone() } else { raw_label }"),
+            "Markdown 空链接文字不能再回退成原始 URL"
+        );
+    }
+
+    #[test]
+    fn legacy_mod_readme_modal_has_no_entry_point() {
+        let app = include_str!("app.rs");
+        let app_code = app.split("#[cfg(test)]").next().unwrap_or(app);
+        assert!(
+            !app_code.contains("pub fn open_mod_readme("),
+            "旧的居中 README 弹窗入口应已删除"
+        );
+        let local = include_str!("pages/local.rs");
+        let local_code = local.split("#[cfg(test)]").next().unwrap_or(local);
+        assert!(
+            !local_code.contains("open_mod_readme")
+                && !local_code.contains("btn-local-readme"),
+            "本地详情底栏不应再有 README 弹窗按钮"
+        );
+        let common = include_str!("pages/local_common.rs");
+        let common_code = common.split("#[cfg(test)]").next().unwrap_or(common);
+        assert!(
+            !common_code.contains("fn readme_button("),
+            "README 弹窗按钮组件应一并删除"
+        );
+    }
+
+    #[test]
+    fn local_mod_notes_are_available_for_both_games() {
+        let local = include_str!("pages/local.rs");
+        let local_code = local.split("#[cfg(test)]").next().unwrap_or(local);
+        let detail_at = local_code.find("pub(crate) fn hollow_local_detail").unwrap();
+        let note_at = local_code.find("btn-local-note").unwrap();
+        assert!(note_at > detail_at, "笔记入口必须放在空洞骑士本地详情里");
+        assert!(local_code.contains("mods::read_note_data("));
+        assert!(
+            !local_code.contains("Self::note_heading()"),
+            "详情笔记区不能再显示标题"
+        );
+        assert!(
+            local_code.contains("self.note_edit_button("),
+            "笔记入口必须走共用按钮"
+        );
+        assert!(
+            local_code.contains("self.note_detail_card(&note, \"note-detail-image\", cx)"),
+            "HK 详情必须走共用笔记卡片"
+        );
+        assert!(!local_code.contains("还没有笔记"));
+        assert!(!local_code.contains("点「编辑笔记」"));
+        let detail_end = local_code.find("fn apply_local_selection").unwrap_or(local_code.len());
+        let detail = &local_code[detail_at..detail_end];
+        assert!(!detail.contains("\"我的笔记\""), "笔记卡片不要再写我的笔记");
+        assert!(!detail.contains("安装位置："), "笔记下方不要再显示安装位置小字");
+        assert!(!detail.contains("仓库："), "笔记下方不要再显示仓库小字");
+        assert!(!detail.contains("本地记录"), "笔记标题后不要再加多余小字");
+
+        let silk = include_str!("pages/silksong.rs");
+        let silk_code = silk.split("#[cfg(test)]").next().unwrap_or(silk);
+        let silk_detail_at = silk_code.find("pub(crate) fn silk_local_detail").unwrap();
+        let silk_note_at = silk_code.find("btn-silk-note").unwrap();
+        assert!(silk_note_at > silk_detail_at, "笔记入口必须放在丝之歌本地详情里");
+        assert!(silk_code.contains("mods::read_note_data("));
+        assert!(
+            !silk_code.contains("Self::note_heading()"),
+            "丝之歌详情笔记区也不能再显示标题"
+        );
+        assert!(
+            silk_code.contains("self.note_edit_button("),
+            "丝之歌笔记入口必须走同一个共用按钮"
+        );
+        assert!(
+            silk_code.contains("self.note_detail_card(&note, \"silk-note-detail-image\", cx)"),
+            "丝之歌详情必须走同一个共用笔记卡片"
+        );
+        assert!(!silk_code.contains("\"我的笔记\""), "丝之歌笔记卡片也不要再写我的笔记");
+
+        let app = include_str!("app.rs");
+        let app_code = app.split("#[cfg(test)]").next().unwrap_or(app);
+        let card_at = app_code
+            .find("pub(crate) fn note_detail_card(")
+            .expect("笔记卡片必须只有一份共用实现");
+        let card_end = app_code[card_at..]
+            .find("\n    fn new_note_text_field(")
+            .map(|offset| card_at + offset)
+            .unwrap_or(app_code.len());
+        let card_impl = &app_code[card_at..card_end];
+        assert!(card_impl.contains("\"我的笔记\""), "笔记卡片前恢复“我的笔记”");
+        assert!(card_impl.contains("mods::split_note(note)"));
+        assert!(card_impl.contains("note_image_display_size(&url, 200., 160.)"));
+        assert!(card_impl.contains("note_image_asset(&url)"));
+        assert!(card_impl.contains(".cursor(CursorStyle::PointingHand)"));
+        assert!(card_impl.contains("open_note_image_viewer"));
+        assert!(!app_code.contains("fn note_heading("));
+        assert!(app_code.contains("pub(crate) fn note_edit_button("));
+        assert!(
+            app_code.contains("btn_icon(\"为这个Mod编辑笔记\", \"book\", Btn::Primary)"),
+            "按钮文案必须是“为这个Mod编辑笔记”"
+        );
+
+        let detail = include_str!("pages/detail.rs");
+        let detail_code = detail.split("#[cfg(test)]").next().unwrap_or(detail);
+        assert!(
+            !detail_code.contains("btn-local-note")
+                && !detail_code.contains("NoteEditorState"),
+            "共享详情抽屉不能被笔记功能污染"
+        );
+    }
+
+    #[test]
+    fn dependency_badges_distinguish_installed_mods() {
+        let online = include_str!("pages/online.rs");
+        let online_code = online.split("#[cfg(test)]").next().unwrap_or(online);
+        assert!(
+            online_code.contains("if self.state.has_installed(&label)"),
+            "HK 在线依赖需要查询本地安装状态"
+        );
+        assert!(!online_code.contains("✓ 已装"), "已装状态不再用文字提示");
+        assert!(online_code.contains("installed_dot()"));
+        assert!(online_code.contains("badge(label, ACCENT, ACCENT_SOFT)"));
+
+        let silk = include_str!("pages/silksong.rs");
+        let silk_code = silk.split("#[cfg(test)]").next().unwrap_or(silk);
+        assert!(
+            silk_code.contains("thunderstore::parse_dependency(dep)"),
+            "丝之歌依赖需要解析 namespace-name-version"
+        );
+        assert!(silk_code.contains("silk_installed_version(&format!(\"{namespace}-{name}\"))"));
+        assert!(!silk_code.contains("✓ 已装"), "已装状态不再用文字提示");
+        assert!(silk_code.contains("installed_dot()"));
+        assert!(silk_code.contains("badge(label, ACCENT, ACCENT_SOFT)"));
+
+        let widgets = include_str!("widgets.rs");
+        let widgets_code = widgets.split("#[cfg(test)]").next().unwrap_or(widgets);
+        assert!(widgets_code.contains("pub fn installed_dot("));
+        assert!(widgets_code.contains("icon(\"check\", 10., 0xFFFFFF)"));
+    }
+
+    #[test]
+    fn note_editor_title_is_width_limited() {
+        let app = include_str!("app.rs");
+        let app_code = app.split("#[cfg(test)]").next().unwrap_or(app);
+        assert!(app_code.contains("fn note_title_row("));
+        assert!(app_code.contains(".w(px(340.))"));
+        assert!(app_code.contains(".text_ellipsis()"));
+
+        let overlay_at = app_code.find("fn note_editor_overlay(").unwrap();
+        let overlay_end = app_code[overlay_at..]
+            .find("\n    fn ")
+            .map(|offset| overlay_at + offset)
+            .unwrap_or(app_code.len());
+        let overlay = &app_code[overlay_at..overlay_end];
+        assert!(overlay.contains("truncate_display_width(&editor.name, 26)"));
+        assert!(overlay.contains("note_title_row(&title)"));
+        assert!(!overlay.contains("title_row(&title, false)"));
+    }
+
+    #[test]
+    fn note_title_truncation_adds_ellipsis() {
+        let long = "jakobhellermann-BepInExConfigurationManager";
+        let short = truncate_display_width(long, 26);
+        assert!(short.ends_with('…'), "超长 Mod 名必须带省略号");
+        assert_ne!(short, long);
+        let width = |text: &str| {
+            text.chars()
+                .map(|c| if c.is_ascii() { 1 } else { 2 })
+                .sum::<usize>()
+        };
+        assert!(width(&short) <= 26);
+        assert_eq!(truncate_display_width("BepInEx", 26), "BepInEx");
+        assert_eq!(truncate_display_width("模组名", 26), "模组名");
+    }
+
+    #[test]
+    fn note_images_keep_original_aspect_ratio() {
+        let (w, h) = fit_image_size(400, 100, 220., 200.);
+        assert!((w - 220.0).abs() < 0.01 && (h - 55.0).abs() < 0.01);
+        let (w, h) = fit_image_size(100, 400, 220., 200.);
+        assert!((w - 50.0).abs() < 0.01 && (h - 200.0).abs() < 0.01);
+        let (w, h) = fit_image_size(80, 60, 220., 200.);
+        assert!((w - 80.0).abs() < 0.01 && (h - 60.0).abs() < 0.01);
+
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::new(400, 100))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        assert_eq!(note_image_size_from_bytes(&png), (400, 100));
+
+        let app = include_str!("app.rs");
+        let app_code = app.split("#[cfg(test)]").next().unwrap_or(app);
+        assert!(app_code.contains("fn fit_image_size("));
+        assert!(app_code.contains("fn note_image_size_from_bytes("));
+        assert!(app_code.contains("pub(crate) fn note_image_display_size("));
+        assert!(app_code.contains("note_image_display_size(&url, 180., 140.)"));
+
+        let add_at = app_code.find("fn add_note_image_url(").unwrap();
+        let add_end = app_code[add_at..]
+            .find("\n    fn add_note_image_files(")
+            .map(|offset| add_at + offset)
+            .unwrap_or(app_code.len());
+        let add_block = &app_code[add_at..add_end];
+        assert!(
+            add_block.contains("note_image_size_from_bytes(&bytes)"),
+            "粘贴/上传图片必须记录原始宽高"
+        );
+        assert!(add_block.contains("note_image_sizes.insert"), "尺寸必须写进缓存");
+
+        let local = include_str!("pages/local.rs");
+        let silk = include_str!("pages/silksong.rs");
+        assert!(local.contains("self.note_detail_card(&note, \"note-detail-image\", cx)"));
+        assert!(silk.contains("self.note_detail_card(&note, \"silk-note-detail-image\", cx)"));
+    }
+
+    #[test]
+    fn note_editor_separates_text_and_images_and_scopes_ctrl_a() {
+        let app = include_str!("app.rs");
+        let app_code = app.split("#[cfg(test)]").next().unwrap_or(app);
+
+        // 分排：一个纯文字输入框 + 下方集中图片列表，图片右上角 X 删除。
+        let overlay_at = app_code.find("fn note_editor_overlay(").unwrap();
+        let overlay_end = app_code[overlay_at..]
+            .find("\n    fn note_image_viewer_overlay(")
+            .map(|offset| overlay_at + offset)
+            .unwrap_or(app_code.len());
+        let overlay = &app_code[overlay_at..overlay_end];
+        assert!(overlay.contains("note_text_field"), "必须是单一纯文字输入框");
+        assert!(overlay.contains("note_image_urls"), "图片集中放在输入框下方");
+        assert!(overlay.contains("note-remove-image"), "图片右上角 X 删除按钮必须存在");
+        assert!(overlay.contains(".flex_wrap()"), "图片集中区用网格流式排列");
+        assert!(!overlay.contains("toggle_note_image_selection"), "图片不再支持选中态");
+
+        let text_area = include_str!("text_area.rs");
+        let text_code = text_area.split("#[cfg(test)]").next().unwrap_or(text_area);
+        assert!(text_code.contains("pub fn select_all_text("));
+        assert!(!text_code.contains("fn set_inline("), "不再需要图文混排的内联宽度");
+
+        // Ctrl+A 只全选编辑器文字，不穿透到底层 Mod 列表。
+        let ctrl_at = app_code.find("pub fn bind_ctrl_a(").unwrap();
+        let bind = &app_code[ctrl_at..ctrl_at + 2200];
+        assert!(bind.contains("cx.intercept_keystrokes("));
+        assert!(bind.contains("this.select_all_note_editor(cx)"));
+        assert!(bind.contains("cx.stop_propagation()"));
+        assert!(
+            bind.contains("if root.read(cx).state.note_editor.is_some()"),
+            "编辑器打开时不能再触碰底层列表全选"
+        );
+        assert!(app_code.contains("fn select_all_note_editor("));
+        assert!(app_code.contains("note_text_field: Option<Entity<TextArea>>"));
+        assert!(app_code.contains("note_image_urls: Vec<String>"));
+
+        // 两页的笔记入口都移到了详情底栏，且不再有设置目录按钮。
+        let local = include_str!("pages/local.rs");
+        let local_code = local.split("#[cfg(test)]").next().unwrap_or(local);
+        let silk = include_str!("pages/silksong.rs");
+        let silk_code = silk.split("#[cfg(test)]").next().unwrap_or(silk);
+        assert!(local_code.contains("self.note_edit_button("));
+        assert!(silk_code.contains("self.note_edit_button("));
+        assert!(!local_code.contains("btn-local-settings-dir"));
+        assert!(!silk_code.contains("silk-local-settings-dir"));
+        let common = include_str!("pages/local_common.rs");
+        assert!(!common.contains("fn settings_dir_button("));
+    }
+
+    #[test]
+    fn clipboard_image_path_is_loaded_without_pasting_path_text() {
+        let dir = std::env::temp_dir().join(format!(
+            "km-note-clipboard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shot.png");
+        std::fs::write(&path, b"not-a-real-png").unwrap();
+
+        let quoted = format!("\"{}\"", path.display());
+        let url = AppRoot::clipboard_image_url_from_text(&quoted).unwrap();
+        assert!(url.starts_with("data:image/png;base64,"));
+        assert!(AppRoot::clipboard_image_url_from_text("C:\\tmp\\note.txt").is_none());
+        assert!(AppRoot::clipboard_image_url_from_text("普通笔记文本").is_none());
+
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_dir(dir);
+    }
+
+    #[test]
+    fn note_editor_is_multiline_and_writes_separate_file() {
+        let app = include_str!("app.rs");
+        let app_code = app.split("#[cfg(test)]").next().unwrap_or(app);
+        assert!(app_code.contains("Entity<TextArea>"));
+        assert!(app_code.contains("note_text_field: Option<Entity<TextArea>>"));
+        assert!(app_code.contains("note_image_urls: Vec<String>"));
+        assert!(app_code.contains("fn note_editor_overlay("));
+        assert!(app_code.contains("fn load_note_blocks("));
+        assert!(app_code.contains("NOTE_EDITOR_PLACEHOLDER"));
+        assert!(app_code.contains("mods::split_note(note)"));
+        assert!(app_code.contains("mods::note_from_pieces(&pieces)"));
+        assert!(app_code.contains("mods::write_note_data("));
+        assert!(app_code.contains("btn_icon(\"上传图片\", \"image\", Btn::Subtle)"));
+        assert!(app_code.contains("on_drop(move |paths: &ExternalPaths"));
+        assert!(app_code.contains("ClipboardEntry::Image"));
+        assert!(app_code.contains("clipboard_image::screenshot_data_url()"));
+        assert!(app_code.contains("AppRoot::clipboard_image_url_from_text(&text)"));
+        assert!(app_code.contains("fn clipboard_image_url_from_text("));
+        assert!(app_code.contains("paste_note_image_url"));
+        assert!(app_code.contains("note_image_assets"));
+        assert!(app_code.contains("fn note_image_viewer_overlay("));
+        assert!(app_code.contains("open_note_image_viewer"));
+        assert!(app_code.contains("CursorStyle::PointingHand"));
+        assert_eq!(
+            app_code.matches(".cursor(CursorStyle::IBeam)").count() >= 1,
+            true,
+            "笔记文本区必须显式使用 I 形光标"
+        );
+        assert!(app_code.contains("eq_ignore_ascii_case(\"escape\")"));
+        assert!(!app_code.contains("支持多行；回车换行"));
+        let note_overlay_at = app_code
+            .find("root = root.child(self.note_editor_overlay(window, cx))")
+            .unwrap();
+        let dialog_at = app_code
+            .find("root = root.child(self.dialog_overlay(cx))")
+            .unwrap();
+        assert!(
+            note_overlay_at < dialog_at,
+            "保存失败弹窗必须能盖在笔记编辑弹层上方"
+        );
+        assert!(app_code.contains("if self.state.note_editor.is_some()"));
+
+        let main = include_str!("main.rs");
+        let main_code = main.split("#[cfg(test)]").next().unwrap_or(main);
+        assert!(main_code.contains("text_area::bind_keys(cx)"));
+
+        let area = include_str!("text_area.rs");
+        let area_code = area.split("#[cfg(test)]").next().unwrap_or(area);
+        assert!(area_code.contains("KeyBinding::new(\"enter\", Enter, Some(\"TextArea\"))"));
+        assert!(area_code.contains("fn is_image_path_text("));
+        assert!(area_code.contains("fn set_bare("));
+        assert!(area_code.contains("fn set_caret("));
+        assert!(area_code.contains("fn move_caret_to_start("));
+        assert!(!area_code.contains("replace(['\\n', '\\r'], \" \")"));
+
+        let mods = include_str!("backend/mods.rs");
+        let mods_code = mods.split("#[cfg(test)]").next().unwrap_or(mods);
+        assert!(mods_code.contains("pub fn read_note_data("));
+        assert!(mods_code.contains("pub fn write_note_data("));
+        assert!(mods_code.contains("pub fn image_data_url("));
+        assert!(mods_code.contains("pub fn parse_image_data_url("));
+        assert!(mods_code.contains("pub enum NotePiece"));
+        assert!(mods_code.contains("pub fn split_note("));
+        assert!(mods_code.contains("pub fn note_from_pieces("));
+        assert!(mods_code.contains("pub struct ModNote"));
+        assert!(mods_code.contains("notes_file_for_key("));
+
+        let paths = include_str!("backend/paths.rs");
+        let paths_code = paths.split("#[cfg(test)]").next().unwrap_or(paths);
+        assert!(paths_code.contains("fn notes_file("));
+        assert!(paths_code.contains(".notes.json"));
+    }
+
+    #[test]
+    fn home_paths_are_configurable_and_heroes_are_calm() {
+        let app = include_str!("app.rs");
+        let app_code = app.split("#[cfg(test)]").next().unwrap_or(app);
+        assert!(app_code.contains("pub(crate) fn pick_notes_file("));
+        assert!(app_code.contains("pub(crate) fn reset_notes_file("));
+        assert!(app_code.contains("pub(crate) fn pick_note_images_dir("));
+        assert!(app_code.contains("pub(crate) fn reset_note_images_dir("));
+        assert!(app_code.contains("set_notes_file_path(game_key, \"\")"));
+        assert!(app_code.contains("set_note_images_dir(\"\")"));
+
+        let config = include_str!("backend/config.rs");
+        let config_code = config.split("#[cfg(test)]").next().unwrap_or(config);
+        assert!(config_code.contains("note_images_dir_override"));
+        assert!(config_code.contains("notes_file_{game_key}_override"));
+        assert!(config_code.contains("pub fn set_notes_file_path("));
+        assert!(config_code.contains("pub fn set_note_images_dir("));
+
+        let mods = include_str!("backend/mods.rs");
+        let mods_code = mods.split("#[cfg(test)]").next().unwrap_or(mods);
+        assert!(mods_code.contains("pub(crate) fn notes_file_for_key("));
+        assert!(mods_code.contains("pub(crate) fn notes_file_for("));
+
+        let home = include_str!("pages/home.rs");
+        let silk = include_str!("pages/silksong.rs");
+        let widgets = include_str!("widgets.rs");
+        assert!(!widgets.contains("pub fn hero_metric("), "HERO 不再用统计块");
+        assert!(widgets.contains("pub fn path_setting_row("));
+        let art = include_str!("backend/art.rs");
+        assert!(art.contains("pub fn hero_icon_asset("));
+        let assets = include_str!("assets.rs");
+        assert!(assets.contains("hollow_hero.png"));
+        assert!(assets.contains("silksong_hero.png"));
+
+        for (page, code, scroll_id) in [
+            ("home", home, "home-scroll"),
+            ("silksong", silk, "silk-home-scroll"),
+        ] {
+            let normalized = code.replace("\r\n", "\n");
+            let hero_at = normalized.find("let hero =").unwrap();
+            let hero_end = normalized
+                .find(&format!(".id(\"{scroll_id}\")"))
+                .unwrap_or(normalized.len());
+            let hero = &normalized[hero_at..hero_end];
+            assert!(hero.contains("art::hero_icon_asset("), "{page} HERO 必须用游戏图标");
+            assert!(hero.contains("img("), "{page} HERO 图标必须走图片资源");
+            assert!(hero.contains("ObjectFit::Contain"), "{page} HERO 图标不能变形");
+            assert!(!hero.contains("0xE8EBF2"), "{page} HERO 图标不能套白底卡片");
+            assert!(hero.contains("rgb(BORDER_STRONG)"), "{page} HERO 图标应用深色描边底板");
+            assert!(hero.contains("btn_icon(\"启动游戏\""), "{page} HERO 需要启动游戏快捷操作");
+            assert!(hero.contains("btn_icon(\"打开目录\""), "{page} HERO 需要打开目录快捷操作");
+            assert!(!hero.contains("OVERVIEW /"), "{page} HERO 不该再显示眉标");
+            assert!(!hero.contains("badge("), "{page} HERO 不该再显示徽标");
+            assert!(!hero.contains("hero_metric("), "{page} HERO 不该再显示统计块");
+            assert!(!hero.contains("linear_gradient"), "{page} HERO 不能再用大面积渐变");
+            assert!(code.contains("path_setting_row("), "{page} 必须复用统一路径行");
+            assert!(!code.contains("paths::notes_file("), "{page} 必须显示覆盖后的实际路径");
+            assert!(code.contains("恢复默认"), "{page} 必须有恢复默认按钮");
+        }
+
+        for id in ["home-hero-launch", "home-hero-open-dir"] {
+            assert!(home.contains(id), "首页 HERO 缺少 {id}");
+        }
+        for id in ["silk-hero-launch", "silk-hero-open-dir"] {
+            assert!(silk.contains(id), "丝之歌 HERO 缺少 {id}");
+        }
+
+        for id in [
+            "btn-hk-note-file-change",
+            "btn-hk-note-file-open",
+            "btn-hk-note-file-reset",
+            "btn-note-images-change",
+            "btn-note-images-open",
+            "btn-note-images-reset",
+        ] {
+            assert!(home.contains(id), "首页缺少 {id}");
+        }
+        for id in [
+            "silk-btn-note-file-change",
+            "silk-btn-note-file-open",
+            "silk-btn-note-file-reset",
+            "silk-btn-note-images-change",
+            "silk-btn-note-images-open",
+            "silk-btn-note-images-reset",
+        ] {
+            assert!(silk.contains(id), "丝之歌首页缺少 {id}");
+        }
     }
 }
