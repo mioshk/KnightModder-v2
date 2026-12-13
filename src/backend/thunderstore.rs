@@ -113,6 +113,32 @@ impl ThunderMod {
     }
 }
 
+fn mod_version_label(namespace: &str, name: &str, version: &str) -> String {
+    let version = version.trim();
+    if version.is_empty() {
+        format!("{namespace}-{name}")
+    } else {
+        format!("{namespace}-{name} v{version}")
+    }
+}
+
+fn dependency_resolve_error(
+    namespace: &str,
+    name: &str,
+    version: Option<&str>,
+    error: &str,
+) -> String {
+    let label = mod_version_label(namespace, name, version.unwrap_or(""));
+    format!("解析依赖 {label} 失败：{error}")
+}
+
+fn install_step_error(verb: &str, role: &str, item: &ThunderMod, error: &str) -> String {
+    format!(
+        "{verb}{role} {} 失败：{error}",
+        mod_version_label(&item.namespace, &item.name, &item.version)
+    )
+}
+
 /// v1 包索引里的单个版本。安装只需要版本、依赖串、直链和大小，README 不参与安装。
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct PackageIndexVersion {
@@ -2457,7 +2483,8 @@ where
         if !cached {
             report(Msg::info(format!("正在解析依赖 {name}…")));
         }
-        let mut dep = resolver(&namespace, &name, wanted)?;
+        let mut dep = resolver(&namespace, &name, wanted)
+            .map_err(|e| dependency_resolve_error(&namespace, &name, wanted, &e))?;
         if dep.namespace.is_empty() {
             dep.namespace = namespace.clone();
         }
@@ -2574,7 +2601,12 @@ where
     // 索引只在启动后台预热；这里能拿到就用，拿不到就走详情缓存。
     let mut resolver = resolve_dependency_detail;
     report(Msg::info(format!("正在准备 {}…", item.name)));
-    let target = resolve_install_target(item, &mut resolver)?;
+    let target = resolve_install_target(item, &mut resolver).map_err(|e| {
+        format!(
+            "解析目标包 {} 失败：{e}",
+            mod_version_label(&item.namespace, &item.name, &item.version)
+        )
+    })?;
 
     let installed_list = load_installed(game_root);
     let installed: HashSet<String> = installed_list
@@ -2593,7 +2625,8 @@ where
     // 大部分 Mod 的依赖列表并不声明 BepInExPack，但没框架就一个都跑不起来。
     if !is_framework_key(&target_key) && !framework_installed {
         report(Msg::info("正在准备 BepInEx 框架包…"));
-        let framework = resolver(FRAMEWORK_NAMESPACE, FRAMEWORK_NAME, None)?;
+        let framework = resolver(FRAMEWORK_NAMESPACE, FRAMEWORK_NAME, None)
+            .map_err(|e| dependency_resolve_error(FRAMEWORK_NAMESPACE, FRAMEWORK_NAME, None, &e))?;
         visited.insert(framework.key().to_ascii_lowercase());
         collect_dependencies(
             &framework,
@@ -2628,6 +2661,8 @@ where
         if control.is_canceled() {
             return Err(net::CANCELLED.to_string());
         }
+        let is_target = mod_item.key().eq_ignore_ascii_case(&target_key);
+        let role = if is_target { "目标 Mod" } else { "依赖" };
         report(Msg::info(format!(
             "开始下载 {} v{}",
             mod_item.name, mod_item.version
@@ -2645,10 +2680,12 @@ where
         if !urls.iter().any(|url| url == &mod_item.download_url) {
             urls.push(mod_item.download_url.clone());
         }
-        let package = download_package(&urls, &file_name, progress, control)?;
+        let package = download_package(&urls, &file_name, progress, control)
+            .map_err(|e| install_step_error("下载", role, &mod_item, &e))?;
         report(Msg::info(format!("正在安装 {} 到 BepInEx…", mod_item.name)));
-        let record = install_package(&package, game_root, &mod_item)?;
-        if mod_item.key().to_ascii_lowercase() == target_key {
+        let record = install_package(&package, game_root, &mod_item)
+            .map_err(|e| install_step_error("安装", role, &mod_item, &e))?;
+        if is_target {
             installed_target = Some(record);
         }
     }
@@ -2689,6 +2726,91 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn dependency_404_error_names_the_dependency_not_only_target() {
+        let target = ThunderMod {
+            namespace: "team".into(),
+            name: "JohnSorrow".into(),
+            version: "1.0.0".into(),
+            dependencies: vec!["other-MissingDep-2.3.4".into()],
+            ..Default::default()
+        };
+        let mut visited = HashSet::new();
+        let installed = HashSet::new();
+        let mut framework_installed = false;
+        let mut order = Vec::new();
+        let mut resolver = |_namespace: &str, _name: &str, _version: Option<&str>| {
+            Err::<ThunderMod, String>("Thunderstore 返回 HTTP 404：Not Found".to_string())
+        };
+        let mut report = |_msg: Msg| {};
+
+        let error = collect_dependencies(
+            &target,
+            "",
+            &mut visited,
+            &installed,
+            &mut framework_installed,
+            &mut order,
+            &mut resolver,
+            &mut report,
+            0,
+        )
+        .unwrap_err();
+
+        assert!(error.contains("other-MissingDep"), "{error}");
+        assert!(error.contains("v2.3.4"), "{error}");
+        assert!(error.contains("HTTP 404"), "{error}");
+        assert!(!error.contains("JohnSorrow"), "{error}");
+    }
+
+    #[test]
+    fn install_step_error_distinguishes_dependency_from_target() {
+        let dependency = ThunderMod {
+            namespace: "other".into(),
+            name: "MissingDep".into(),
+            version: "2.3.4".into(),
+            ..Default::default()
+        };
+        let target = ThunderMod {
+            namespace: "team".into(),
+            name: "JohnSorrow".into(),
+            version: "1.0.0".into(),
+            ..Default::default()
+        };
+
+        let dependency_error =
+            install_step_error("下载", "依赖", &dependency, "Thunderstore 返回 HTTP 404");
+        let target_error =
+            install_step_error("下载", "目标 Mod", &target, "Thunderstore 返回 HTTP 404");
+
+        assert_eq!(
+            dependency_error,
+            "下载依赖 other-MissingDep v2.3.4 失败：Thunderstore 返回 HTTP 404"
+        );
+        assert_eq!(
+            target_error,
+            "下载目标 Mod team-JohnSorrow v1.0.0 失败：Thunderstore 返回 HTTP 404"
+        );
+    }
+
+    #[test]
+    fn thunderstore_install_wraps_package_errors_with_identity() {
+        let src = include_str!("thunderstore.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = code
+            .find("pub fn install_from_thunderstore")
+            .expect("应有 Thunderstore 安装入口");
+        let end = code[start..]
+            .find("\n}\n")
+            .map(|offset| start + offset)
+            .unwrap_or(code.len());
+        let block = &code[start..end];
+
+        assert!(block.contains("let role = if is_target"), "{block}");
+        assert!(block.contains("install_step_error(\"下载\", role"), "{block}");
+        assert!(block.contains("install_step_error(\"安装\", role"), "{block}");
+    }
 
     fn temp_root(tag: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
