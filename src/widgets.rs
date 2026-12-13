@@ -8,7 +8,7 @@ use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 
 use gpui::{
-    div, fill, linear_color_stop, linear_gradient, point, prelude::*, px, rgb, rgba, App, Bounds,
+    div, fill, linear_color_stop, linear_gradient, point, prelude::*, px, App, Bounds,
     Div, Element, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollHandle, Stateful, Style,
     Svg, Window,

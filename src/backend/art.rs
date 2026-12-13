@@ -31,6 +31,18 @@ pub fn hero_icon_asset(silksong: bool) -> String {
     }
 }
 
+/// 开发者赞赏码：编译期内嵌进程序，点顶部「赞赏支持」直接展示给观众扫码。
+/// 不读用户文件夹、不写 config，观众看到的永远是随软件分发的这张图。
+pub fn reward_qrcode_data_url() -> String {
+    use gpui::AssetSource;
+    let bytes = crate::assets::Assets
+        .load("art/reward_qrcode.png")
+        .ok()
+        .flatten()
+        .expect("内置赞赏码图片缺失");
+    crate::backend::mods::image_data_url("image/png", &bytes)
+}
+
 /// 两张封面都已随程序打包，永远可用。
 pub fn has_header(appid: u32) -> bool {
     matches!(appid, HOLLOW_APPID | SILKSONG_APPID)
@@ -299,6 +311,13 @@ fn markdown_image_targets(markdown: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reward_qrcode_is_embedded_as_png_data_url() {
+        let url = reward_qrcode_data_url();
+        assert!(url.starts_with("data:image/png;base64,"), "赞赏码必须是内嵌 PNG data URL");
+        assert!(url.len() > 1000, "内嵌赞赏码不该是空图");
+    }
 
     #[test]
     fn doc_image_cache_key_ignores_proxy_candidate() {

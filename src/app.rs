@@ -10,10 +10,11 @@ use std::time::Duration;
 use image::GenericImageView;
 
 use gpui::{
-    div, img, linear_color_stop, linear_gradient, prelude::*, px, rgb,
-    rgba, AnyElement, App, ClipboardEntry, ClipboardItem, Context, CursorStyle, Div, Entity,
-    ExternalPaths, FocusHandle, Focusable, FontWeight, ImageFormat, IntoElement, ObjectFit, Render,
-    ScrollHandle, UniformListScrollHandle, Window, WindowHandle,
+    div, ease_in_out, img, linear_color_stop, linear_gradient, prelude::*, px,
+    Animation, AnimationExt as _, AnyElement, App, ClipboardEntry, ClipboardItem, Context,
+    CursorStyle, Div, Entity, ExternalPaths, FocusHandle, Focusable, FontWeight, ImageFormat,
+    IntoElement, ObjectFit, Point, Pixels, Render, ScrollHandle, UniformListScrollHandle, Window,
+    WindowHandle,
 };
 
 use crate::backend::{
@@ -34,12 +35,16 @@ use crate::text_field::TextField;
 use crate::theme::*;
 use crate::widgets::*;
 
-pub const APP_VERSION: &str = "2.1.5";
+pub const APP_VERSION: &str = "2.1.6";
 
 /// 暂时隐藏所有夸克登录入口；以后需要恢复时改成 `true` 即可，登录实现保持原样。
 const QUARK_LOGIN_UI_ENABLED: bool = false;
 
 const LOCAL_WATCH_INTERVAL: Duration = Duration::from_millis(250);
+
+/// 游戏切换淡入淡出：旧内容先淡出，切到目标游戏后再淡入。全程单窗口，无第二窗口/region。
+const GAME_SWITCH_FADE_OUT: Duration = Duration::from_millis(180);
+const GAME_SWITCH_FADE_IN: Duration = Duration::from_millis(260);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LocalWatchSnapshot {
@@ -51,6 +56,17 @@ struct LocalWatchSnapshot {
 enum LocalWatchChange {
     Hollow,
     Silk,
+}
+
+/// 游戏切换的淡入淡出阶段；配合 switch_seq 组成动画 id，触发 opacity 动画重播。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SwitchPhase {
+    /// 未切换：内容区完全不透明。
+    Idle,
+    /// 旧内容淡出（1→0），此阶段界面仍是旧游戏。
+    FadeOut,
+    /// 已切到目标游戏，新内容淡入（0→1）。
+    FadeIn,
 }
 
 const NOTE_EDITOR_PLACEHOLDER: &str = "记录用法、配置要点、需要手动记住的步骤…";
@@ -247,6 +263,8 @@ pub struct AppRoot {
     pub note_image_sizes: HashMap<String, (u32, u32)>,
     /// 点击笔记图片后打开的原图查看器：(data URL, 原始宽高)。
     pub note_image_viewer: Option<(String, (u32, u32))>,
+    /// 当前原图查看器展示的是开发者赞赏码：只显示图片本体，不显示尺寸小字/按钮。
+    pub note_viewer_is_reward: bool,
     /// 老安装记录没有完整 README 时，按包键缓存补全的说明。
     pub silk_local_readmes: HashMap<String, String>,
     pub silk_local_readme_loading: Option<String>,
@@ -270,6 +288,12 @@ pub struct AppRoot {
     pub launch_after_api: bool,
     /// 启动时只静默检查一次软件更新：有更新才打开更新窗口。
     pub startup_update_checked: bool,
+    /// 本窗口渲染时使用的主题。
+    theme_silk: bool,
+    /// 游戏切换淡入淡出阶段。
+    switch_phase: SwitchPhase,
+    /// 切换序号：连续快速切换时让旧的延时回调失效，并作为动画 id 触发重播。
+    switch_seq: u64,
     /// 丝之歌三处滚动位置：在线列表 / 右侧详情 / 本地列表，选中后不跳位
     pub silk_scroll: ScrollHandle,
     pub silk_scroll_bounds: ScrollHandle,
@@ -386,6 +410,9 @@ impl AppRoot {
         // 先把旧版散落在下载目录根部的元数据缓存搬进各自的 cache/，再加载缓存。
         config::migrate_cache_files();
         let mut state = AppState::load();
+        // 全局色板在 main.rs 里已按 config 设好；这里只记录本窗口应使用的主题，
+        // 让圆形揭示窗口能覆盖成另一个主题而不改全局标志。
+        let theme_silk = state.is_silksong();
         state.refresh_mods();
         let log_scroll_len = state.log.len();
         let log_view = cx.new(|cx| LogView::new(cx));
@@ -403,6 +430,7 @@ impl AppRoot {
             note_image_assets: HashMap::new(),
             note_image_sizes: HashMap::new(),
             note_image_viewer: None,
+            note_viewer_is_reward: false,
             silk_local_readmes: HashMap::new(),
             silk_local_readme_loading: None,
             silk_local_readme_seq: 0,
@@ -417,6 +445,9 @@ impl AppRoot {
             silk_pending_update: Vec::new(),
             launch_after_api: false,
             startup_update_checked: false,
+            theme_silk,
+            switch_phase: SwitchPhase::Idle,
+            switch_seq: 0,
             silk_scroll: ScrollHandle::default(),
             silk_scroll_bounds: ScrollHandle::default(),
             silk_detail_scroll: ScrollHandle::default(),
@@ -613,18 +644,15 @@ impl AppRoot {
         .detach();
     }
 
-    /// 侧边栏封面图兼作切换按钮：空洞骑士 ↔ 丝之歌。
-    /// 页签不重置，下次启动也直接停在切过去的那款游戏。
-    pub fn switch_game(&mut self, cx: &mut Context<Self>) {
-        let next = if self.state.is_silksong() {
-            Game::Hollow
-        } else {
-            Game::Silksong
-        };
+    /// 真正把主窗口切到目标游戏。只在旧内容淡出到透明后调用，
+    /// 淡出期间界面仍是旧游戏，切换本身不会被看见。
+    fn apply_game_switch(&mut self, next: Game, cx: &mut Context<Self>) {
         self.state.switch_game(next);
         let _ = config::set_last_game(next.config_key());
+        let target_silk = self.state.is_silksong();
+        self.theme_silk = target_silk;
 
-        if self.state.is_silksong() {
+        if target_silk {
             // 首次进入丝之歌时补齐筛选、在线列表和详情；已有缓存就不联网。
             self.ensure_silk_filters(cx);
             self.ensure_silk_list(cx);
@@ -640,6 +668,61 @@ impl AppRoot {
             }
         }
         cx.notify();
+    }
+
+    /// 侧边栏封面图兼作切换按钮：空洞骑士 ↔ 丝之歌。单窗口淡入淡出。
+    /// 旧内容先淡出到透明，切到目标游戏后再淡入；页签不重置，下次启动也停在切过去的那款。
+    pub fn switch_game(
+        &mut self,
+        _origin: Point<Pixels>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = if self.state.is_silksong() {
+            Game::Hollow
+        } else {
+            Game::Silksong
+        };
+        let target_silk = next == Game::Silksong;
+
+        // 递增序号：让动画 id 变化触发重播，也让连续快速切换时旧延时回调失效。
+        let seq = self.switch_seq.wrapping_add(1);
+        self.switch_seq = seq;
+        self.switch_phase = SwitchPhase::FadeOut;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            // 阶段一：旧内容淡出到透明（此刻界面仍是旧游戏，只是已不可见）。
+            cx.background_executor()
+                .timer(GAME_SWITCH_FADE_OUT)
+                .await;
+            let mut ok = false;
+            let _ = this.update(cx, |this, cx| {
+                if this.switch_seq != seq {
+                    return;
+                }
+                // 内容已透明，此刻切游戏与配色不会被看见。
+                this.apply_game_switch(next, cx);
+                set_silk_theme(target_silk);
+                this.switch_phase = SwitchPhase::FadeIn;
+                ok = true;
+            });
+            if !ok {
+                return;
+            }
+            // 阶段二：等淡入跑完，把 phase 收回 Idle。oneshot 动画本身停在 delta=1，
+            // 这里只是让下一次切换能干净地再次触发 FadeOut/FadeIn 两段动画。
+            cx.background_executor()
+                .timer(GAME_SWITCH_FADE_IN)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.switch_seq == seq && this.switch_phase == SwitchPhase::FadeIn {
+                    this.switch_phase = SwitchPhase::Idle;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// 侧边栏两个启动按钮共用的入口：两个游戏、两种模式都走这里。
@@ -1231,95 +1314,13 @@ impl AppRoot {
         }
     }
 
-    /// 首页「笔记路径」的更改：选择已有的 .notes.json，或选择任意目标文件。
-    pub(crate) fn pick_notes_file(&mut self, game_key: &'static str, cx: &mut Context<Self>) {
-        let prompt = if game_key == "silk" {
-            "选择丝之歌笔记文件"
-        } else {
-            "选择空洞骑士笔记文件"
-        };
-        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some(prompt.into()),
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = receiver.await {
-                if let Some(path) = paths.first() {
-                    let text = path.to_string_lossy().to_string();
-                    this.update(cx, |this, cx| {
-                        match config::set_notes_file_path(game_key, &text) {
-                            Ok(()) => this
-                                .state
-                                .log_success(format!("笔记路径已更新：{text}")),
-                            Err(e) => this.state.log_error(e),
-                        }
-                        cx.notify();
-                    })
-                    .ok();
-                }
-            }
-        })
-        .detach();
-    }
-
-    /// 首页「笔记路径」的恢复默认：清空覆盖值，回到游戏目录里的 .notes.json。
-    pub(crate) fn reset_notes_file(&mut self, game_key: &'static str, cx: &mut Context<Self>) {
-        let label = if game_key == "silk" {
-            "丝之歌笔记"
-        } else {
-            "空洞骑士笔记"
-        };
-        match config::set_notes_file_path(game_key, "") {
-            Ok(()) => self
-                .state
-                .log_success(format!("{label}已恢复默认路径")),
-            Err(e) => self.state.log_error(e),
-        }
-        cx.notify();
-    }
-
-    /// 首页「笔记图片」的更改：目录可以不存在，写入笔记时会自动创建。
-    pub(crate) fn pick_note_images_dir(&mut self, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("选择笔记图片目录".into()),
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = receiver.await {
-                if let Some(path) = paths.first() {
-                    let text = path.to_string_lossy().to_string();
-                    this.update(cx, |this, cx| {
-                        match config::set_note_images_dir(&text) {
-                            Ok(()) => this
-                                .state
-                                .log_success(format!("笔记图片目录已更新：{text}")),
-                            Err(e) => this.state.log_error(e),
-                        }
-                        cx.notify();
-                    })
-                    .ok();
-                }
-            }
-        })
-        .detach();
-    }
-
-    /// 首页「笔记图片」的恢复默认：回到 KnightModder 文件夹下的 note-images。
-    pub(crate) fn reset_note_images_dir(&mut self, cx: &mut Context<Self>) {
-        let path = match config::set_note_images_dir("") {
-            Ok(()) => config::note_images_dir(),
-            Err(e) => {
-                self.state.log_error(e);
-                cx.notify();
-                return;
-            }
-        };
-        self.state
-            .log_success(format!("笔记图片目录已恢复默认：{}", path.display()));
+    /// 打开开发者赞赏码：图片随程序内嵌，点顶部「赞赏支持」直接展示，
+    /// 不读用户文件夹、不写 config，复用笔记看图 overlay。
+    pub(crate) fn show_reward_image(&mut self, cx: &mut Context<Self>) {
+        let url = art::reward_qrcode_data_url();
+        let dimensions = Self::note_image_dimensions(&url).unwrap_or((960, 540));
+        self.note_viewer_is_reward = true;
+        self.note_image_viewer = Some((url, dimensions));
         cx.notify();
     }
 
@@ -1328,7 +1329,7 @@ impl AppRoot {
         self.fetch_online_inner(false, cx);
     }
 
-    /// 用户显式“刷新数据”：忽略旧 ETag，强制重新拉取目录。
+    /// 用户显式"刷新数据"：忽略旧 ETag，强制重新拉取目录。
     pub fn refresh_online(&mut self, cx: &mut Context<Self>) {
         self.fetch_online_inner(true, cx);
     }
@@ -3150,6 +3151,10 @@ impl AppRoot {
     // ==================== 布局 ====================
 
     fn shell(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
+        // 淡入淡出：phase 与 seq 一起决定动画 id 与 opacity 走向，
+        // 每段（淡出/淡入）用不同的 id 触发 gpui oneshot 动画重播。
+        let fade_phase = self.switch_phase;
+        let fade_seq = self.switch_seq;
         // 抽屉参与布局、横向挤压列表；但页面宽度只按侧栏后的完整内容区算，
         // 这样打开抽屉不会切换 compact / padding，纵向位置保持不变。
         let drawer_open = self.state.detail_target.is_some();
@@ -3203,11 +3208,38 @@ impl AppRoot {
                                     .min_h(px(0.))
                                     .child(self.header(cx))
                                     .child(
+                                        // 游戏切换淡入淡出：侧边栏留在外层始终可见，
+                                        // 只让内容区（header 已在本层上方）随 phase 淡出/淡入。
                                         div()
                                             .flex_1()
                                             .min_h(px(0.))
                                             .overflow_hidden()
-                                            .child(body),
+                                            .child(body)
+                                            .with_animation(
+                                                (
+                                                    "game-switch-fade",
+                                                    (fade_seq as usize) * 4
+                                                        + match fade_phase {
+                                                            SwitchPhase::Idle => 0usize,
+                                                            SwitchPhase::FadeOut => 1,
+                                                            SwitchPhase::FadeIn => 2,
+                                                        },
+                                                ),
+                                                Animation::new(match fade_phase {
+                                                    SwitchPhase::Idle => GAME_SWITCH_FADE_IN,
+                                                    SwitchPhase::FadeOut => GAME_SWITCH_FADE_OUT,
+                                                    SwitchPhase::FadeIn => GAME_SWITCH_FADE_IN,
+                                                })
+                                                .with_easing(ease_in_out),
+                                                move |view, delta| {
+                                                    let opacity = match fade_phase {
+                                                        SwitchPhase::Idle => 1.0,
+                                                        SwitchPhase::FadeOut => 1.0 - delta,
+                                                        SwitchPhase::FadeIn => delta,
+                                                    };
+                                                    view.opacity(opacity)
+                                                },
+                                            ),
                                     ),
                             ),
                     )
@@ -3417,6 +3449,10 @@ impl AppRoot {
         } else {
             self.state.online.mods.len()
         };
+        // 封面图片切换动画：与内容区共用 phase/seq 保持同步，但用独立 key，
+        // 让图片本身也随「淡出 → 换图 → 淡入」过渡（侧边栏不参与内容区整体淡入淡出）。
+        let cover_fade_phase = self.switch_phase;
+        let cover_fade_seq = self.switch_seq;
 
         let mut nav = col().gap(px(3.)).px(px(8.));
         for page in Page::all() {
@@ -3499,38 +3535,85 @@ impl AppRoot {
                         .child(
                             div()
                                 .id("btn-game-switch")
+                                .group("game-switch-card")
                                 .relative()
-                                .rounded(px(R_MD))
-                                .border_1()
-                                .border_color(rgb(BORDER))
+                                .w_full()
                                 .cursor_pointer()
-                                .hover(|s| s.border_color(rgb(ACCENT)))
-                                .on_click(cx.listener(|this, _, _, cx| this.switch_game(cx)))
-                                .child(cover(
-                                    if game == Game::Silksong {
-                                        art::SILKSONG_APPID
-                                    } else {
-                                        art::HOLLOW_APPID
+                                .on_click(cx.listener(
+                                    |this, event: &gpui::ClickEvent, window, cx| {
+                                        this.switch_game(event.position(), window, cx)
                                     },
-                                    88.,
                                 ))
+                                // 封面 + 下方通长条，作为整体由外层大圆角矩形包裹。
+                                .child(
+                                    cover(
+                                        if game == Game::Silksong {
+                                            art::SILKSONG_APPID
+                                        } else {
+                                            art::HOLLOW_APPID
+                                        },
+                                        88.,
+                                        true,
+                                    )
+                                    .with_animation(
+                                        (
+                                            "cover-switch-fade",
+                                            (cover_fade_seq as usize) * 4
+                                                + match cover_fade_phase {
+                                                    SwitchPhase::Idle => 0usize,
+                                                    SwitchPhase::FadeOut => 1,
+                                                    SwitchPhase::FadeIn => 2,
+                                                },
+                                        ),
+                                        Animation::new(match cover_fade_phase {
+                                            SwitchPhase::Idle => GAME_SWITCH_FADE_IN,
+                                            SwitchPhase::FadeOut => GAME_SWITCH_FADE_OUT,
+                                            SwitchPhase::FadeIn => GAME_SWITCH_FADE_IN,
+                                        })
+                                        .with_easing(ease_in_out),
+                                        move |view, delta| {
+                                            let opacity = match cover_fade_phase {
+                                                SwitchPhase::Idle => 1.0,
+                                                SwitchPhase::FadeOut => 1.0 - delta,
+                                                SwitchPhase::FadeIn => delta,
+                                            };
+                                            view.opacity(opacity)
+                                        },
+                                    ),
+                                )
                                 .child(
                                     row()
+                                        .w_full()
+                                        .h(px(26.))
+                                        .gap(px(5.))
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded_b(px(R_LG))
+                                        .bg(rgb(ACCENT))
+                                        .child(icon("swap", 12., 0xFFFFFF))
+                                        .child(
+                                            div()
+                                                .text_size(px(FS_XS))
+                                                .font_weight(FontWeight::NORMAL)
+                                                .text_color(rgb(0xFFFFFF))
+                                                .child(format!("切换为{}", target_game.short_cn())),
+                                        ),
+                                )
+                                // 描边单独做一层绝对定位覆盖：不占布局空间，圆角与内容完全贴合，
+                                // 避免 border 挤占 1px 后左侧出现缝/偏移。
+                                .child(
+                                    div()
                                         .absolute()
-                                        .bottom(px(6.))
-                                        .right(px(6.))
-                                        .h(px(22.))
-                                        .gap(px(4.))
-                                        .px(px(7.))
-                                        .rounded_full()
-                                        .bg(rgba(0x05070CD9))
+                                        .top(px(0.))
+                                        .left(px(0.))
+                                        .right(px(0.))
+                                        .bottom(px(0.))
+                                        .rounded(px(R_LG))
                                         .border_1()
-                                        .border_color(rgba(0xFFFFFF33))
-                                        .text_size(px(FS_XS))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(0xFFFFFF))
-                                        .child(icon("grid", 11., 0xFFFFFF))
-                                        .child(format!("切换为{}", target_game.short_cn())),
+                                        .border_color(rgb(BORDER))
+                                        .group_hover("game-switch-card", |s| {
+                                            s.border_color(rgb(ACCENT))
+                                        }),
                                 ),
                         )
                         .child(
@@ -3772,6 +3855,14 @@ impl AppRoot {
                     .id("btn-about")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.about(cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                btn_icon("赞赏支持", "coin", Btn::Ghost)
+                    .id("btn-reward")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_reward_image(cx);
                         cx.notify();
                     })),
             )
@@ -4116,6 +4207,7 @@ impl AppRoot {
 
     pub(crate) fn open_note_image_viewer(&mut self, url: String, cx: &mut Context<Self>) {
         let dimensions = Self::note_image_dimensions(&url).unwrap_or((960, 540));
+        self.note_viewer_is_reward = false;
         self.note_image_viewer = Some((url, dimensions));
         cx.notify();
     }
@@ -4593,12 +4685,52 @@ impl AppRoot {
         let Some(image) = self.note_image_asset(&url) else {
             return div();
         };
-        let scale = (1100.0 / width.max(1) as f32)
-            .min(720.0 / height.max(1) as f32)
+        let reward = self.note_viewer_is_reward;
+        // 赞赏码只显示图片本体；笔记原图仍按原来的大图上限展示。
+        let (max_width, max_height) = if reward { (380.0, 380.0) } else { (1100.0, 720.0) };
+        let scale = (max_width / width.max(1) as f32)
+            .min(max_height / height.max(1) as f32)
             .min(1.0);
         let display_width = (width as f32 * scale).max(1.0);
         let display_height = (height as f32 * scale).max(1.0);
         let this = cx.entity();
+
+        let mut content = col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        img(image)
+                            .w(px(display_width))
+                            .h(px(display_height))
+                            .object_fit(ObjectFit::Contain)
+                            .rounded(px(R_SM)),
+                    ),
+            );
+        if !reward {
+            content = content.child(
+                row()
+                    .gap(px(10.))
+                    .items_center()
+                    .child(
+                        div()
+                            .text_size(px(FS_XS))
+                            .text_color(rgb(TEXT_FAINT))
+                            .child(format!(
+                                "原始尺寸 {} × {} · 点击空白处或 Esc 关闭",
+                                width, height
+                            )),
+                    )
+                    .child(
+                        btn("关闭", Btn::Subtle)
+                            .id("note-image-viewer-close")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_note_image_viewer(cx);
+                            })),
+                    ),
+            );
+        }
 
         div()
             .absolute()
@@ -4612,42 +4744,7 @@ impl AppRoot {
             .on_any_mouse_down(move |_, _, cx| {
                 let _ = this.update(cx, |this, cx| this.close_note_image_viewer(cx));
             })
-            .child(
-                col()
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
-                            .child(
-                                img(image)
-                                    .w(px(display_width))
-                                    .h(px(display_height))
-                                    .object_fit(ObjectFit::Contain)
-                                    .rounded(px(R_SM)),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .gap(px(10.))
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_size(px(FS_XS))
-                                    .text_color(rgb(TEXT_FAINT))
-                                    .child(format!(
-                                        "原始尺寸 {} × {} · 点击空白处或 Esc 关闭",
-                                        width, height
-                                    )),
-                            )
-                            .child(
-                                btn("关闭", Btn::Subtle)
-                                    .id("note-image-viewer-close")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.close_note_image_viewer(cx);
-                                    })),
-                            ),
-                    ),
-            )
+            .child(content)
     }
 
     fn save_note_editor(&mut self, cx: &mut Context<Self>) {
@@ -6110,13 +6207,14 @@ fn image_format_of(bytes: &[u8]) -> Option<gpui::ImageFormat> {
 }
 
 /// 游戏封面：随程序打包的图片，缺图时退化成渐变占位。
-fn cover(appid: u32, height: f32) -> Div {
+/// top_rounded 时给顶部两角圆角，和下方通长条的底圆角拼成完整圆角矩形。
+fn cover(appid: u32, height: f32, top_rounded: bool) -> Div {
     let mut block = div()
         .h(px(height))
         .w_full()
         .flex_shrink_0()
-        .rounded(px(R_MD))
         .overflow_hidden()
+        .when(top_rounded, |b| b.rounded_t(px(R_LG)))
         .bg(linear_gradient(
             120.,
             linear_color_stop(rgb(ACCENT_SOFT), 0.),
@@ -6125,8 +6223,10 @@ fn cover(appid: u32, height: f32) -> Div {
     if art::has_header(appid) {
         block = block.child(
             img(art::header_asset(appid))
-                .size_full()
-                .rounded(px(R_MD))
+                .w_full()
+                // 多画 1px 让图片覆盖到底边，避免 size_full() 向下取整露出 1px 背景缝。
+                .h(px(height + 1.))
+                .when(top_rounded, |i| i.rounded_t(px(R_LG)))
                 .object_fit(ObjectFit::Fill),
         );
     } else {
@@ -6147,6 +6247,8 @@ impl Focusable for AppRoot {
 
 impl Render for AppRoot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 单窗口渲染：这一帧的配色由当前游戏决定（切换的淡入淡出只改 opacity，不改主题来源）。
+        set_render_theme(self.theme_silk);
         if !DEBUG_PRINTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             let scale = window.scale_factor();
             if (scale - 1.0).abs() > 0.01 {
@@ -6157,12 +6259,11 @@ impl Render for AppRoot {
         let mut root = div()
             .relative()
             .size_full()
+            .overflow_hidden()
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .font_family(UI_FONT)
             .text_size(px(FS_BASE));
-
-        // 首帧落在「在线模组」页时由 main.rs 建窗后触发自动加载，这里不再重复。
 
         // 不再有选游戏页：启动直接进入 config.json 里记住的游戏，封面负责切换。
         root = root.child(self.shell(window, cx));
@@ -6251,6 +6352,7 @@ fn apply_physical_size(window: &mut Window, width: f32, height: f32, scale: f32)
     });
 }
 
+/// 仅保留启动高 DPI 尺寸修正所需的 Win32 声明；圆形揭示已移除。
 #[cfg(target_os = "windows")]
 mod win32_dpi {
     pub const SWP_NOZORDER: u32 = 0x0004;
@@ -6311,6 +6413,112 @@ mod tests {
         // 一处给按钮点击，一处给 API 装完后的自动启动。
         assert_eq!(src.matches("this.launch_game(").count(), 2);
         assert!(!src.contains("btn_icon(\"启动游戏\""));
+    }
+
+    #[test]
+    fn game_switch_fades_out_then_in_without_second_window() {
+        let src = include_str!("app.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let main = include_str!("main.rs");
+        assert!(
+            main.contains("theme::set_silk_theme("),
+            "启动时要按上次游戏设置首帧配色"
+        );
+        assert!(
+            code.contains("set_render_theme(self.theme_silk)"),
+            "每份 AppRoot 必须按自己的主题渲染"
+        );
+        // 单窗口淡入淡出：不再有第二窗口 / Windows region 裁剪。
+        let code_no_comments = code
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !code_no_comments.contains("ThemeRevealWindow")
+                && !code_no_comments.contains("SetWindowRgn")
+                && !code_no_comments.contains("CreateEllipticRgn")
+                && !code_no_comments.contains("open_window(options"),
+            "游戏切换不得再开独立圆窗口或用 region 裁剪"
+        );
+        // 两段动画：淡出旧内容 → 切游戏 → 淡入新内容。
+        assert!(
+            code.contains(".timer(GAME_SWITCH_FADE_OUT)")
+                && code.contains(".timer(GAME_SWITCH_FADE_IN)"),
+            "必须先淡出、再切换、再淡入，两段各有时长"
+        );
+        assert!(
+            code.contains("SwitchPhase::FadeOut") && code.contains("SwitchPhase::FadeIn"),
+            "需要 FadeOut/FadeIn 两段相位驱动 opacity"
+        );
+        assert!(
+            code.contains("1.0 - delta") && code.contains("view.opacity(opacity)"),
+            "淡出为 1→0、淡入为 0→1，作用在内容区 opacity"
+        );
+        assert!(
+            code.contains("this.apply_game_switch(next, cx)"),
+            "淡出到透明后才真正切游戏与配色"
+        );
+        assert!(
+            code.contains("set_silk_theme(target_silk)"),
+            "淡出后才翻转主窗口色板"
+        );
+        // 根因回归：侧边栏切换按钮点击仍走 switch_game，但不再需要点击坐标开圆窗口。
+        assert!(
+            code.contains("this.switch_game(event.position(), window, cx)"),
+            "封面仍兼作切换按钮入口"
+        );
+        // 切换提示：封面下方通长条、内容居中，封面+条由外层大圆角矩形整体包裹。
+        let card_start = code.find("id(\"btn-game-switch\")").expect("应有切换卡片");
+        let after = &code[card_start..];
+        let card_end = after.find("target_game.short_cn())").expect("切换条文字");
+        let card = &after[..card_end];
+        assert!(card.contains(".group(\"game-switch-card\")") && card.contains(".relative()"),
+            "切换卡片须设为 hover group，供描边层响应悬停");
+        assert!(code.contains("group_hover(\"game-switch-card\"")
+            && code.contains(".border_color(rgb(BORDER))"),
+            "描边须用绝对定位层 + group_hover，避免挤占 1px 造成缝隙");
+        assert!(!code.contains("pointer_events_none()"), "描边层不得挡住点击");
+        assert!(card.contains(".w_full()"),
+            "封面 + 切换条须铺满宽度");
+        // 封面图片本身也要随切换淡出/换图/淡入：独立动画 key + 复用 SwitchPhase 与两段时长。
+        assert!(
+            card.contains("cover-switch-fade")
+                && card.contains(".with_animation(")
+                && card.contains("cover_fade_phase")
+                && card.contains("GAME_SWITCH_FADE_OUT")
+                && card.contains("GAME_SWITCH_FADE_IN"),
+            "封面图片须套一层与全局切换同步的淡入淡出动画"
+        );
+        assert!(code.contains("rounded_t(px(R_LG))") && code.contains("rounded_b(px(R_LG))"),
+            "封面顶角与切换条底角须各自成圆角，拼成完整圆角矩形");
+        assert!(code.contains(".h(px(height + 1.))"),
+            "封面图片须多画 1px，避免与切换条之间露出背景缝");
+        assert!(card.contains(".w_full()") && card.contains(".justify_center()"),
+            "切换条须通长且内容居中");
+        assert!(card.contains(".bg(rgb(ACCENT))"), "切换条须用主题色背景");
+        assert!(!card.contains(".absolute()"), "切换条不得再覆盖在封面上");
+        assert!(card.contains(".font_weight(FontWeight::NORMAL)"), "切换文字不加粗");
+        assert!(code.contains("format!(\"切换为{}\", target_game.short_cn())"),
+            "切换提示须显示「切换为 + 目标游戏」");
+        let swap_at = code.find("icon(\"swap\"").expect("应有 swap 切换图标");
+        let text_at = code.find("format!(\"切换为{}\"").expect("应有切换文字");
+        assert!(swap_at < text_at, "切换图标必须放在文字前面");
+        assert!(!code.contains("linear_color_stop(rgba(0x000000EC), 0.)"),
+            "不得再有底部渐变蒙版");
+        // 不应残留旧的 game-switch 淡入 key 或纯色蒙版。
+        assert!(
+            !code_no_comments.contains("game-switch-silk")
+                && !code_no_comments.contains("game-switch-hk")
+                && !code_no_comments.contains("theme_reveal_overlay"),
+            "不得回退到旧的 game-switch 淡入或纯色蒙版实现"
+        );
+
+        let theme = include_str!("theme.rs");
+        assert!(
+            theme.contains("0x4C8DFF => 0xF2544E"),
+            "输入框光标等历史硬编码冷蓝色也要转红"
+        );
     }
 
     #[test]
@@ -6488,8 +6696,18 @@ mod tests {
     }
 
     #[test]
-    fn app_version_is_2_1_5() {
-        assert_eq!(APP_VERSION, "2.1.5");
+    fn app_version_is_2_1_6() {
+        assert_eq!(APP_VERSION, "2.1.6");
+    }
+
+    #[test]
+    fn window_titlebar_shows_app_version() {
+        let main = include_str!("main.rs");
+        let code = main.split("#[cfg(test)]").next().unwrap_or(main);
+        assert!(
+            code.contains("format!(\"KnightModder v{}\", app::APP_VERSION)"),
+            "系统标题栏须显示 KnightModder 与当前软件版本，且直接复用 APP_VERSION"
+        );
     }
 
     #[test]
@@ -6786,17 +7004,17 @@ mod tests {
     fn startup_update_payload_opens_dialog_only_for_newer_version() {
         use crate::backend::net::UpdateInfo;
 
-        let current = "2.1.5";
+        let current = "2.1.6";
         let fake = UpdateInfo {
-            version: "2.1.6".into(),
+            version: "2.1.7".into(),
             changelog: "修好了下载，界面也更好用了。".into(),
             link: "https://example.com/KnightModder.exe".into(),
             release_page: String::new(),
         };
         let (body, url) = AppRoot::startup_update_payload(&fake, current)
             .expect("发现新版本时应生成弹窗内容");
+        assert!(body.contains("v2.1.7"));
         assert!(body.contains("v2.1.6"));
-        assert!(body.contains("v2.1.5"));
         assert!(body.contains("修好了下载"));
         assert!(url.as_ref().unwrap().contains("example.com"));
 
@@ -6823,14 +7041,19 @@ mod tests {
     }
 
     #[test]
-    fn version_json_announces_2_1_4() {
+    fn version_json_is_well_formed() {
         let text = include_str!("../version.json");
         let value: serde_json::Value =
             serde_json::from_str(text).expect("version.json 必须是合法 JSON");
-        assert_eq!(
-            value.get("version").and_then(|v| v.as_str()),
-            Some("2.1.4")
-        );
+        // version.json 是外部发布状态（更新日志 / 下载链接），由发布流程单独维护，
+        // 不与软件构建版本 APP_VERSION 强制绑定：软件升版本不应改动它。
+        let version = value
+            .get("version")
+            .and_then(|v| v.as_str())
+            .expect("version.json 必须有 version 字段");
+        assert_eq!(version.split('.').count(), 3, "version 必须是三段式版本号");
+        assert!(value.get("changelog").is_some(), "version.json 缺少 changelog");
+        assert!(value.get("download_url").is_some(), "version.json 缺少 download_url");
     }
 
     #[test]
@@ -7559,22 +7782,29 @@ mod tests {
     }
 
     #[test]
-    fn home_paths_are_configurable_and_heroes_are_calm() {
+    fn home_paths_are_open_only_and_heroes_are_calm() {
         let app = include_str!("app.rs");
         let app_code = app.split("#[cfg(test)]").next().unwrap_or(app);
-        assert!(app_code.contains("pub(crate) fn pick_notes_file("));
-        assert!(app_code.contains("pub(crate) fn reset_notes_file("));
-        assert!(app_code.contains("pub(crate) fn pick_note_images_dir("));
-        assert!(app_code.contains("pub(crate) fn reset_note_images_dir("));
-        assert!(app_code.contains("set_notes_file_path(game_key, \"\")"));
-        assert!(app_code.contains("set_note_images_dir(\"\")"));
+        // 笔记/图片/下载缓存目录不再允许用户更改：这些更改/恢复默认回调已移除。
+        assert!(!app_code.contains("pub(crate) fn pick_notes_file("));
+        assert!(!app_code.contains("pub(crate) fn reset_notes_file("));
+        assert!(!app_code.contains("pub(crate) fn pick_note_images_dir("));
+        assert!(!app_code.contains("pub(crate) fn reset_note_images_dir("));
+        // 赞赏码是开发者内置图：不再有"选择/清除用户图片"的回调，顶部按钮直接展示内置资源。
+        assert!(!app_code.contains("pub(crate) fn pick_reward_image("));
+        assert!(!app_code.contains("pub(crate) fn clear_reward_image("));
+        assert!(app_code.contains("art::reward_qrcode_data_url()"));
+        // 赞赏码查看器：只显示图片本体，不显示感谢文案/尺寸小字/关闭按钮。
+        assert!(app_code.contains("note_viewer_is_reward"));
+        assert!(!app_code.contains("感谢各位的支持"), "赞赏码不应有感谢文案");
+        assert!(app_code.contains("(380.0, 380.0)"), "赞赏码必须用小图上限");
 
         let config = include_str!("backend/config.rs");
         let config_code = config.split("#[cfg(test)]").next().unwrap_or(config);
         assert!(config_code.contains("note_images_dir_override"));
         assert!(config_code.contains("notes_file_{game_key}_override"));
-        assert!(config_code.contains("pub fn set_notes_file_path("));
-        assert!(config_code.contains("pub fn set_note_images_dir("));
+        // 赞赏码不再写 config：没有用户自填路径字段。
+        assert!(!config_code.contains("reward_image_path"));
 
         let mods = include_str!("backend/mods.rs");
         let mods_code = mods.split("#[cfg(test)]").next().unwrap_or(mods);
@@ -7588,9 +7818,11 @@ mod tests {
         assert!(widgets.contains("pub fn path_setting_row("));
         let art = include_str!("backend/art.rs");
         assert!(art.contains("pub fn hero_icon_asset("));
+        assert!(art.contains("pub fn reward_qrcode_data_url("));
         let assets = include_str!("assets.rs");
         assert!(assets.contains("hollow_hero.png"));
         assert!(assets.contains("silksong_hero.png"));
+        assert!(assets.contains("reward_qrcode.png"));
 
         for (page, code, scroll_id) in [
             ("home", home, "home-scroll"),
@@ -7615,8 +7847,20 @@ mod tests {
             assert!(!hero.contains("linear_gradient"), "{page} HERO 不能再用大面积渐变");
             assert!(code.contains("path_setting_row("), "{page} 必须复用统一路径行");
             assert!(!code.contains("paths::notes_file("), "{page} 必须显示覆盖后的实际路径");
-            assert!(code.contains("恢复默认"), "{page} 必须有恢复默认按钮");
+            // 笔记/图片/缓存路径只留“打开”，不再有更改与恢复默认（按按钮 id 精确断言）。
+            assert!(!code.contains("-change\"") && !code.contains("-reset\""),
+                "{page} 不应再有更改/恢复默认按钮");
         }
+
+        // 首页设置里不再让观众选/看/清除赞赏码图片，也不再显示本地路径配置行。
+        for id in ["btn-reward-pick", "btn-reward-view", "btn-reward-clear", "reward_image"] {
+            assert!(!home.contains(id), "首页不应再有赞赏码设置项 {id}");
+        }
+        assert!(!home.contains("赞赏码图片"), "首页不应再有赞赏码路径行");
+
+        assert!(home.contains("Modding API支持，必须使用1.5.78版本"), "首页 HERO 小字不对");
+        assert!(silk.contains("Thunderstore支持，拥有市面上绝大多数Mod"), "丝之歌 HERO 小字不对");
+        assert!(app_code.contains("btn_icon(\"赞赏支持\", \"coin\""), "赞赏支持应使用金币图标");
 
         for id in ["home-hero-launch", "home-hero-open-dir"] {
             assert!(home.contains(id), "首页 HERO 缺少 {id}");
@@ -7625,25 +7869,26 @@ mod tests {
             assert!(silk.contains(id), "丝之歌 HERO 缺少 {id}");
         }
 
-        for id in [
-            "btn-hk-note-file-change",
-            "btn-hk-note-file-open",
-            "btn-hk-note-file-reset",
-            "btn-note-images-change",
-            "btn-note-images-open",
-            "btn-note-images-reset",
-        ] {
+        // 只保留“打开”按钮；更改/恢复默认按钮必须彻底消失。
+        for id in ["btn-hk-note-file-open", "btn-note-images-open", "btn-dl-open"] {
             assert!(home.contains(id), "首页缺少 {id}");
         }
         for id in [
-            "silk-btn-note-file-change",
-            "silk-btn-note-file-open",
-            "silk-btn-note-file-reset",
-            "silk-btn-note-images-change",
-            "silk-btn-note-images-open",
-            "silk-btn-note-images-reset",
+            "btn-hk-note-file-change", "btn-hk-note-file-reset",
+            "btn-note-images-change", "btn-note-images-reset", "btn-dl-change",
+        ] {
+            assert!(!home.contains(id), "首页不应再有 {id}");
+        }
+        for id in [
+            "silk-btn-note-file-open", "silk-btn-note-images-open", "silk-btn-dl-open",
         ] {
             assert!(silk.contains(id), "丝之歌首页缺少 {id}");
+        }
+        for id in [
+            "silk-btn-note-file-change", "silk-btn-note-file-reset",
+            "silk-btn-note-images-change", "silk-btn-note-images-reset", "silk-btn-dl-change",
+        ] {
+            assert!(!silk.contains(id), "丝之歌首页不应再有 {id}");
         }
     }
 }

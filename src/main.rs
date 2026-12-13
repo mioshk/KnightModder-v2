@@ -63,6 +63,9 @@ fn main() {
         return;
     }
 
+    // 首帧之前就定好全局色板；圆形揭示窗口再用线程局部覆盖渲染目标主题。
+    theme::set_silk_theme(backend::config::last_game().eq_ignore_ascii_case("silksong"));
+
     Application::new().with_assets(assets::Assets).run(|cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
         let window = cx
@@ -71,7 +74,7 @@ fn main() {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(1180.), px(700.))),
                     titlebar: Some(TitlebarOptions {
-                        title: Some("KnightModder".into()),
+                        title: Some(format!("KnightModder v{}", app::APP_VERSION).into()),
                         appears_transparent: false,
                         traffic_light_position: None,
                     }),

@@ -4,7 +4,7 @@
 //! 鼠标拖选、Ctrl+C 复制选中内容、右键复制（有选中复制选中，否则复制全部）。
 
 use gpui::{
-    div, fill, point, prelude::*, px, relative, rgb, rgba, App, Bounds, ClipboardItem, Context,
+    div, fill, point, prelude::*, px, relative, App, Bounds, ClipboardItem, Context,
     CursorStyle, DispatchPhase, Element, Entity, FocusHandle, Focusable, GlobalElementId,
     InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PaintQuad, Pixels, Point, Render, ShapedLine, Style, TextRun, Window,

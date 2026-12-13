@@ -1,5 +1,5 @@
 use gpui::{
-    div, prelude::*, px, rgb, uniform_list, AnyElement, Context, FontWeight, IntoElement,
+    div, prelude::*, px, uniform_list, AnyElement, Context, FontWeight, IntoElement,
 };
 
 use crate::app::AppRoot;
@@ -160,6 +160,23 @@ impl AppRoot {
                                         .into_any_element()
                                 };
                                 let pick_name = name.clone();
+                                let star_name = name.clone();
+                                let star_key = crate::state::AppState::hk_favorite_key(&name);
+                                let is_fav = this.state.is_favorite(&star_key);
+                                let star: AnyElement = btn(if is_fav { "★" } else { "☆" }, Btn::Subtle)
+                                    .w(px(30.))
+                                    .text_color(if is_fav { rgb(ACCENT) } else { rgb(TEXT_MUTED) })
+                                    .id(("online-star", index))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let key = crate::state::AppState::hk_favorite_key(&star_name);
+                                        let label = if this.state.is_favorite(&key) { "已取消收藏" } else { "已收藏" };
+                                        match this.state.toggle_favorite(key) {
+                                            Ok(_) => this.state.log_info(label),
+                                            Err(e) => this.state.log_error(format!("收藏失败：{e}")),
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .into_any_element();
                                 rows.push(
                                     row()
                                         .id(("online-row", index))
@@ -246,7 +263,8 @@ impl AppRoot {
                                                     cx.notify();
                                                 })),
                                         )
-                                        .child(div().w(px(8.)).flex_shrink_0())
+                                        .child(div().w(px(4.)).flex_shrink_0())
+                                        .child(star)
                                         .child(action)
                                         .into_any_element(),
                                 );
@@ -340,6 +358,22 @@ impl AppRoot {
                                             this.state.online_filter_open = !this.state.online_filter_open;
                                             this.state.local_sort_open = false;
                                             this.state.online_sort_open = false;
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        btn(
+                                            if self.state.favorites_only { "★ 收藏夹" } else { "☆ 收藏夹" },
+                                            Btn::Subtle,
+                                        )
+                                        .text_color(if self.state.favorites_only {
+                                            rgb(ACCENT)
+                                        } else {
+                                            rgb(0xFFFFFF)
+                                        })
+                                        .id("btn-online-favorites")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.state.favorites_only = !this.state.favorites_only;
                                             cx.notify();
                                         })),
                                     )

@@ -1,6 +1,6 @@
 //! 四种列表共用的右侧详情抽屉：右半屏常驻，正文滚动，操作栏固定底部。
 
-use gpui::{div, prelude::*, px, rgb, AnyElement, Context, FontWeight, ScrollHandle};
+use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, ScrollHandle};
 
 use crate::app::AppRoot;
 use crate::state::DetailTarget;

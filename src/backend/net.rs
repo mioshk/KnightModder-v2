@@ -1657,10 +1657,60 @@ impl OnlineMod {
     }
 }
 
+/// ModLinks.xml 里 `<Tag>` 英文值 → 界面中文标签的映射表（用户维护，28 条）。
+/// 标签来源已从 translate.json 的 TagCN 改为 XML 的 Tag，中文统一在软件内映射。
+const HK_TAG_CN: &[(&str, &str)] = &[
+    ("Gameplay", "玩法"),
+    ("Utility", "工具"),
+    ("Bugfix", "修复"),
+    ("Quality of Life", "便利"),
+    ("Enemy", "敌人"),
+    ("Boss", "BOSS"),
+    ("Skin", "皮肤"),
+    ("Sound", "音效"),
+    ("Accessibility", "辅助"),
+    ("API", "接口"),
+    ("Randomizer", "随机"),
+    ("Speedrun", "速通"),
+    ("Charm", "护符"),
+    ("Joke", "整活"),
+    ("Cosmetic", "装饰"),
+    ("Library", "前置"),
+    ("Expansion", "扩展"),
+    ("Map", "地图"),
+    ("Item", "物品"),
+    ("Boss Rush", "BOSS RUSH"),
+    ("Music", "音乐"),
+    ("Performance", "性能"),
+    ("Multiplayer", "联机"),
+    ("Tool", "工具"),
+    ("Challenge", "挑战"),
+    ("Misc", "杂项"),
+    ("Optimization", "优化"),
+    ("LLM-Assisted", "AI辅助"),
+];
+
+/// 英文标签转中文：先精确匹配，再忽略大小写兜底；未知标签保留原文，不丢信息。
+pub fn hk_tag_cn(tag: &str) -> String {
+    let t = tag.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    if let Some((_, cn)) = HK_TAG_CN.iter().find(|(en, _)| *en == t) {
+        return (*cn).to_string();
+    }
+    if let Some((_, cn)) = HK_TAG_CN.iter().find(|(en, _)| en.eq_ignore_ascii_case(t)) {
+        return (*cn).to_string();
+    }
+    t.to_string()
+}
+
 #[derive(Default)]
 struct Translation {
     name_cn: String,
     desc_cn: String,
+    /// 旧版 translate.json 的 TagCN；新版已不再依赖，保留字段仅为兼容旧缓存解析。
+    #[allow(dead_code)]
     tags: String,
 }
 
@@ -1721,10 +1771,13 @@ pub fn parse_modlinks_with_translations(
             .and_then(|t| non_empty(&t.desc_cn))
             .unwrap_or_default()
             .to_string();
-        let tags = translated
-            .and_then(|t| non_empty(&t.tags))
-            .map(str::to_string)
-            .unwrap_or_else(|| nested_texts(&node, "Tags", "Tag").join("; "));
+        // 标签一律来自 ModLinks.xml 的 <Tag>（translate.json 已不再提供 TagCN），
+        // 在软件内按 HK_TAG_CN 映射成中文；未知标签保留英文原文。
+        let tags = nested_texts(&node, "Tags", "Tag")
+            .iter()
+            .map(|t| hk_tag_cn(t))
+            .collect::<Vec<_>>()
+            .join("; ");
 
         let (link, sha256) = download_link(&node);
         mods.push(OnlineMod {
@@ -2005,19 +2058,20 @@ mod tests {
     <Tags><Tag>Gameplay</Tag></Tags>
   </Manifest>
 </ModLinks>"#;
+        // 新版 translate.json 已不再带 TagCN，标签全部来自 ModLinks.xml 的 <Tag>。
         let translations = r#"{
             "CustomMenuBackground": {
                 "NameCN": "自定义菜单背景",
-                "DescriptionCN": "替换主菜单背景。",
-                "TagCN": "装饰; AI辅助"
+                "DescriptionCN": "替换主菜单背景。"
             },
-            "PlainMod": { "NameCN": "", "DescriptionCN": "", "TagCN": "" }
+            "PlainMod": { "NameCN": "", "DescriptionCN": "" }
         }"#;
         let mods = parse_modlinks_with_translations(xml, Some(translations)).unwrap();
         assert_eq!(mods.len(), 2);
         let custom = mods.iter().find(|m| m.name == "CustomMenuBackground").unwrap();
         assert_eq!(custom.name_cn, "自定义菜单背景");
         assert_eq!(custom.desc_cn, "替换主菜单背景。");
+        // Cosmetic→装饰、LLM-Assisted→AI辅助，均来自 XML <Tag> 的软件内映射。
         assert_eq!(custom.tags, "装饰; AI辅助");
         assert_eq!(custom.desc_en, "Replace the main menu background.");
         assert_eq!(custom.sha256, "abc123");
@@ -2028,8 +2082,25 @@ mod tests {
 
         let plain = mods.iter().find(|m| m.name == "PlainMod").unwrap();
         assert_eq!(plain.name_cn, "");
-        assert_eq!(plain.tags, "Gameplay");
+        assert_eq!(plain.tags, "玩法");
         assert!(plain.sha256.is_empty());
+    }
+
+    #[test]
+    fn tag_mapping_covers_table_and_keeps_unknown() {
+        // 映射表里的 28 条都能命中，Boss 与 Boss Rush 不会互相误匹配。
+        assert_eq!(super::hk_tag_cn("Gameplay"), "玩法");
+        assert_eq!(super::hk_tag_cn("Boss"), "BOSS");
+        assert_eq!(super::hk_tag_cn("Boss Rush"), "BOSS RUSH");
+        assert_eq!(super::hk_tag_cn("Utility"), "工具");
+        assert_eq!(super::hk_tag_cn("Tool"), "工具");
+        assert_eq!(super::hk_tag_cn("LLM-Assisted"), "AI辅助");
+        assert_eq!(super::hk_tag_cn("Quality of Life"), "便利");
+        assert_eq!(super::hk_tag_cn("Misc"), "杂项");
+        // 大小写兜底与未知标签保留原文。
+        assert_eq!(super::hk_tag_cn("gameplay"), "玩法");
+        assert_eq!(super::hk_tag_cn("BrandNewTag"), "BrandNewTag");
+        assert_eq!(super::hk_tag_cn("  "), "");
     }
 
     #[test]

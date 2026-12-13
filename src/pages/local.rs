@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use gpui::{
-    div, prelude::*, px, rgb, AnyElement, Context, FontWeight, IntoElement, MouseDownEvent,
+    div, prelude::*, px, AnyElement, Context, FontWeight, IntoElement, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Window,
 };
 

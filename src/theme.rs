@@ -1,8 +1,9 @@
-//! 设计令牌：「石墨 + 冷光」的暗色系。
+//! 设计令牌：「石墨 + 冷光」的暗色系（空洞骑士）/「深红」系（丝之歌）。
 //!
-//! 三层表面（BG / PANEL / RAISED）+ 两层描边，主强调色是冷蓝，副强调是紫与青；
-//! 彩色只出现在「有语义的地方」（分类标签、状态、进度、封面），大面积保持中性，
-//! 否则界面会花。图标统一 16×16 描边、走 `currentColor` 上色。
+//! 三层表面（BG / PANEL / RAISED）+ 两层描边。主强调色随游戏切换：
+//! 空洞骑士是冷蓝，丝之歌因封面红色占比高改为深红。下面这组 `*_CN` 常量是冷蓝原值，
+//! 全局主题标志翻转后，`rgb()` / `rgba()` 会把冷蓝色板映射为对应的深红色板，
+//! 因此界面代码只需照常写 `rgb(ACCENT)`，无需按游戏分支。图标仍走 `currentColor` 上色。
 
 /// 界面字体：Windows 上优先雅黑（含中文），DirectWrite 会做缺字回退。
 pub const UI_FONT: &str = "Microsoft YaHei UI";
@@ -91,5 +92,141 @@ pub fn tag_color(tag: &str) -> (u32, u32) {
         (ORANGE, ORANGE_SOFT)
     } else {
         (TEXT_MUTED, RAISED)
+    }
+}
+
+// ---------------- 丝之歌深红主题 ----------------
+//
+// 丝之歌封面红色占比高，整体改深红更协调。实现方式是包装 `rgb` / `rgba`：
+// 全局标志翻转后，把冷蓝色板的每个值精确映射到深红对应值；语义色（成功/警告/危险等）
+// 保持不变，避免"绿色=成功"这种语义被破坏。界面代码到处都是 `rgb(ACCENT)`，
+// 只要把 import 从 gpui 换成这里的包装函数，切主题时无需改任何调用点。
+
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// true = 丝之歌深红主题。启动时按当前游戏设置，切换游戏时翻转。
+static SILK_THEME: AtomicBool = AtomicBool::new(false);
+
+// 圆形揭示窗口要和主窗口同时显示两个不同主题：全局标志保持旧主题，
+// 当前渲染线程在 AppRoot::render 入口用这个覆盖值决定该窗口的配色。
+thread_local! {
+    static RENDER_THEME: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// 当前窗口这一帧使用的主题；没有覆盖时退回全局标志。
+pub fn set_render_theme(silk: bool) {
+    RENDER_THEME.set(Some(silk));
+}
+
+#[cfg(test)]
+pub fn clear_render_theme() {
+    RENDER_THEME.set(None);
+}
+
+fn active_is_silk() -> bool {
+    RENDER_THEME.get().unwrap_or_else(is_silk_theme)
+}
+
+pub fn set_silk_theme(enabled: bool) {
+    SILK_THEME.store(enabled, Ordering::Relaxed);
+}
+
+pub fn is_silk_theme() -> bool {
+    SILK_THEME.load(Ordering::Relaxed)
+}
+
+/// 冷蓝 → 深红配色映射（精确值 → 精确值）。未列出的颜色原样返回。
+fn silk_color(hex: u32) -> u32 {
+    match hex {
+        // 表面：冷蓝黑 → 暗红黑
+        BG => 0x120B0E,
+        BG_SOFT => 0x170D11,
+        SIDEBAR => 0x140B0F,
+        PANEL => 0x1D1014,
+        PANEL_HOVER => 0x27151A,
+        RAISED => 0x2A171C,
+        BORDER => 0x341B21,
+        BORDER_STRONG => 0x4A2830,
+        // 文字：冷白 → 暖白（带一点红）
+        TEXT => 0xF7EDF0,
+        TEXT_MUTED => 0xBCA4AB,
+        TEXT_FAINT => 0x866E76,
+        // 强调：冷蓝 → 亮红；hover/深/软 配套
+        ACCENT => 0xF2544E,
+        ACCENT_HOVER => 0xFF746E,
+        ACCENT_DEEP => 0xC93A3A,
+        ACCENT_SOFT => 0x3A181D,
+        // 副强调：紫 → 橙红
+        VIOLET => 0xFF8A5B,
+        VIOLET_SOFT => 0x3A1F17,
+        // 青 → 琥珀（否则在深红底上突兀）
+        CYAN => 0xF0B95B,
+        CYAN_SOFT => 0x33260F,
+        // 历史硬编码的冷蓝色值：一并转红，避免输入框光标、滚动条和筛选 hover 残留蓝色。
+        0x4C8DFF => 0xF2544E,
+        0x9AB4FF => 0xF7A8A0,
+        0x20345A => 0x5A1F24,
+        0x2A3D63 => 0x6A2A32,
+        0x22324F => 0x5A2730,
+        _ => hex,
+    }
+}
+
+/// 按指定主题取色，不依赖全局标志或线程局部覆盖。
+/// 圆形揭示窗口需要在主线程色板翻转前拿到「目标游戏」的描边色。
+pub fn color_for(hex: u32, silk: bool) -> u32 {
+    if silk {
+        silk_color(hex)
+    } else {
+        hex
+    }
+}
+
+/// 主题感知的 rgb：丝之歌主题下把冷蓝色板映射为深红。
+pub fn rgb(hex: u32) -> gpui::Rgba {
+    gpui::rgb(if active_is_silk() { silk_color(hex) } else { hex })
+}
+
+/// 主题感知的 rgba：只映射 RGB 部分，保留 alpha 字节。
+pub fn rgba(hex: u32) -> gpui::Rgba {
+    if !active_is_silk() {
+        return gpui::rgba(hex);
+    }
+    let alpha = hex & 0xFF;
+    let mapped = silk_color(hex >> 8) << 8 | alpha;
+    gpui::rgba(mapped)
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::*;
+
+    #[test]
+    fn silk_mapping_only_touches_palette() {
+        assert_ne!(silk_color(BG), BG);
+        assert_ne!(silk_color(ACCENT), ACCENT);
+        // 语义色不变
+        assert_eq!(silk_color(SUCCESS), SUCCESS);
+        assert_eq!(silk_color(DANGER), DANGER);
+        // 未知色不变
+        assert_eq!(silk_color(0x123456), 0x123456);
+    }
+
+    #[test]
+    fn silk_theme_flag_toggles() {
+        set_silk_theme(true);
+        assert!(is_silk_theme());
+        set_silk_theme(false);
+        assert!(!is_silk_theme());
+    }
+
+    #[test]
+    fn render_theme_override_controls_colors_without_global_flag() {
+        // 只验证线程局部覆盖：另一个窗口可以保持全局旧主题。
+        set_render_theme(true);
+        assert!(active_is_silk());
+        assert_eq!(rgb(ACCENT), gpui::rgb(0xF2544E));
+        clear_render_theme();
     }
 }

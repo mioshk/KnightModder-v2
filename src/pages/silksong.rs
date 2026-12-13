@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
-    div, img, prelude::*, px, rgb, AnyElement, Context, Div, FontWeight, IntoElement, MouseButton,
+    div, img, prelude::*, px, AnyElement, Context, Div, FontWeight, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Window,
 };
 
@@ -134,7 +134,7 @@ impl AppRoot {
                                 div()
                                     .text_size(px(FS_BASE))
                                     .text_color(rgb(TEXT_MUTED))
-                                    .child("Thunderstore 插件、BepInEx 与笔记，集中在这里打理。"),
+                                    .child("Thunderstore支持，拥有市面上绝大多数Mod"),
                             ),
                     )
                     .child(
@@ -218,82 +218,45 @@ impl AppRoot {
                                 "book",
                                 ACCENT_HOVER,
                                 note_path,
-                                vec![
-                                    btn("更改", Btn::Subtle)
-                                        .id("silk-btn-note-file-change")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.pick_notes_file("silk", cx);
-                                            cx.notify();
-                                        })),
-                                    btn("打开", Btn::Ghost)
-                                        .id("silk-btn-note-file-open")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let file = mods::notes_file_for_key(
-                                                "silk",
-                                                Path::new(&this.state.silksong_game_path),
-                                            );
-                                            let parent = file
-                                                .parent()
-                                                .filter(|p| !p.as_os_str().is_empty())
-                                                .map(|p| p.to_path_buf());
-                                            this.open_in_shell(parent, "笔记目录");
-                                            cx.notify();
-                                        })),
-                                    btn("恢复默认", Btn::Ghost)
-                                        .id("silk-btn-note-file-reset")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.reset_notes_file("silk", cx);
-                                            cx.notify();
-                                        })),
-                                ],
+                                vec![btn("打开", Btn::Ghost)
+                                    .id("silk-btn-note-file-open")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let file = mods::notes_file_for_key(
+                                            "silk",
+                                            Path::new(&this.state.silksong_game_path),
+                                        );
+                                        let parent = file
+                                            .parent()
+                                            .filter(|p| !p.as_os_str().is_empty())
+                                            .map(|p| p.to_path_buf());
+                                        this.open_in_shell(parent, "笔记目录");
+                                        cx.notify();
+                                    }))],
                             ))
                             .child(path_setting_row(
                                 "笔记图片",
                                 "image",
                                 SUCCESS,
                                 image_dir,
-                                vec![
-                                    btn("更改", Btn::Subtle)
-                                        .id("silk-btn-note-images-change")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.pick_note_images_dir(cx);
-                                            cx.notify();
-                                        })),
-                                    btn("打开", Btn::Ghost)
-                                        .id("silk-btn-note-images-open")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let dir = config::note_images_dir();
-                                            let _ = std::fs::create_dir_all(&dir);
-                                            this.open_in_shell(Some(dir), "笔记图片目录");
-                                            cx.notify();
-                                        })),
-                                    btn("恢复默认", Btn::Ghost)
-                                        .id("silk-btn-note-images-reset")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.reset_note_images_dir(cx);
-                                            cx.notify();
-                                        })),
-                                ],
+                                vec![btn("打开", Btn::Ghost)
+                                    .id("silk-btn-note-images-open")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let dir = config::note_images_dir();
+                                        let _ = std::fs::create_dir_all(&dir);
+                                        this.open_in_shell(Some(dir), "笔记图片目录");
+                                        cx.notify();
+                                    }))],
                             ))
-                            .child(faint("恢复默认只切换路径，不会删除已经写好的笔记或图片。")),
                     )
                     .child(
                         card()
                             .p(px(16.))
                             .gap(px(10.))
-                            .child(section_head("folder", "下载缓存（丝之歌专用）"))
+                            .child(section_head("folder", "下载与缓存"))
                             .child(
                                 row()
                                     .gap(px(8.))
                                     .child(path_box(downloads))
-                                    .child(
-                                        btn("更改", Btn::Subtle)
-                                            .id("silk-btn-dl-change")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.pick_silk_download_dir(cx);
-                                                cx.notify();
-                                            })),
-                                    )
                                     .child(
                                         btn("打开", Btn::Ghost)
                                             .id("silk-btn-dl-open")
@@ -305,9 +268,6 @@ impl AppRoot {
                                             })),
                                     ),
                             )
-                            .child(faint(
-                                "空洞骑士使用自己的 downloads；这里的 Thunderstore 包、封面和详情互不影响。",
-                            )),
                     ),
             )
     }
@@ -1164,6 +1124,24 @@ impl AppRoot {
             let pick_key = key.clone();
             let install_key = key.clone();
             let update_to = self.state.silk_update_for(key);
+            // 收藏星标：与安装按钮并列、各自独立响应点击。
+            let star_key = crate::state::AppState::silk_favorite_key(key);
+            let is_fav = self.state.is_favorite(&star_key);
+            let fav_raw = key.clone();
+            let star: AnyElement = btn(if is_fav { "★" } else { "☆" }, Btn::Subtle)
+                .w(px(30.))
+                .text_color(if is_fav { rgb(ACCENT) } else { rgb(TEXT_MUTED) })
+                .id(("silk-online-star", index))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let key = crate::state::AppState::silk_favorite_key(&fav_raw);
+                    let label = if this.state.is_favorite(&key) { "已取消收藏" } else { "已收藏" };
+                    match this.state.toggle_favorite(key) {
+                        Ok(_) => this.state.log_info(label),
+                        Err(e) => this.state.log_error(format!("收藏失败：{e}")),
+                    }
+                    cx.notify();
+                }))
+                .into_any_element();
             // 按钮和选中区是兄弟节点：嵌套 click 在 gpui 下常只有一层收到事件。
             let action: AnyElement = if let Some(task) = task {
                 let pause_key = key.clone();
@@ -1294,6 +1272,7 @@ impl AppRoot {
                                 cx.notify();
                             })),
                     )
+                    .child(star)
                     .child(action),
             );
         }
@@ -1385,6 +1364,22 @@ impl AppRoot {
                                 .id("silk-list-translate")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_silk_list_translate(cx);
+                                })),
+                            )
+                            .child(
+                                btn(
+                                    if self.state.favorites_only { "★ 收藏夹" } else { "☆ 收藏夹" },
+                                    Btn::Subtle,
+                                )
+                                .text_color(if self.state.favorites_only {
+                                    rgb(ACCENT)
+                                } else {
+                                    rgb(0xFFFFFF)
+                                })
+                                .id("silk-online-favorites")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.favorites_only = !this.state.favorites_only;
+                                    cx.notify();
                                 })),
                             )
                             .child(
@@ -1766,37 +1761,6 @@ impl AppRoot {
         }
     }
 
-    fn pick_silk_download_dir(&mut self, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("选择丝之歌下载缓存目录".into()),
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = receiver.await {
-                if let Some(path) = paths.first() {
-                    let text = path.to_string_lossy().to_string();
-                    this.update(cx, |this, cx| {
-                        match config::set_silksong_download_dir(&text) {
-                            Ok(()) => {
-                                this.state.settings.silk_downloads =
-                                    config::silksong_download_dir().to_string_lossy().to_string();
-                                this.state.log_success(format!(
-                                    "丝之歌下载缓存目录：{}",
-                                    this.state.settings.silk_downloads
-                                ));
-                            }
-                            Err(e) => this.state.log_error(e),
-                        }
-                        cx.notify();
-                    })
-                    .ok();
-                }
-            }
-        })
-        .detach();
-    }
 }
 
 fn percent(progress: Option<(u64, u64)>) -> u32 {
@@ -2205,9 +2169,8 @@ mod tests {
         let start = code
             .find("fn silk_online_detail(")
             .expect("应有丝之歌在线详情抽屉");
-        let end = code
-            .find("fn pick_silk_download_dir(")
-            .expect("应能定位详情抽屉末尾");
+        // silk_online_detail 现为 impl 中最后一个方法，切片到非测试代码末尾即可。
+        let end = code.len();
         let detail = &code[start..end];
         assert!(
             !detail.contains("详情加载中…"),

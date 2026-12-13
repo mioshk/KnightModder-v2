@@ -18,11 +18,11 @@ macro_rules! icon_set {
 }
 
 const ICONS: &[(&str, &[u8])] = icon_set![
-    "alert", "bolt", "book", "box", "check", "chevron", "chevron-down", "chevron-up", "clock",
-    "cloud", "code", "close", "copy", "download", "external", "file", "folder", "github", "grid",
+    "alert", "book", "box", "check", "chevron", "chevron-down", "chevron-up", "clock",
+    "cloud", "code", "close", "coin", "copy", "download", "external", "file", "folder", "grid",
     "home", "image", "install", "key",
-    "link", "pause", "pin", "play", "power", "refresh", "search", "shield", "sliders", "sparkle",
-    "trash", "upload", "user",
+    "link", "pause", "pin", "play", "power", "refresh", "shield", "sliders", "sparkle", "swap",
+    "trash", "user",
 ];
 
 const ART: &[(&str, &[u8])] = &[
@@ -30,6 +30,8 @@ const ART: &[(&str, &[u8])] = &[
     ("1030300_header.jpg", include_bytes!("../assets/art/1030300_header.jpg") as &[u8]),
     ("hollow_hero.png", include_bytes!("../assets/art/hollow_hero.png") as &[u8]),
     ("silksong_hero.png", include_bytes!("../assets/art/silksong_hero.png") as &[u8]),
+    // 开发者赞赏码：随程序内嵌，点「赞赏支持」直接展示，不落用户文件夹。
+    ("reward_qrcode.png", include_bytes!("../assets/art/reward_qrcode.png") as &[u8]),
 ];
 
 pub struct Assets;
@@ -107,4 +109,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn coin_icon_is_bundled_and_dead_icons_are_removed() {
+        let assets = Assets;
+        let bytes = assets
+            .load("icons/coin.svg")
+            .unwrap()
+            .expect("金币图标缺失");
+        assert!(bytes.starts_with(b"<svg"));
+        let swap = assets
+            .load("icons/swap.svg")
+            .unwrap()
+            .expect("切换图标缺失");
+        assert!(swap.starts_with(b"<svg"));
+        for dead in ["bolt", "github", "search", "upload"] {
+            assert!(
+                assets.load(&format!("icons/{dead}.svg")).unwrap().is_none(),
+                "已废弃图标 {dead} 不应再注册"
+            );
+        }
+    }
+
+    #[test]
+    fn reward_qrcode_is_bundled() {
+        let assets = Assets;
+        let bytes = assets
+            .load("art/reward_qrcode.png")
+            .unwrap()
+            .expect("赞赏码图片缺失");
+        assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+        assert!(bytes.len() > 1024);
+    }
 }

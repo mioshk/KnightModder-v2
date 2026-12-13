@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::backend::net::DownloadControl;
-use crate::backend::{api, config, mods, net, online_install, thunderstore, version};
+use crate::backend::{api, config, favorites, mods, net, online_install, thunderstore, version};
 use crate::backend::{MsgLevel, Msg};
 
 /// 一个 Mod 的下载/安装任务。多个任务同时存在时，每行只认自己的 key。
@@ -715,6 +715,10 @@ pub struct AppState {
     /// 两个在线页“模组列表”右侧的安装状态筛选下拉。
     pub online_install_filter: OnlineInstallFilter,
     pub online_install_filter_open: bool,
+    /// Mod 收藏夹：key 为 `hk:<name_key>` / `silk:<namespace-name>`，两游戏互不串。
+    pub favorites: std::collections::HashSet<String>,
+    /// 在线页“只看收藏”开关，两个游戏共用。
+    pub favorites_only: bool,
     pub silk_install_filter: OnlineInstallFilter,
     pub silk_install_filter_open: bool,
     /// 空洞骑士在线筛选：左侧勾选“包含”，右侧 ⊘ 是“排除”，与丝之歌三态一致。
@@ -769,6 +773,39 @@ impl AppState {
         self.api_enabled = enabled;
     }
 
+    /// 收藏 key：空洞骑士用规范化 Mod 名，丝之歌用 namespace-name，前缀区分两游戏。
+    pub fn hk_favorite_key(name: &str) -> String {
+        format!("hk:{}", name_key(name))
+    }
+    pub fn silk_favorite_key(key: &str) -> String {
+        format!("silk:{key}")
+    }
+
+    pub fn is_favorite(&self, key: &str) -> bool {
+        self.favorites.contains(key)
+    }
+
+    /// 切换收藏并整份写回；写盘失败时回滚内存状态，避免界面与文件不一致。
+    pub fn toggle_favorite(&mut self, key: String) -> Result<bool, String> {
+        let now_favorite = if self.favorites.remove(&key) {
+            false
+        } else {
+            self.favorites.insert(key.clone());
+            true
+        };
+        let keys: Vec<String> = self.favorites.iter().cloned().collect();
+        if let Err(e) = favorites::save(&keys) {
+            // 回滚
+            if now_favorite {
+                self.favorites.remove(&key);
+            } else {
+                self.favorites.insert(key);
+            }
+            return Err(e);
+        }
+        Ok(now_favorite)
+    }
+
     pub fn load() -> Self {
         let game_path = config::game_path();
         let silksong_game_path = config::silksong_game_path();
@@ -810,6 +847,8 @@ impl AppState {
             online_sort_open: false,
             online_install_filter: OnlineInstallFilter::All,
             online_install_filter_open: false,
+            favorites: favorites::load().into_iter().collect(),
+            favorites_only: false,
             silk_install_filter: OnlineInstallFilter::All,
             silk_install_filter_open: false,
             online_included_tags: Vec::new(),
@@ -1291,6 +1330,9 @@ impl AppState {
             let filter = self.online_install_filter;
             result.retain(|m| self.hollow_install_status(&m.name) == filter);
         }
+        if self.favorites_only {
+            result.retain(|m| self.is_favorite(&Self::hk_favorite_key(&m.name)));
+        }
         match self.online_sort {
             OnlineSort::Name => result
                 .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
@@ -1467,6 +1509,9 @@ impl AppState {
         if self.silk_install_filter != OnlineInstallFilter::All {
             let filter = self.silk_install_filter;
             result.retain(|m| self.silk_install_status(&m.key()) == filter);
+        }
+        if self.favorites_only {
+            result.retain(|m| self.is_favorite(&Self::silk_favorite_key(&m.key())));
         }
         result
     }
@@ -1732,6 +1777,48 @@ mod tests {
     };
     use crate::backend::mods::LocalMod;
     use crate::backend::thunderstore::{InstalledRecord, ThunderMod};
+
+    #[test]
+    fn favorite_keys_are_prefixed_and_normalized() {
+        assert_eq!(AppState::hk_favorite_key("Some-Mod_Name"), "hk:somemodname");
+        assert_eq!(AppState::silk_favorite_key("Team-Arb"), "silk:Team-Arb");
+    }
+
+    #[test]
+    fn favorites_only_filters_both_games_without_crossing() {
+        fn online(name: &str) -> crate::backend::net::OnlineMod {
+            crate::backend::net::OnlineMod {
+                name: name.into(),
+                name_cn: String::new(),
+                version: String::new(),
+                desc_cn: String::new(),
+                desc_en: String::new(),
+                tags: String::new(),
+                link: String::new(),
+                repository: String::new(),
+                dependencies: Vec::new(),
+                integrations: Vec::new(),
+                sha256: String::new(),
+                download_name: String::new(),
+            }
+        }
+        let mut state = AppState::load();
+        state.online.mods = vec![online("Alpha"), online("Beta")];
+        state.favorites.insert(AppState::hk_favorite_key("Alpha"));
+        state.favorites_only = true;
+        let names: Vec<&str> = state.online_filtered().iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["Alpha"]);
+
+        // 同名的丝之歌条目不应被 HK 的收藏带出来。
+        state.game = Some(Game::Silksong);
+        state.silk.mods = vec![ThunderMod {
+            namespace: "Team".into(),
+            name: "Alpha".into(),
+            ..Default::default()
+        }];
+        let silk_keys: Vec<String> = state.silk_filtered().iter().map(|m| m.key()).collect();
+        assert!(silk_keys.is_empty());
+    }
 
     #[test]
     fn hollow_online_tags_use_include_and_exclude_sets() {

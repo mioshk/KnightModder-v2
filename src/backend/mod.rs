@@ -7,6 +7,7 @@ pub mod api;
 pub mod art;
 pub mod clipboard_image;
 pub mod config;
+pub mod favorites;
 pub mod fsutil;
 pub mod launch;
 pub mod mods;

@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use gpui::{div, img, prelude::*, px, rgb, Context, FontWeight, IntoElement, ObjectFit};
+use gpui::{div, img, prelude::*, px, Context, FontWeight, IntoElement, ObjectFit};
 
 use crate::app::AppRoot;
 use crate::backend::{art, config, mods};
@@ -109,7 +109,7 @@ impl AppRoot {
                                 div()
                                     .text_size(px(FS_BASE))
                                     .text_color(rgb(TEXT_MUTED))
-                                    .child("本地 Mod、Modding API 与笔记，集中在这里打理。"),
+                                    .child("Modding API支持，必须使用1.5.78版本"),
                             ),
                     )
                     .child(
@@ -209,64 +209,35 @@ impl AppRoot {
                                 "book",
                                 ACCENT_HOVER,
                                 note_path,
-                                vec![
-                                    btn("更改", Btn::Subtle)
-                                        .id("btn-hk-note-file-change")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.pick_notes_file("hk", cx);
-                                            cx.notify();
-                                        })),
-                                    btn("打开", Btn::Ghost)
-                                        .id("btn-hk-note-file-open")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let file = mods::notes_file_for_key(
-                                                "hk",
-                                                Path::new(&this.state.game_path),
-                                            );
-                                            let parent = file
-                                                .parent()
-                                                .filter(|p| !p.as_os_str().is_empty())
-                                                .map(|p| p.to_path_buf());
-                                            this.open_in_shell(parent, "笔记目录");
-                                            cx.notify();
-                                        })),
-                                    btn("恢复默认", Btn::Ghost)
-                                        .id("btn-hk-note-file-reset")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.reset_notes_file("hk", cx);
-                                            cx.notify();
-                                        })),
-                                ],
+                                vec![btn("打开", Btn::Ghost)
+                                    .id("btn-hk-note-file-open")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let file = mods::notes_file_for_key(
+                                            "hk",
+                                            Path::new(&this.state.game_path),
+                                        );
+                                        let parent = file
+                                            .parent()
+                                            .filter(|p| !p.as_os_str().is_empty())
+                                            .map(|p| p.to_path_buf());
+                                        this.open_in_shell(parent, "笔记目录");
+                                        cx.notify();
+                                    }))],
                             ))
                             .child(path_setting_row(
                                 "笔记图片",
                                 "image",
                                 SUCCESS,
                                 image_dir,
-                                vec![
-                                    btn("更改", Btn::Subtle)
-                                        .id("btn-note-images-change")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.pick_note_images_dir(cx);
-                                            cx.notify();
-                                        })),
-                                    btn("打开", Btn::Ghost)
-                                        .id("btn-note-images-open")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let dir = config::note_images_dir();
-                                            let _ = std::fs::create_dir_all(&dir);
-                                            this.open_in_shell(Some(dir), "笔记图片目录");
-                                            cx.notify();
-                                        })),
-                                    btn("恢复默认", Btn::Ghost)
-                                        .id("btn-note-images-reset")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.reset_note_images_dir(cx);
-                                            cx.notify();
-                                        })),
-                                ],
+                                vec![btn("打开", Btn::Ghost)
+                                    .id("btn-note-images-open")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let dir = config::note_images_dir();
+                                        let _ = std::fs::create_dir_all(&dir);
+                                        this.open_in_shell(Some(dir), "笔记图片目录");
+                                        cx.notify();
+                                    }))],
                             ))
-                            .child(faint("恢复默认只切换路径，不会删除已经写好的笔记或图片。")),
                     )
                     // ---------------- 下载与缓存 ----------------
                     .child(
@@ -278,14 +249,6 @@ impl AppRoot {
                                 row()
                                     .gap(px(8.))
                                     .child(path_box(downloads))
-                                    .child(
-                                        btn("更改", Btn::Subtle)
-                                            .id("btn-dl-change")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.pick_download_dir(cx);
-                                                cx.notify();
-                                            })),
-                                    )
                                     .child(
                                         btn("打开", Btn::Ghost)
                                             .id("btn-dl-open")
@@ -299,35 +262,5 @@ impl AppRoot {
                             ),
                     ),
             )
-    }
-
-    fn pick_download_dir(&mut self, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("选择下载缓存目录".into()),
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = receiver.await {
-                if let Some(path) = paths.first() {
-                    let text = path.to_string_lossy().to_string();
-                    this.update(cx, |this, cx| {
-                        match config::set_download_dir(&text) {
-                            Ok(()) => {
-                                this.state.settings.downloads =
-                                    config::download_dir().to_string_lossy().to_string();
-                                this.state
-                                    .log_success(format!("下载缓存目录：{}", this.state.settings.downloads));
-                            }
-                            Err(e) => this.state.log_error(e),
-                        }
-                        cx.notify();
-                    })
-                    .ok();
-                }
-            }
-        })
-        .detach();
     }
 }

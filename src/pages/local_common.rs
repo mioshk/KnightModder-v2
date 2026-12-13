@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{
-    div, prelude::*, px, rgb, AnyElement, Context, Div, MouseButton, MouseDownEvent, FontWeight,
+    div, prelude::*, px, AnyElement, Context, Div, MouseButton, MouseDownEvent, FontWeight,
     MouseMoveEvent, MouseUpEvent, Pixels, SharedString, Stateful, Window,
 };
 
