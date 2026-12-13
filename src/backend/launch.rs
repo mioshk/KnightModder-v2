@@ -21,26 +21,70 @@ pub fn launch(game_path: &str) -> Result<String, String> {
     }
 
     let root = Path::new(game_path);
-    if game_running() {
+    let running = game_running();
+    if running {
         return Err(
             "检测到游戏已经在运行（或单实例锁被占用），无法重复启动。请先退出游戏。".to_string(),
         );
     }
 
-    if steam::is_official_install(game_path) {
-        open_url(STEAM_RUN_URL)?;
-        return Ok("已请求 Steam 启动《空洞骑士》".to_string());
+    let official = steam::is_official_install(game_path);
+    if official {
+        let result = open_url(STEAM_RUN_URL);
+        return result.map(|_| "已请求 Steam 启动《空洞骑士》".to_string());
     }
 
     let exe = game_exe(root);
     if !exe.is_file() {
         return Err("未找到 hollow_knight.exe，请确认游戏路径设置正确".to_string());
     }
-    std::process::Command::new(&exe)
+    // 启动前先体检 UnityPlayer.dll：损坏或被替换成非法映像时，Windows 只会弹
+    // 「0xc000012f / 没有被指定在 Windows 上运行」的天书错误。这里提前拦截并给出
+    // 可操作的修复指引，两个「开始游戏」按钮都会经过同一入口，体验一致。
+    if let Some(hint) = unity_player_diagnostic(root) {
+        return Err(hint);
+    }
+    let spawned = std::process::Command::new(&exe)
         .current_dir(root)
         .spawn()
-        .map_err(|e| format!("启动游戏失败：{e}"))?;
-    Ok("游戏已启动".to_string())
+        .map(|child| child.id())
+        .map_err(|e| format!("启动游戏失败：{e}"));
+    spawned.map(|_| "游戏已启动".to_string())
+}
+
+/// 校验 UnityPlayer.dll 是否是合法的 Windows PE 映像（开头必须是 MZ）。
+/// 只做最轻量的头部检查，不解析加壳内容，避免误伤正常加壳的游戏。
+/// 返回 Some(诊断文案) 表示不应启动。
+pub fn unity_player_diagnostic(root: &Path) -> Option<String> {
+    let dll = root.join("UnityPlayer.dll");
+    if !dll.is_file() {
+        return Some(format!(
+            "游戏目录缺少 UnityPlayer.dll（{}）。\
+             请用 Steam 的「验证游戏文件完整性」或从游戏来源重新获取完整文件后再启动。",
+            dll.display()
+        ));
+    }
+    let mut head = [0u8; 2];
+    let readable = std::fs::File::open(&dll)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head))
+        .is_ok();
+    if !readable {
+        return Some(format!(
+            "UnityPlayer.dll（{}）读取失败，可能文件损坏或正被占用。\
+             请关闭杀毒软件实时防护后重试，或用 Steam「验证游戏文件完整性」修复。",
+            dll.display()
+        ));
+    }
+    if head != [b'M', b'Z'] {
+        return Some(format!(
+            "UnityPlayer.dll（{}）不是有效的 Windows 程序文件（开头 0x{:02X}{:02X}，\
+             正常应为 MZ）。这正是「0xc000012f / 没有被指定在 Windows 上运行」的原因。\
+             本软件不会修改该文件，请删除后用游戏来源的完好版本替换，\
+             或用 Steam「验证游戏文件完整性」修复后重启。",
+            dll.display(), head[0], head[1]
+        ));
+    }
+    None
 }
 
 /// 丝之歌启动器。Mod 版沿用游戏根目录里已有的 BepInEx（winhttp.dll 自动注入）；
@@ -56,7 +100,8 @@ pub fn launch_silksong(game_path: &str, vanilla: bool) -> Result<String, String>
     if !exe.is_file() {
         return Err("未找到 Hollow Knight Silksong.exe，请确认游戏路径设置正确".to_string());
     }
-    if silksong_running() {
+    let running = silksong_running();
+    if running {
         return Err("检测到《丝之歌》已经在运行，无法重复启动。请先退出游戏。".to_string());
     }
 
@@ -66,29 +111,34 @@ pub fn launch_silksong(game_path: &str, vanilla: bool) -> Result<String, String>
         Vec::new()
     };
 
-    if steam::is_official_install_for(game_path, SILKSONG_STEAM_APPID) {
+    let official = steam::is_official_install_for(game_path, SILKSONG_STEAM_APPID);
+    if official {
         if !vanilla {
             // Mod 版不需要额外参数：根目录的 winhttp.dll 会让 Doorstop 自动加载 BepInEx。
-            open_url(SILKSONG_STEAM_RUN_URL)?;
-            return Ok("已请求 Steam 启动《丝之歌》Mod 版".to_string());
+            let result = open_url(SILKSONG_STEAM_RUN_URL);
+            return result.map(|_| "已请求 Steam 启动《丝之歌》Mod 版".to_string());
         }
         // steam:// 不方便传启动参数，和 r2modman 一样直接调 Steam.exe -applaunch。
         let steam = steam::steam_executable()
             .ok_or_else(|| "找不到 steam.exe，无法向游戏传递原版启动参数".to_string())?;
-        std::process::Command::new(steam)
+        let spawned = std::process::Command::new(steam)
             .arg("-applaunch")
             .arg(SILKSONG_STEAM_APPID)
             .args(&args)
             .spawn()
-            .map_err(|e| format!("请求 Steam 启动原版游戏失败：{e}"))?;
+            .map(|child| child.id())
+            .map_err(|e| format!("请求 Steam 启动原版游戏失败：{e}"));
+        spawned?;
         return Ok("已请求 Steam 以原版模式启动《丝之歌》".to_string());
     }
 
-    std::process::Command::new(&exe)
+    let spawned = std::process::Command::new(&exe)
         .current_dir(root)
         .args(&args)
         .spawn()
-        .map_err(|e| format!("启动游戏失败：{e}"))?;
+        .map(|child| child.id())
+        .map_err(|e| format!("启动游戏失败：{e}"));
+    spawned?;
     if vanilla {
         Ok("原版游戏已启动（BepInEx 已跳过）".to_string())
     } else {
@@ -191,6 +241,19 @@ pub fn game_running() -> bool {
 
 #[cfg(target_os = "windows")]
 fn shell_open(target: &str) -> Result<(), String> {
+    // ShellExecuteW 会同步泵窗口消息；在 UI 线程的 gpui 事件回调里调用，
+    // gpui 正持有 RefCell 借用，重入触发 "RefCell already borrowed" panic。
+    // 该 panic 出现在 CallWindowProcW 的 FFI 边界上无法展开，直接 fast-fail（0xc0000409）。
+    // 放到无窗口的后台线程调用，消息泵不会回到 gpui 的窗口过程，彻底断开重入。
+    let target = target.to_string();
+    let handle = std::thread::spawn(move || shell_open_on_thread(&target));
+    handle
+        .join()
+        .map_err(|_| "打开链接的线程异常退出".to_string())?
+}
+
+#[cfg(target_os = "windows")]
+fn shell_open_on_thread(target: &str) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
 
     let wide: Vec<u16> = std::ffi::OsStr::new(target)
@@ -267,7 +330,10 @@ mod win {
 
 #[cfg(test)]
 mod tests {
-    use super::{browser_url, doorstop_disable_arg_for, original_url, GITHUB_WEB_MIRROR};
+    use super::{
+        browser_url, doorstop_disable_arg_for, original_url, unity_player_diagnostic,
+        GITHUB_WEB_MIRROR,
+    };
 
     #[test]
     fn github_pages_open_through_mirror() {
@@ -298,5 +364,30 @@ mod tests {
         assert_eq!(doorstop_disable_arg_for("4.4.1"), "--doorstop-enabled");
         assert_eq!(doorstop_disable_arg_for("3.3.0"), "--doorstop-enable");
         assert_eq!(doorstop_disable_arg_for(""), "--doorstop-enable");
+    }
+
+    #[test]
+    fn unity_player_diagnostic_catches_missing_and_broken_dll() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("km-unity-check-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 缺失 DLL：应提示补齐。
+        let missing = unity_player_diagnostic(&dir).expect("缺失 DLL 应给出诊断");
+        assert!(missing.contains("UnityPlayer.dll") && missing.contains("验证游戏文件完整性"));
+
+        // 损坏 DLL（开头不是 MZ）：应给出 0xc000012f 的可操作诊断。
+        std::fs::write(dir.join("UnityPlayer.dll"), [0x00, 0x22, 0x2A, 0x25]).unwrap();
+        let broken = unity_player_diagnostic(&dir).expect("损坏 DLL 应给出诊断");
+        assert!(broken.contains("0xc000012f") && broken.contains("不是有效的 Windows 程序文件"));
+
+        // 合法 DLL（MZ 头）：不拦截。
+        std::fs::write(dir.join("UnityPlayer.dll"), [b'M', b'Z', 0x90, 0x00]).unwrap();
+        assert!(unity_player_diagnostic(&dir).is_none(), "合法 PE 头不应拦截");
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

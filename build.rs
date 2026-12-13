@@ -9,6 +9,7 @@ fn main() {
     use std::process::Command;
 
     println!("cargo:rerun-if-changed=assets/icon.ico");
+    println!("cargo:rerun-if-changed=assets/modlinks_upstream.json");
     println!("cargo:rerun-if-changed=src/app.rs");
     println!("cargo:rerun-if-env-changed=KM_SKIP_ICON");
 

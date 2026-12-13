@@ -7,8 +7,10 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::backend::config;
 use crate::backend::fsutil;
@@ -257,11 +259,34 @@ fn download_api_asset(
 ) -> Result<PathBuf, String> {
     report(Msg::info("正在下载 Modding API 安装包…"));
     let fallback_size = asset.size;
-    let mut tracked = |done, total| {
-        progress(done, if total == 0 { fallback_size } else { total });
-    };
-    let bytes = net::fetch_bytes_with_progress_control(&asset.download_url, &mut tracked, control)
-        .map_err(|e| format!("下载 Modding API 安装包失败：{e}"))?;
+    progress(0, fallback_size);
+    if control.is_canceled() {
+        return Err(net::CANCELLED.to_string());
+    }
+    // API 包只有约 7MB 且带官方 sha256：并行竞速所有代理节点，谁先下到完整且
+    // 校验通过的包谁胜出。串行方案会被排在前面的慢/死节点拖住（实测 ghproxy.net
+    // 只有 ~12KB/s、cdn.gh-proxy.org 直接卡死），竞速让快节点先返回。
+    // 校验放进 net 层的线程里：内容不符（代理错误页 / 损坏包）的候选直接淘汰，
+    // 不会让一个先到的坏包冒充成功。
+    let expected_sha = asset.sha256.clone();
+    let bytes = net::fetch_bytes_race_checked(
+        &asset.download_url,
+        Duration::from_secs(40),
+        fallback_size,
+        &mut *progress,
+        control,
+        move |candidate| {
+            let mut hasher = Sha256::new();
+            hasher.update(candidate);
+            let actual = version::hex(&hasher.finalize());
+            actual.eq_ignore_ascii_case(&expected_sha)
+        },
+    )
+    .map_err(|e| format!("下载 Modding API 安装包失败：{e}"))?;
+    progress(bytes.len() as u64, bytes.len() as u64);
+    if control.is_canceled() {
+        return Err(net::CANCELLED.to_string());
+    }
     let zip_path = api_zip_path(&asset.name);
     let sha_path = api_sha_path(&zip_path);
     let part = zip_path.with_extension("zip.part");

@@ -327,7 +327,7 @@ impl AppRoot {
                     record.framework,
                     record.enabled,
                     update_to,
-                    thunderstore::install_source(record),
+                    self.state.silk_effective_source(record),
                 )
             })
             .collect();
@@ -380,14 +380,25 @@ impl AppRoot {
                 if framework { " · 框架" } else { "" },
                 version_transition(&version, update_to.as_deref())
             );
-            let trailing = update_to.clone().map(|_| {
-                let key_for_update = key_for_update.clone();
-                common::row_update_button("silk-update", index)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.update_silk(key_for_update.clone(), cx);
-                    }))
-                    .into_any_element()
-            });
+            // 下载期间把「更新」按钮换成行内进度，留在本地页也能看到状态。
+            let trailing = if let Some(task) = self.state.silk.tasks.get(&key) {
+                Some(
+                    div()
+                        .w(px(140.))
+                        .flex_shrink_0()
+                        .child(task_progress(task))
+                        .into_any_element(),
+                )
+            } else {
+                update_to.clone().map(|_| {
+                    let key_for_update = key_for_update.clone();
+                    common::row_update_button("silk-update", index)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.update_silk(key_for_update.clone(), cx);
+                        }))
+                        .into_any_element()
+                })
+            };
 
             row_elements.push(common::local_row(
                 common::LocalRowContent {
@@ -709,7 +720,8 @@ impl AppRoot {
                     )),
                 )
                 .child(div().w(px(1.)).h(px(20.)).bg(rgb(BORDER)))
-                .child(common::selected_count(1));
+                .child(common::selected_count(1))
+                .child(common::right_click_hint());
         } else {
             let for_enable = selected.clone();
             let for_disable = selected.clone();
@@ -753,7 +765,8 @@ impl AppRoot {
                     ),
                 )
                 .child(div().w(px(1.)).h(px(20.)).bg(rgb(BORDER)))
-                .child(common::selected_count(selected.len()));
+                .child(common::selected_count(selected.len()))
+                .child(common::right_click_hint());
         }
         div()
             .id("silk-local-page")
@@ -930,7 +943,7 @@ impl AppRoot {
                 row()
                     .gap(px(5.))
                     .flex_wrap()
-                    .child(common::source_badge(thunderstore::install_source(&record)))
+                    .child(common::source_badge(self.state.silk_effective_source(&record)))
                     .child(badge(
                         version_transition(&record.version, update_to.as_deref()),
                         if update_to.is_some() { WARNING } else { SUCCESS },
@@ -1008,27 +1021,6 @@ impl AppRoot {
         let list_translating = !self.state.silk.translating_descriptions.is_empty();
         let silk_scroll = self.silk_scroll.clone();
         let silk_scroll_bounds = self.silk_scroll_bounds.clone();
-        // 底部汇总条显示所有并发任务，不再只跟着最后点的一个走。
-        let active_tasks: Vec<_> = self.state.silk.tasks.values().cloned().collect();
-        let installing = if active_tasks.is_empty() {
-            None
-        } else if active_tasks.len() == 1 {
-            Some(active_tasks[0].label.clone())
-        } else {
-            Some(format!("{} 个下载任务", active_tasks.len()))
-        };
-        let stage = if active_tasks.len() == 1 {
-            active_tasks[0].status_text()
-        } else {
-            format!("{} 个任务进行中", active_tasks.len())
-        };
-        let progress = if active_tasks.is_empty() {
-            None
-        } else {
-            let done = active_tasks.iter().map(|task| task.done).sum();
-            let total = active_tasks.iter().map(|task| task.total).sum();
-            Some((done, total))
-        };
         let showing_translated = self.state.silk.listing_translated;
         let translated_names = self.state.silk.translated_names.clone();
         let translated_descriptions = self.state.silk.translated_descriptions.clone();
@@ -1124,47 +1116,47 @@ impl AppRoot {
             let pick_key = key.clone();
             let install_key = key.clone();
             let update_to = self.state.silk_update_for(key);
-            // 收藏星标：与安装按钮并列、各自独立响应点击。
+            // 收藏星标：下载态放进进度与暂停按钮之间，平时仍在安装按钮左边。
             let star_key = crate::state::AppState::silk_favorite_key(key);
             let is_fav = self.state.is_favorite(&star_key);
             let fav_raw = key.clone();
-            let star: AnyElement = btn(if is_fav { "★" } else { "☆" }, Btn::Subtle)
-                .w(px(30.))
-                .text_color(if is_fav { rgb(ACCENT) } else { rgb(TEXT_MUTED) })
-                .id(("silk-online-star", index))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let key = crate::state::AppState::silk_favorite_key(&fav_raw);
-                    let label = if this.state.is_favorite(&key) { "已取消收藏" } else { "已收藏" };
-                    match this.state.toggle_favorite(key) {
-                        Ok(_) => this.state.log_info(label),
-                        Err(e) => this.state.log_error(format!("收藏失败：{e}")),
-                    }
-                    cx.notify();
-                }))
-                .into_any_element();
+            let make_star = move |cx: &mut Context<Self>| -> AnyElement {
+                let clicked_key = fav_raw.clone();
+                btn(if is_fav { "★" } else { "☆" }, Btn::Subtle)
+                    .w(px(30.))
+                    .text_color(if is_fav { rgb(ACCENT) } else { rgb(TEXT_MUTED) })
+                    .id(("silk-online-star", index))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let key = crate::state::AppState::silk_favorite_key(&clicked_key);
+                        let label = if this.state.is_favorite(&key) { "已取消收藏" } else { "已收藏" };
+                        match this.state.toggle_favorite(key) {
+                            Ok(_) => this.state.log_info(label),
+                            Err(e) => this.state.log_error(format!("收藏失败：{e}")),
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            };
+            let has_task = task.is_some();
+            let outer_star: AnyElement = if has_task {
+                div().w(px(0.)).into_any_element()
+            } else {
+                make_star(cx)
+            };
             // 按钮和选中区是兄弟节点：嵌套 click 在 gpui 下常只有一层收到事件。
             let action: AnyElement = if let Some(task) = task {
                 let pause_key = key.clone();
                 let cancel_key = key.clone();
-                let status = task.status_text();
                 let paused = task.paused;
                 row()
-                    .gap(px(4.))
-                    .w(px(168.))
+                    .gap(px(6.))
+                    .flex_shrink_0()
                     .items_center()
                     .child(
-                        col()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .text_size(px(FS_XS))
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .whitespace_nowrap()
-                                    .child(status),
-                            )
-                            .child(progress_bar(task.percent())),
+                        div()
+                            .w(px(140.))
+                            .flex_shrink_0()
+                            .child(task_progress(&task)),
                     )
                     .child(
                         btn(if paused { "继续" } else { "暂停" }, Btn::Subtle)
@@ -1181,6 +1173,13 @@ impl AppRoot {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.cancel_silk(cancel_key.clone(), cx);
                             })),
+                    )
+                    .child(make_star(cx))
+                    .child(
+                        btn_disabled("安装中")
+                            .w(px(64.))
+                            .text_color(rgb(ACCENT))
+                            .id(("silk-online-row-action", index)),
                     )
                     .into_any_element()
             } else if update_to.is_some() {
@@ -1272,7 +1271,7 @@ impl AppRoot {
                                 cx.notify();
                             })),
                     )
-                    .child(star)
+                    .child(outer_star)
                     .child(action),
             );
         }
@@ -1401,15 +1400,6 @@ impl AppRoot {
                     )
             )
             .when(!error.is_empty(), |c| c.child(faint(format!("部分数据拉取失败：{error}"))))
-            .when_some(installing, |c, label| {
-                c.child(
-                    row()
-                        .gap(px(8.))
-                        .child(faint(format!("{label} · {stage}")))
-                        .child(div().flex_1())
-                        .child(progress_bar(percent(progress))),
-                )
-            })
             // 详情移到全高右侧抽屉后，列表独占中间栏的全部宽度。
             .child(
                 col()
@@ -1665,22 +1655,15 @@ impl AppRoot {
             .child(if let Some(task) = detail_task {
                 let pause_key = key.clone();
                 let cancel_key = key.clone();
-                let status = task.status_text();
                 let paused = task.paused;
                 col()
                     .gap(px(6.))
-                    .child(progress_bar(task.percent()))
+                    .child(task_progress(&task))
                     .child(
                         row()
                             .gap(px(6.))
                             .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_size(px(FS_XS))
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .child(status),
-                            )
+                            .child(div().flex_1())
                             .child(
                                 btn(if paused { "继续" } else { "暂停" }, Btn::Subtle)
                                     .w(px(72.))
@@ -1763,18 +1746,6 @@ impl AppRoot {
 
 }
 
-fn percent(progress: Option<(u64, u64)>) -> u32 {
-    progress
-        .map(|(done, total)| {
-            if total > 0 {
-                (done as f64 / total as f64 * 100.0).round() as u32
-            } else {
-                0
-            }
-        })
-        .unwrap_or(0)
-        .min(100)
-}
 
 /// 有缓存就画图标，没有就画占位，避免阻塞列表。
 fn silk_image(
@@ -2027,6 +1998,51 @@ mod tests {
 
     use super::{bottom_bar_visible, silk_list_display_texts};
     use crate::backend::thunderstore::ThunderMod;
+
+    #[test]
+    fn silk_downloading_row_shows_installing_and_keeps_favorite_on_right() {
+        let src = include_str!("silksong.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = code
+            .find("let action: AnyElement = if let Some(task) = task")
+            .expect("应有下载态操作区");
+        let end = code[start..]
+            .find("} else if update_to.is_some()")
+            .map(|offset| start + offset)
+            .unwrap_or(code.len());
+        let block = &code[start..end];
+        let progress = block.find("task_progress").expect("下载态应有进度");
+        let pause = block.find("if paused").expect("下载态应有暂停按钮");
+        let cancel = block.find("btn(\"取消\"").expect("下载态应有取消按钮");
+        let star = block
+            .find("make_star(cx)")
+            .expect("下载态收藏星标应在操作区内");
+        let installing = block
+            .find("btn_disabled(\"安装中\")")
+            .expect("最右按钮应改为安装中");
+        assert!(
+            progress < pause && pause < cancel && cancel < star && star < installing,
+            "暂停/取消须在收藏左边，安装中按钮保持在最右，不影响右侧布局"
+        );
+        assert!(
+            block.contains(".w(px(140.))"),
+            "进度区须留足宽度，阶段文字不能被截断"
+        );
+    }
+
+    #[test]
+    fn silk_online_view_has_no_extra_summary_progress_bar() {
+        let src = include_str!("silksong.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            !code.contains("when_some(installing"),
+            "行内已有进度，不应再显示列表上方的汇总进度条"
+        );
+        assert!(
+            !code.contains("progress_bar(percent("),
+            "丝之歌在线页不应保留汇总进度条"
+        );
+    }
 
     #[test]
     fn bottom_bar_shows_for_any_selection() {

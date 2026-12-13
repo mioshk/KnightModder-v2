@@ -16,6 +16,7 @@ use gpui::{
 use image::{DynamicImage, ImageFormat as ImgFormat, Rgba, RgbaImage};
 use qrcode::{Color, QrCode};
 
+use crate::state::DownloadTask;
 use crate::theme::*;
 
 /// 描边图标（16×16 SVG，颜色走 `currentColor`）。
@@ -707,6 +708,41 @@ pub fn progress_bar(pct: u32) -> Div {
         )
 }
 
+/// 状态文字 + 百分比共用一行：阶段文字完整显示不截断，百分比仍靠右。
+pub fn progress_label(status: impl Into<gpui::SharedString>, pct: u32) -> Div {
+    row()
+        .w_full()
+        .gap(px(6.))
+        .items_center()
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(FS_XS))
+                .text_color(rgb(TEXT_MUTED))
+                .whitespace_nowrap()
+                .child(status.into()),
+        )
+        .child(div().flex_1().min_w(px(0.)))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(FS_XS))
+                .text_color(rgb(ACCENT))
+                .child(format!("{pct}%")),
+        )
+}
+
+/// 两游戏行内下载进度统一组件：状态行（含百分比）+ 进度条。
+/// 直接收任务，阶段文字用 `stage_text()`（不带百分比），百分比只在这里显示一次。
+pub fn task_progress(task: &DownloadTask) -> Div {
+    let pct = task.percent();
+    col()
+        .w_full()
+        .gap(px(4.))
+        .child(progress_label(task.stage_text(), pct))
+        .child(progress_bar(pct))
+}
+
 /// 首页路径设置行：图标 + 固定宽度标签 + 只读路径 + 一组操作按钮。
 pub fn path_setting_row(
     label: &'static str,
@@ -795,6 +831,35 @@ pub fn qrcode(data: &str, size: f32) -> Div {
 mod tests {
     use super::dragged_offset;
     use crate::theme::SCROLL_GUTTER;
+
+    #[test]
+    fn progress_label_keeps_status_whole_and_percent() {
+        let src = include_str!("widgets.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = code.find("pub fn progress_label(").expect("应有共用状态文字组件");
+        let end = code.find("pub fn task_progress(").expect("应有共用进度组件");
+        let block = &code[start..end];
+        assert!(
+            !block.contains("text_ellipsis()"),
+            "阶段文字不能被省略号截断"
+        );
+        assert!(block.contains("whitespace_nowrap()"), "阶段文字须完整单行显示");
+        assert!(block.contains(".min_w(px(0.))"), "中间弹性列负责吸收剩余宽度");
+        assert!(block.contains("format!(\"{pct}%\")"), "百分比须独立显示");
+        assert!(block.contains(".flex_shrink_0()"), "百分比不可被压缩");
+
+        let start = code.find("pub fn task_progress(").expect("应有共用进度组件");
+        let end = code[start..]
+            .find("\n}\n")
+            .map(|offset| start + offset + 3)
+            .unwrap_or(code.len());
+        let block = &code[start..end];
+        assert!(block.contains("task.stage_text()"), "状态行只用阶段文字");
+        assert!(
+            !block.contains("status_text()"),
+            "进度组件不能再拿带百分比的状态文字，否则会出现两个百分比"
+        );
+    }
 
     #[test]
     fn scrollbar_drag_maps_pixels_to_scroll_offset() {

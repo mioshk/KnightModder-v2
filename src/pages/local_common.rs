@@ -42,23 +42,13 @@ pub(crate) fn multi_select_checkbox(checked: bool, id: &'static str) -> Stateful
         .id(id)
 }
 
-/// 右键快捷操作提示：替换两个本地模组页标题后的小字，醒目但不占筛选/排序行。
+/// 右键快捷操作提示：底栏里的一行纯文字，不带边框/底色/图标。
 pub(crate) fn right_click_hint() -> Div {
     div()
-        .flex()
         .flex_shrink_0()
-        .items_center()
-        .gap(px(6.))
-        .px(px(10.))
-        .py(px(5.))
-        .rounded(px(R_SM))
-        .border_1()
-        .border_color(rgb(ACCENT))
-        .bg(rgb(ACCENT_SOFT))
         .text_size(px(FS_BASE))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(ACCENT))
-        .child(icon("sparkle", 13., ACCENT))
         .child("提示：右键模组可快速启停")
 }
 
@@ -705,9 +695,13 @@ mod tests {
                 .find(".child(chips)")
                 .expect("本地页应把全部/已启用/已停用筛选放进筛选行");
             assert!(multi < chips, "多选按钮必须在“全部”筛选左侧");
+            let bottom = code
+                .find("let mut bottom_bar = common::bottom_bar")
+                .expect("本地页应有选中后的操作底栏");
+            let bottom_block = &code[bottom..];
             assert!(
-                !code.contains("common::right_click_hint()"),
-                "贴士不能再占用筛选行宽度"
+                bottom_block.contains("common::right_click_hint()"),
+                "右键贴士必须放在选中后的操作底栏，不能占用筛选行宽度"
             );
             assert!(
                 !code.contains("common::cache_button("),
@@ -732,9 +726,8 @@ mod tests {
         assert!(log_block.contains(".child(faint(summary))"));
         let header_block = &app_code[header_start..];
         assert!(
-            header_block.contains("page == Page::Local")
-                && header_block.contains("local_common::right_click_hint()"),
-            "两个本地模组页的标题小字都应替换成醒目贴士"
+            !header_block.contains("local_common::right_click_hint()"),
+            "右键贴士已移到选中底栏，标题栏不能再显示"
         );
         assert!(
             !header_block.contains("管理 BepInEx/plugins 里的插件"),
@@ -746,11 +739,17 @@ mod tests {
         let start = code
             .find("pub(crate) fn right_click_hint")
             .expect("应有共享右键提示");
-        let end = start + code[start..].find("/// 底栏").unwrap();
+        let end = start
+            + code[start..]
+                .find("/// 两个本地页共用的安装来源标识")
+                .unwrap();
         let block = &code[start..end];
         assert!(block.contains("提示：右键模组可快速启停"));
         assert!(block.contains("FS_BASE"), "提示字号不能再偏小");
-        assert!(block.contains("ACCENT_SOFT"), "提示应有醒目底色");
+        assert!(!block.contains("ACCENT_SOFT"), "提示不应有底色");
+        assert!(!block.contains("border"), "提示不应有边框");
+        assert!(!block.contains("rounded("), "提示不应有圆角框");
+        assert!(!block.contains("icon("), "提示应只显示文字");
         assert!(!block.contains("faint("), "提示不能再用弱色小字");
 
         let update_start = code

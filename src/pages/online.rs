@@ -92,6 +92,33 @@ impl AppRoot {
                                 let task = this.state.online.tasks.get(name).cloned();
                                 let installed = this.state.installed_version(name);
                                 let update_to = this.state.online_update_for(name);
+                                // 收藏星标：下载态放进进度与暂停按钮之间，平时仍在安装按钮左边。
+                                let star_key = crate::state::AppState::hk_favorite_key(&name);
+                                let is_fav = this.state.is_favorite(&star_key);
+                                let star_name = name.clone();
+                                let make_star = move |cx: &mut Context<Self>| -> AnyElement {
+                                    let clicked_key = star_name.clone();
+                                    btn(if is_fav { "★" } else { "☆" }, Btn::Subtle)
+                                        .w(px(30.))
+                                        .text_color(if is_fav { rgb(ACCENT) } else { rgb(TEXT_MUTED) })
+                                        .id(("online-star", index))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let key = crate::state::AppState::hk_favorite_key(&clicked_key);
+                                            let label = if this.state.is_favorite(&key) { "已取消收藏" } else { "已收藏" };
+                                            match this.state.toggle_favorite(key) {
+                                                Ok(_) => this.state.log_info(label),
+                                                Err(e) => this.state.log_error(format!("收藏失败：{e}")),
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .into_any_element()
+                                };
+                                let has_task = task.is_some();
+                                let outer_star: AnyElement = if has_task {
+                                    div().w(px(0.)).into_any_element()
+                                } else {
+                                    make_star(cx)
+                                };
                                 // 行内动作：装 / 更新 / 自己的进度和暂停取消按钮。
                                 // 按钮与「选中区」是兄弟节点（父子都挂 click 时
                                 // gpui 的嵌套行为不可靠，实测常只有一层能收到事件）。
@@ -100,22 +127,14 @@ impl AppRoot {
                                     let pause_key = name.clone();
                                     let cancel_key = name.clone();
                                     row()
-                                        .gap(px(4.))
-                                        .w(px(168.))
+                                        .gap(px(6.))
+                                        .flex_shrink_0()
                                         .items_center()
                                         .child(
-                                            col()
-                                                .flex_1()
-                                                .min_w(px(0.))
-                                                .gap(px(2.))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(FS_XS))
-                                                        .text_color(rgb(TEXT_MUTED))
-                                                        .whitespace_nowrap()
-                                                        .child(task.status_text()),
-                                                )
-                                                .child(progress_bar(task.percent())),
+                                            div()
+                                                .w(px(140.))
+                                                .flex_shrink_0()
+                                                .child(task_progress(&task)),
                                         )
                                         .child(
                                             btn(if task.paused { "继续" } else { "暂停" }, Btn::Subtle)
@@ -132,6 +151,13 @@ impl AppRoot {
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.cancel_online(cancel_key.clone(), cx);
                                                 })),
+                                        )
+                                        .child(make_star(cx))
+                                        .child(
+                                            btn_disabled("安装中")
+                                                .w(px(64.))
+                                                .text_color(rgb(ACCENT))
+                                                .id(action_id),
                                         )
                                         .into_any_element()
                                 } else if update_to.is_some() {
@@ -160,23 +186,6 @@ impl AppRoot {
                                         .into_any_element()
                                 };
                                 let pick_name = name.clone();
-                                let star_name = name.clone();
-                                let star_key = crate::state::AppState::hk_favorite_key(&name);
-                                let is_fav = this.state.is_favorite(&star_key);
-                                let star: AnyElement = btn(if is_fav { "★" } else { "☆" }, Btn::Subtle)
-                                    .w(px(30.))
-                                    .text_color(if is_fav { rgb(ACCENT) } else { rgb(TEXT_MUTED) })
-                                    .id(("online-star", index))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let key = crate::state::AppState::hk_favorite_key(&star_name);
-                                        let label = if this.state.is_favorite(&key) { "已取消收藏" } else { "已收藏" };
-                                        match this.state.toggle_favorite(key) {
-                                            Ok(_) => this.state.log_info(label),
-                                            Err(e) => this.state.log_error(format!("收藏失败：{e}")),
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .into_any_element();
                                 rows.push(
                                     row()
                                         .id(("online-row", index))
@@ -264,7 +273,9 @@ impl AppRoot {
                                                 })),
                                         )
                                         .child(div().w(px(4.)).flex_shrink_0())
-                                        .child(star)
+                                        .child(outer_star)
+                                        // 收藏星标与安装按钮之间留出间距，避免紧贴（与丝之歌在线页一致）。
+                                        .child(div().w(px(8.)).flex_shrink_0())
                                         .child(action)
                                         .into_any_element(),
                                 );
@@ -730,22 +741,15 @@ impl AppRoot {
             .child(if let Some(task) = task {
                 let pause_key = item.name.clone();
                 let cancel_key = item.name.clone();
-                let status = task.status_text();
                 let paused = task.paused;
                 col()
                     .gap(px(6.))
-                    .child(progress_bar(task.percent()))
+                    .child(task_progress(&task))
                     .child(
                         row()
                             .gap(px(6.))
                             .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_size(px(FS_XS))
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .child(status),
-                            )
+                            .child(div().flex_1())
                             .child(
                                 btn(if paused { "继续" } else { "暂停" }, Btn::Subtle)
                                     .w(px(72.))
@@ -848,6 +852,53 @@ impl AppRoot {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn downloading_row_shows_installing_and_keeps_favorite_on_right() {
+        let src = include_str!("online.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = code
+            .find("let action: AnyElement = if let Some(task) = task")
+            .expect("应有下载态操作区");
+        let end = code[start..]
+            .find("} else if update_to.is_some()")
+            .map(|offset| start + offset)
+            .unwrap_or(code.len());
+        let block = &code[start..end];
+        let progress = block.find("task_progress").expect("下载态应有进度");
+        let pause = block.find("if task.paused").expect("下载态应有暂停按钮");
+        let cancel = block.find("btn(\"取消\"").expect("下载态应有取消按钮");
+        let star = block
+            .find("make_star(cx)")
+            .expect("下载态收藏星标应在操作区内");
+        let installing = block
+            .find("btn_disabled(\"安装中\")")
+            .expect("最右按钮应改为安装中");
+        assert!(
+            progress < pause && pause < cancel && cancel < star && star < installing,
+            "暂停/取消须在收藏左边，安装中按钮保持在最右，不影响右侧布局"
+        );
+        assert!(
+            block.contains(".w(px(140.))"),
+            "进度区须留足宽度，阶段文字不能被截断"
+        );
+    }
+
+    #[test]
+    fn online_favorite_star_keeps_gap_from_install_button() {
+        let code = include_str!("online.rs");
+        let code = code.split("#[cfg(test)]").next().unwrap_or(code);
+        let star_at = code
+            .find(".child(outer_star)")
+            .expect("列表行应有收藏星标");
+        let after = &code[star_at..];
+        let install_at = after.find(".child(action)").expect("星标后应紧跟安装按钮");
+        let between = &after[..install_at];
+        assert!(
+            between.contains("div().w(px(8.))"),
+            "收藏星标与安装按钮之间须留间距，不能紧贴"
+        );
+    }
+
     #[test]
     fn online_toolbar_has_search_row_and_no_translate_button() {
         let code = include_str!("online.rs");

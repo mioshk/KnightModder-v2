@@ -20,6 +20,9 @@ use crate::backend::{config, fsutil, net, Msg};
 
 /// 多个 Mod 并发安装时，`.km-thunderstore.json` 的读-改-写必须串行。
 static RECORD_LOCK: Mutex<()> = Mutex::new(());
+/// 整次安装（下载 + 解压 + 写记录）串行：并发装同一个框架包会抢同一个 `.part`/目标文件，
+/// 并在 `load_installed` 快照里都判定框架缺失，导致重复解压把 BepInEx 根目录写坏。
+static INSTALL_LOCK: Mutex<()> = Mutex::new(());
 /// r2modman 的做法：整站包索引只在启动时预热一次，安装时依赖树全在本地算。
 static PACKAGE_INDEX: OnceLock<Mutex<Option<Arc<PackageIndex>>>> = OnceLock::new();
 
@@ -1398,6 +1401,41 @@ pub fn install_source(record: &InstalledRecord) -> crate::backend::mods::ModSour
     }
 }
 
+/// 配置文件会被游戏或配置管理器正常改写，不能当成「手动覆盖」的证据。
+fn is_user_editable_install_file(rel: &str) -> bool {
+    let normalized = rel.replace('\\', "/").to_ascii_lowercase();
+    normalized.starts_with("bepinex/config/")
+}
+
+/// 在线安装后文件被手动覆盖时，元数据虽在，也不能再算「一键安装」。
+/// 老记录没有文件哈希时保持原判定；框架包可能共享文件，不参与这个判定。
+pub fn effective_source(
+    game_root: &std::path::Path,
+    record: &InstalledRecord,
+) -> crate::backend::mods::ModSource {
+    use crate::backend::mods::ModSource;
+
+    if install_source(record) == ModSource::Manual || record.files.is_empty() || record.framework {
+        return install_source(record);
+    }
+    let intact = record.files.iter().all(|file| {
+        if file.sha256.trim().is_empty()
+            || is_user_editable_install_file(&file.rel)
+            || is_metadata_entry(std::path::Path::new(&file.rel))
+        {
+            return true;
+        }
+        file_sha256(&game_root.join(&file.rel))
+            .as_deref()
+            .is_some_and(|hash| hash.eq_ignore_ascii_case(&file.sha256))
+    });
+    if intact {
+        ModSource::OneClick
+    } else {
+        ModSource::Manual
+    }
+}
+
 /// 安装时间相同的包必须再按唯一键排序：记录底层是 HashMap，
 /// 只按 installed_at 排会把同日安装项的相对顺序交给随机哈希，刷新一次就乱一次。
 fn sort_installed_records(list: &mut [InstalledRecord]) {
@@ -1732,7 +1770,11 @@ fn save_installed(game_root: &Path, list: &[InstalledRecord]) -> Result<(), Stri
     }
     let map: HashMap<&str, &InstalledRecord> = list.iter().map(|r| (r.key.as_str(), r)).collect();
     let text = serde_json::to_string_pretty(&map).map_err(|e| format!("写入安装记录失败：{e}"))?;
-    std::fs::write(path, text).map_err(|e| format!("写入安装记录失败：{e}"))
+    // 先写临时文件再原子改名：强退/中断不会留下半截 JSON，
+    // 否则 read_records 解析失败会静默返回空表，把已安装记录全部丢掉。
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &text).map_err(|e| format!("写入安装记录失败：{e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("保存安装记录失败：{e}"))
 }
 
 /// Thunderstore 依赖串是 `Owner-Name-Version`，名字本身可能带 `-`，从右往左拆。
@@ -2519,6 +2561,9 @@ pub fn install_from_thunderstore<F>(
 where
     F: FnMut(Msg),
 {
+    // 整次安装串行：先拿快照再决定要不要装框架，若并发解压同一份 BepInExPack
+    // 会互相覆盖文件、抢同一个 .part，界面还会因反复触发 notify 卡死。
+    let _install_guard = INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if control.is_canceled() {
         return Err(net::CANCELLED.to_string());
     }
@@ -2698,6 +2743,124 @@ mod tests {
     }
 
     #[test]
+    fn overwritten_online_files_become_manual_source() {
+        use crate::backend::mods::ModSource;
+
+        let root = temp_root("silk-overwrite");
+        let rel = "BepInEx/plugins/Alpha/main.dll";
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"online").unwrap();
+        let record = InstalledRecord {
+            key: "team-alpha".into(),
+            name: "Alpha".into(),
+            namespace: "team".into(),
+            version: "1.0".into(),
+            files: vec![InstalledFile {
+                rel: rel.into(),
+                sha256: sha256_hex(b"online"),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(effective_source(&root, &record), ModSource::OneClick);
+        std::fs::write(&path, b"manual overwrite").unwrap();
+        assert_eq!(effective_source(&root, &record), ModSource::Manual);
+
+        let legacy = InstalledRecord {
+            files: Vec::new(),
+            ..record
+        };
+        assert_eq!(effective_source(&root, &legacy), ModSource::OneClick);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn config_file_changes_do_not_turn_online_install_manual() {
+        use crate::backend::mods::ModSource;
+
+        let root = temp_root("silk-config-change");
+        let config_rel = "BepInEx/config/Alpha.cfg";
+        let dll_rel = "BepInEx/plugins/Alpha/main.dll";
+        let config = root.join(config_rel);
+        let dll = root.join(dll_rel);
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(dll.parent().unwrap()).unwrap();
+        std::fs::write(&config, b"original config").unwrap();
+        std::fs::write(&dll, b"original dll").unwrap();
+
+        let record = InstalledRecord {
+            key: "team-alpha".into(),
+            name: "Alpha".into(),
+            namespace: "team".into(),
+            version: "1.0".into(),
+            files: vec![
+                InstalledFile {
+                    rel: config_rel.into(),
+                    sha256: sha256_hex(b"original config"),
+                },
+                InstalledFile {
+                    rel: dll_rel.into(),
+                    sha256: sha256_hex(b"original dll"),
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(effective_source(&root, &record), ModSource::OneClick);
+
+        // 游戏/配置管理器改写配置是正常行为，不能因此显示「手动安装」或常驻更新按钮。
+        std::fs::write(&config, b"rewritten by game").unwrap();
+        assert_eq!(effective_source(&root, &record), ModSource::OneClick);
+
+        // 真正的插件文件被改过，仍然要判定为手动覆盖。
+        std::fs::write(&dll, b"manual dll overwrite").unwrap();
+        assert_eq!(effective_source(&root, &record), ModSource::Manual);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn metadata_file_hash_mismatch_does_not_turn_online_install_manual() {
+        use crate::backend::mods::ModSource;
+
+        let root = temp_root("silk-readme-hash");
+        let readme_rel = "BepInEx/plugins/Alpha/README.md";
+        let dll_rel = "BepInEx/plugins/Alpha/main.dll";
+        let readme = root.join(readme_rel);
+        let dll = root.join(dll_rel);
+        std::fs::create_dir_all(readme.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(dll.parent().unwrap()).unwrap();
+        std::fs::write(&readme, b"final readme").unwrap();
+        std::fs::write(&dll, b"original dll").unwrap();
+
+        // 包里两个不同目录的 README 被平铺到同一路径时，记录会留下两个不同哈希。
+        let record = InstalledRecord {
+            key: "team-alpha".into(),
+            name: "Alpha".into(),
+            namespace: "team".into(),
+            version: "1.0".into(),
+            files: vec![
+                InstalledFile {
+                    rel: readme_rel.into(),
+                    sha256: sha256_hex(b"old readme"),
+                },
+                InstalledFile {
+                    rel: readme_rel.into(),
+                    sha256: sha256_hex(b"final readme"),
+                },
+                InstalledFile {
+                    rel: dll_rel.into(),
+                    sha256: sha256_hex(b"original dll"),
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(effective_source(&root, &record), ModSource::OneClick);
+
+        std::fs::write(&dll, b"manual dll overwrite").unwrap();
+        assert_eq!(effective_source(&root, &record), ModSource::Manual);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn install_source_matches_hollow_badge_semantics() {
         use crate::backend::mods::ModSource;
 
@@ -2722,6 +2885,32 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(install_source(&legacy_manual), ModSource::Manual);
+    }
+
+    #[test]
+    fn installs_are_serialized_and_metadata_writes_are_atomic() {
+        let src = include_str!("thunderstore.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            code.contains("static INSTALL_LOCK: Mutex<()> = Mutex::new(());"),
+            "应有整次安装的串行锁"
+        );
+        let start = code
+            .find("pub fn install_from_thunderstore")
+            .expect("应有在线安装入口");
+        let block = &code[start..start + 1600];
+        assert!(
+            block.contains("INSTALL_LOCK.lock()"),
+            "下载 + 解压 + 写记录必须整段串行，避免抢同一 .part 和重复装框架"
+        );
+        let save = code
+            .find("fn save_installed(")
+            .expect("应有安装记录落盘函数");
+        let save_block = &code[save..save + 900];
+        assert!(
+            save_block.contains("std::fs::rename(&tmp, &path)"),
+            "安装记录须先写临时文件再原子改名，避免半截 JSON 把已安装记录清空"
+        );
     }
 
     #[test]

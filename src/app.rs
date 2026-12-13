@@ -23,7 +23,6 @@ use crate::backend::{
 };
 use crate::backend::mods::ModNote;
 use crate::log_view::{LogLineData, LogView};
-use crate::pages::local_common;
 use crate::backend::net::DownloadControl;
 use crate::state::{
     AppState, DetailTarget, Dialog, DialogAction, DownloadTask, Game, LocalSort, LoginStatus,
@@ -35,7 +34,7 @@ use crate::text_field::TextField;
 use crate::theme::*;
 use crate::widgets::*;
 
-pub const APP_VERSION: &str = "2.1.6";
+pub const APP_VERSION: &str = "2.1.7";
 
 /// 暂时隐藏所有夸克登录入口；以后需要恢复时改成 `true` 即可，登录实现保持原样。
 const QUARK_LOGIN_UI_ENABLED: bool = false;
@@ -494,21 +493,6 @@ impl AppRoot {
             })
             .detach();
 
-        // 有缓存目录时不会自动走 fetch_online，但排序仍要按上游提交时间，
-        // 所以启动时也后台刷新一次活动表，不等用户手动点「刷新数据」。
-        let cached_mods = self.state.online.mods.clone();
-        let activity_task = cx
-            .background_executor()
-            .spawn(async move { net::refresh_upstream_activity(&cached_mods) });
-        cx.spawn(async move |this, cx| {
-            let _ = activity_task.await;
-            let _ = this.update(cx, |this, cx| {
-                this.state.online_activity = net::load_mod_activity();
-                cx.notify();
-            });
-        })
-        .detach();
-
         // 和 r2modman 一样在后台预热整站包索引；安装时就不用逐个依赖联网查详情。
         cx.background_executor()
             .spawn(async {
@@ -771,8 +755,12 @@ impl AppRoot {
         };
 
         match result {
-            Ok(msg) => self.state.log_success(msg),
-            Err(e) => self.state.show_error("无法启动游戏", e),
+            Ok(msg) => {
+                self.state.log_success(msg);
+            }
+            Err(e) => {
+                self.state.show_error("无法启动游戏", e);
+            }
         }
         cx.notify();
     }
@@ -1342,20 +1330,15 @@ impl AppRoot {
         self.state.online.error.clear();
         cx.notify();
 
+        // 磁盘缓存缺失时也要用当前列表刷新排序时间，不能因为读不到 XML 就跳过。
         let task = cx
             .background_executor()
             .spawn(async move {
-                let result = if force {
+                if force {
                     net::fetch_modlinks_forced()
                 } else {
                     net::fetch_modlinks_if_changed()
-                };
-                let mods = match &result {
-                    Ok(net::ModlinksFetch::Updated { mods, .. }) => mods.clone(),
-                    _ => net::load_cached_modlinks().unwrap_or_default(),
-                };
-                net::refresh_upstream_activity(&mods);
-                result
+                }
             });
 
         cx.spawn(async move |this, cx| {
@@ -1365,9 +1348,6 @@ impl AppRoot {
                 match result {
                     Ok(net::ModlinksFetch::Updated { xml, translations, host, mods }) => {
                         net::save_cached_modlinks(&xml, Some(&translations));
-                        // 刚写下的「首次出现 / 版本变化」时间要立刻参与排序，
-                        // 否则新增或刚更新的 Mod 要等下次启动才会排到前面。
-                        this.state.online_activity = net::load_mod_activity();
                         this.state.log_success(format!(
                             "已从 {host} 获取 {} 个 Mod",
                             mods.len()
@@ -2062,9 +2042,37 @@ impl AppRoot {
         });
         worker.detach();
 
+        let watch_key = key.clone();
+        let mut closed = false;
         cx.spawn(async move |this, cx| loop {
-            let events: Vec<SilkEvent> = rx.try_iter().collect();
+            // 手动排空：try_iter() 会吞掉 Disconnected，后台 panic 时循环永远不退出。
+            let mut events = Vec::new();
+            loop {
+                match rx.try_recv() {
+                    Ok(event) => events.push(event),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        closed = true;
+                        break;
+                    }
+                }
+            }
             let finished = events.iter().any(|e| matches!(e, SilkEvent::Done(_, _)));
+            if closed && !finished {
+                // 后台安装线程异常退出时不会发 Done，补一条失败事件清掉任务，避免按钮永久卡住。
+                events.push(SilkEvent::Done(
+                    watch_key.clone(),
+                    Err("安装线程异常退出，请重试".to_string()),
+                ));
+            }
+            if events.is_empty() {
+                // 没有事件就不 notify：原来每 150ms 无条件重绘，多任务并发时叠加剧烈。
+                if closed {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_millis(150)).await;
+                continue;
+            }
             let applied = this.update(cx, |this, cx| {
                 for event in events {
                     match event {
@@ -2103,8 +2111,9 @@ impl AppRoot {
                             }
                             match result {
                                 Ok(record) => {
-                                    this.state.silk.installed =
-                                        thunderstore::load_installed(&this.state.silksong_game_path);
+                                    this.state.set_silk_installed(
+                                        thunderstore::load_installed(&this.state.silksong_game_path),
+                                    );
                                     this.state.log_success(format!(
                                         "已安装 Thunderstore 包：{} v{}",
                                         record.name, record.version
@@ -2120,7 +2129,7 @@ impl AppRoot {
                 }
                 cx.notify();
             });
-            if applied.is_err() || finished {
+            if applied.is_err() || finished || closed {
                 break;
             }
             cx.background_executor().timer(Duration::from_millis(150)).await;
@@ -2154,7 +2163,8 @@ impl AppRoot {
     pub fn uninstall_silk(&mut self, key: String, cx: &mut Context<Self>) {
         match thunderstore::uninstall(&self.state.silksong_game_path, &key) {
             Ok(()) => {
-                self.state.silk.installed = thunderstore::load_installed(&self.state.silksong_game_path);
+                self.state
+                    .set_silk_installed(thunderstore::load_installed(&self.state.silksong_game_path));
                 self.state.log_success("已卸载 Thunderstore 包");
             }
             Err(e) => self.state.show_error("卸载失败", e),
@@ -2190,6 +2200,28 @@ impl AppRoot {
         let Some(target) = self.state.selected_online().cloned() else {
             return;
         };
+        self.start_online_install(target, cx);
+    }
+
+    /// 本地模组页的「更新」：按名字找到在线包并直接安装，不切页面，
+    /// 也不依赖在线列表当前的搜索/筛选下标。
+    pub fn install_online_named(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
+        let key = crate::state::name_key(name);
+        let Some(target) = self
+            .state
+            .online
+            .mods
+            .iter()
+            .find(|m| crate::state::name_key(&m.name) == key)
+            .cloned()
+        else {
+            return false;
+        };
+        self.start_online_install(target, cx);
+        true
+    }
+
+    fn start_online_install(&mut self, target: net::OnlineMod, cx: &mut Context<Self>) {
         if self.state.online.tasks.contains_key(&target.name) {
             self.state.log_warning("这个 Mod 已经在下载队列里了");
             cx.notify();
@@ -3363,17 +3395,7 @@ impl AppRoot {
                                     .id("btn-copy-log")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(log_text.clone()));
-                                        this.state.toast = Some("日志已一键复制".to_string());
-                                        cx.notify();
-                                        cx.spawn(async move |this, cx| {
-                                            cx.background_executor().timer(Duration::from_secs(2)).await;
-                                            this.update(cx, |this, cx| {
-                                                this.state.toast = None;
-                                                cx.notify();
-                                            })
-                                            .ok();
-                                        })
-                                        .detach();
+                                        this.show_toast("日志已一键复制", cx);
                                     })),
                             ),
                     )
@@ -3804,33 +3826,48 @@ impl AppRoot {
             .bg(rgb(BG_SOFT))
             .border_b_1()
             .border_color(rgb(BORDER))
-            .child(icon(icon_name, 17., ACCENT))
+            // 左区可收缩裁剪：抽屉展开变窄时优先裁掉副标题/贴士，
+            // 不把右侧操作按钮挤出可视范围（否则「赞赏支持」会被详情抽屉盖住）。
             .child(
-                div()
-                    .text_size(px(FS_LG))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(TEXT))
-                    .child(page.title()),
+                row()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .gap(px(10.))
+                    .overflow_hidden()
+                    .child(icon(icon_name, 17., ACCENT))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(FS_LG))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT))
+                            .child(page.title()),
+                    )
+                    // 在线模组页不再显示标题旁的小字；本地页的右键贴士已移到选中后的底栏。
+                    .when(page != Page::Online, |d| {
+                        if page == Page::Local {
+                            d
+                        } else {
+                            d.child(div().w(px(1.)).h(px(15.)).flex_shrink_0().bg(rgb(BORDER)))
+                                .child(faint(if self.state.is_silksong() {
+                                    match page {
+                                        Page::Home => "游戏路径与 BepInEx",
+                                        Page::Local => unreachable!(),
+                                        Page::Online => "从 Thunderstore 挑选 BepInEx Mod",
+                                    }
+                                } else {
+                                    page.subtitle()
+                                }))
+                        }
+                    }),
             )
-            .child(div().w(px(1.)).h(px(15.)).bg(rgb(BORDER)))
-            .child(if page == Page::Local {
-                // 两个游戏的本地模组页共用醒目贴士，替换原本模糊的标题小字。
-                local_common::right_click_hint().into_any_element()
-            } else {
-                faint(if self.state.is_silksong() {
-                    match page {
-                        Page::Home => "游戏路径与 BepInEx",
-                        Page::Local => unreachable!(),
-                        Page::Online => "从 Thunderstore 挑选 BepInEx Mod",
-                    }
-                } else {
-                    page.subtitle()
-                })
-                .into_any_element()
-            })
-            .child(div().flex_1())
+            // 右区固定不收缩：窄宽度下「使用教程…关于/赞赏支持/账号」仍完整可见。
             .child(
-                btn_icon("使用教程", "book", Btn::Ghost)
+                row()
+                    .flex_shrink_0()
+                    .gap(px(10.))
+                    .child(
+                        btn_icon("使用教程", "book", Btn::Ghost)
                     .id("btn-guide")
                     .on_click(cx.listener(|this, _, _, cx| {
                         let key = if this.state.is_silksong() {
@@ -3905,6 +3942,7 @@ impl AppRoot {
             } else {
                 div().id("hdr-account-hidden")
             })
+                )
     }
 
     /// 登录弹窗：步骤说明 + Cookie 输入 + 验证状态。
@@ -4747,6 +4785,23 @@ impl AppRoot {
             .child(content)
     }
 
+    /// 显示一条 2 秒后自动消失的轻量提示（日志坞右侧）。
+    fn show_toast(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.state.toast = Some(message.into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(2))
+                .await;
+            this.update(cx, |this, cx| {
+                this.state.toast = None;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn save_note_editor(&mut self, cx: &mut Context<Self>) {
         let Some(editor) = self.state.note_editor.clone() else {
             return;
@@ -4756,7 +4811,7 @@ impl AppRoot {
         match mods::write_note_data(&editor.game_path, &editor.name, &note) {
             Ok(()) => {
                 self.state.log_success(format!("已保存笔记：{}", editor.name));
-                self.state.toast = Some("笔记已保存".to_string());
+                self.show_toast("笔记已保存", cx);
                 self.state.note_editor = None;
                 self.note_loaded_key = None;
                 self.note_text_field = None;
@@ -6571,22 +6626,6 @@ mod tests {
     }
 
     #[test]
-    fn fetch_online_refreshes_recent_activity() {
-        let src = include_str!("app.rs");
-        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
-        let start = src
-            .find("pub fn fetch_online(")
-            .expect("应有在线目录拉取");
-        let end = start + src[start..]
-            .find("pub fn prefetch_online_sizes(")
-            .expect("应能定位到后续函数");
-        let block = &src[start..end];
-        assert!(block.contains("net::save_cached_modlinks(&xml, Some(&translations));"));
-        assert!(block.contains("net::refresh_upstream_activity(&mods)"));
-        assert!(block.contains("this.state.online_activity = net::load_mod_activity();"));
-    }
-
-    #[test]
     fn online_catalog_checks_on_every_boot_and_manual_refresh_forces_fetch() {
         let src = include_str!("app.rs");
         let code = src.split("#[cfg(test)]").next().unwrap_or(src);
@@ -6621,19 +6660,6 @@ mod tests {
             page.contains("this.refresh_online(cx);"),
             "刷新数据按钮必须走强制拉取，不能被旧 ETag 的 304 挡住"
         );
-    }
-
-    #[test]
-    fn boot_refreshes_upstream_activity_from_cache() {
-        let src = include_str!("app.rs");
-        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
-        let start = src.find("pub fn boot(").expect("应有启动流程");
-        let end = start + src[start..]
-            .find("pub fn switch_game(")
-            .expect("应能定位到后续函数");
-        let block = &src[start..end];
-        assert!(block.contains("net::refresh_upstream_activity(&cached_mods)"));
-        assert!(block.contains("this.state.online_activity = net::load_mod_activity()"));
     }
 
     #[test]
@@ -6696,8 +6722,118 @@ mod tests {
     }
 
     #[test]
-    fn app_version_is_2_1_6() {
-        assert_eq!(APP_VERSION, "2.1.6");
+    fn app_version_is_2_1_7() {
+        assert_eq!(APP_VERSION, "2.1.7");
+    }
+
+    #[test]
+    fn both_games_share_the_same_install_progress_ui() {
+        let online = include_str!("pages/online.rs");
+        let silk = include_str!("pages/silksong.rs");
+        let online = online.split("#[cfg(test)]").next().unwrap_or(online);
+        let silk = silk.split("#[cfg(test)]").next().unwrap_or(silk);
+        // 两个在线页的行内与详情进度都必须走同一套共用组件，保证文字完整、表现一致。
+        assert!(online.matches("task_progress(").count() >= 2,
+            "空洞骑士行内与详情进度须用共用组件");
+        assert!(silk.matches("task_progress(").count() >= 2,
+            "丝之歌行内与详情进度须用共用组件");
+        assert!(!online.contains("w(px(168.))") && !silk.contains("w(px(168.))"),
+            "不得再回退到挤掉文字的 168px 固定进度区");
+        // 命中下载缓存时也要推满进度，否则更新时看不到进度条。
+        let inst = include_str!("backend/online_install.rs");
+        let inst = inst.split("#[cfg(test)]").next().unwrap_or(inst);
+        let hit = inst.find("命中本地下载缓存").expect("应有缓存命中分支");
+        let after = &inst[hit..hit + 400];
+        assert!(after.contains("progress(len, len)"),
+            "命中缓存须报满进度，让更新/重装也显示进度条");
+    }
+
+    #[test]
+    fn local_update_button_stays_on_local_page() {
+        let src = include_str!("pages/local.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = code
+            .find("let trailing = if let Some(task) = self.state.online_task_for(&name)")
+            .expect("本地行应有更新/进度分支");
+        let end = code[start..]
+            .find("row_elements.push(")
+            .map(|offset| start + offset)
+            .unwrap_or(code.len());
+        let block = &code[start..end];
+        assert!(
+            block.contains("install_online_named"),
+            "本地更新须按名字直接安装"
+        );
+        assert!(
+            !block.contains("Page::Online") && !block.contains("this.state.page ="),
+            "本地更新不能再切到在线模组页"
+        );
+
+        let app = include_str!("app.rs");
+        let code = app.split("#[cfg(test)]").next().unwrap_or(app);
+        let named_start = code
+            .find("pub fn install_online_named(")
+            .expect("应有按名字安装入口");
+        let named_end = code[named_start..]
+            .find("fn start_online_install(")
+            .map(|offset| named_start + offset)
+            .unwrap_or(code.len());
+        let named = &code[named_start..named_end];
+        assert!(
+            !named.contains("state.page"),
+            "按名字安装不能改动当前页面"
+        );
+    }
+
+    #[test]
+    fn local_rows_show_progress_while_update_is_downloading() {
+        let hk = include_str!("pages/local.rs");
+        let hk = hk.split("#[cfg(test)]").next().unwrap_or(hk);
+        assert!(hk.contains("state.online_task_for"), "本地行须按归一化名字查下载任务");
+        assert!(hk.contains("task_progress(task)"), "本地行须显示下载进度");
+
+        let silk = include_str!("pages/silksong.rs");
+        let silk = silk.split("#[cfg(test)]").next().unwrap_or(silk);
+        let start = silk
+            .find("let trailing = if let Some(task) = self.state.silk.tasks.get(&key)")
+            .expect("丝之歌本地行应按 key 查下载任务");
+        let block = &silk[start..start + 600];
+        assert!(block.contains("task_progress(task)"), "丝之歌本地行须显示下载进度");
+    }
+
+    #[test]
+    fn toast_auto_dismisses_and_header_survives_drawer() {
+        let src = include_str!("app.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        // toast 必须有统一入口，设置后 2 秒自动清空；笔记保存走该入口而非直接常驻赋值。
+        let toast_start = code.find("fn show_toast(").expect("应有统一 toast 入口");
+        let toast_end = toast_start + code[toast_start..]
+            .find("fn save_note_editor(")
+            .expect("应能定位后续函数");
+        let toast_fn = &code[toast_start..toast_end];
+        assert!(toast_fn.contains("Duration::from_secs(2)"), "toast 应在 2 秒后消失");
+        assert!(toast_fn.contains("this.state.toast = None"), "到时须清空 toast");
+        let save_start = code.find("fn save_note_editor(").unwrap();
+        let save_end = save_start + code[save_start..].find("/// ").unwrap_or(2000);
+        let save_fn = &code[save_start..save_end];
+        assert!(save_fn.contains("self.show_toast(\"笔记已保存\", cx)"),
+            "笔记保存提示须走自动消失入口，不能常驻");
+        assert!(!save_fn.contains("self.state.toast = Some"),
+            "笔记保存不得再直接常驻赋值 toast");
+
+        // header 分左右两区：左侧可裁剪、右侧操作区固定不收缩，保证抽屉展开时「赞赏支持」不被盖。
+        let header_start = code.find("fn header(").expect("应有共用标题栏");
+        let header_end = header_start + code[header_start..]
+            .find("/// 登录弹窗")
+            .expect("应能定位标题栏结尾");
+        let header = &code[header_start..header_end];
+        assert!(header.contains(".flex_shrink_0()") && header.contains(".min_w(px(0.))")
+            && header.contains(".overflow_hidden()"),
+            "header 左区须可收缩裁剪，避免撑破到抽屉区域");
+        assert!(header.contains("page != Page::Online"),
+            "在线模组页须隐藏标题旁的小字");
+        assert!(header.contains("btn_icon(\"赞赏支持\", \"coin\""),
+            "赞赏支持按钮须仍在 header 右区");
     }
 
     #[test]
@@ -6729,6 +6865,32 @@ mod tests {
             block.contains("let Some(item) = item else { return };")
                 && block.contains("install_from_thunderstore("),
             "安装应直接交给后端解析包索引/详情缓存"
+        );
+    }
+
+    #[test]
+    fn silk_install_loop_exits_on_worker_disconnect_without_empty_notifies() {
+        let src = include_str!("app.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = code
+            .find("let watch_key = key.clone();")
+            .expect("应有丝之歌安装事件循环的看门狗 key");
+        let end = code
+            .find("pub fn toggle_silk_pause(")
+            .expect("应能定位安装入口末尾");
+        let block = &code[start..end];
+        assert!(
+            block.contains("mpsc::TryRecvError::Disconnected")
+                && block.contains("events.push(SilkEvent::Done("),
+            "后台线程 panic / 通道断开时必须补 Done 并退出，不能让任务永久卡住"
+        );
+        assert!(
+            !block.contains("rx.try_iter()"),
+            "try_iter() 会吞掉 Disconnected，禁止再用"
+        );
+        assert!(
+            block.contains("if events.is_empty()"),
+            "没有事件时不得 notify，避免多任务并发时每 150ms 叠加整页重绘"
         );
     }
 
@@ -7004,17 +7166,17 @@ mod tests {
     fn startup_update_payload_opens_dialog_only_for_newer_version() {
         use crate::backend::net::UpdateInfo;
 
-        let current = "2.1.6";
+        let current = APP_VERSION;
         let fake = UpdateInfo {
-            version: "2.1.7".into(),
+            version: "2.1.8".into(),
             changelog: "修好了下载，界面也更好用了。".into(),
             link: "https://example.com/KnightModder.exe".into(),
             release_page: String::new(),
         };
         let (body, url) = AppRoot::startup_update_payload(&fake, current)
             .expect("发现新版本时应生成弹窗内容");
+        assert!(body.contains("v2.1.8"));
         assert!(body.contains("v2.1.7"));
-        assert!(body.contains("v2.1.6"));
         assert!(body.contains("修好了下载"));
         assert!(url.as_ref().unwrap().contains("example.com"));
 
@@ -7023,13 +7185,13 @@ mod tests {
         state.show_update_available(body, url);
         let dialog = state.dialog.as_ref().expect("新版本应自动弹出更新窗口");
         assert_eq!(dialog.title, "发现新版本");
-        assert!(dialog.body.contains("v2.1.6"));
+        assert!(dialog.body.contains("v2.1.7"));
         assert!(matches!(
             dialog.action,
             crate::state::DialogAction::ShowQr(_)
         ));
 
-        for older in [current, "2.1.4"] {
+        for older in [current, "2.1.5"] {
             let stale = UpdateInfo {
                 version: older.into(),
                 changelog: "旧版本不应该弹窗。".into(),

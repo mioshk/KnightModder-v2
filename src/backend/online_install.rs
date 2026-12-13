@@ -137,6 +137,10 @@ pub fn install(
         let package = match find_cached(task)? {
             Some(path) => {
                 report(Msg::success(format!("命中本地下载缓存：{}", file_name(&path))));
+                // 命中缓存也要推一次进度到 100%，否则更新/重装时进度条一直停在 0%，
+                // 和丝之歌「命中缓存即报满进度」的行为保持一致。
+                let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                progress(len, len);
                 path
             }
             None => download_package(task, &mut *report, &mut *progress, control)?,

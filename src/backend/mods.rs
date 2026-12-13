@@ -61,7 +61,7 @@ pub fn scan(game_path: &str) -> Vec<LocalMod> {
     let versions = read_metadata(root);
     for entry in &mut mods {
         entry.version = lookup_version(&versions, &entry.name);
-        entry.source = lookup_source(&versions, &entry.name);
+        entry.source = lookup_source(root, &versions, &entry.name);
     }
 
     mods.sort_by(|a, b| {
@@ -138,14 +138,98 @@ fn lookup_version(metadata: &serde_json::Map<String, Value>, name: &str) -> Stri
         .unwrap_or_default()
 }
 
-fn lookup_source(metadata: &serde_json::Map<String, Value>, name: &str) -> ModSource {
+fn lookup_source(
+    root: &Path,
+    metadata: &serde_json::Map<String, Value>,
+    name: &str,
+) -> ModSource {
     let key = normalize_key(name);
-    if metadata.contains_key(name)
-        || metadata.keys().any(|existing| normalize_key(existing) == key)
-    {
-        ModSource::OneClick
-    } else {
-        ModSource::Manual
+    let Some((_, entry)) = metadata
+        .iter()
+        .find(|(existing, _)| normalize_key(existing) == key)
+    else {
+        return ModSource::Manual;
+    };
+    // 新安装会登记文件清单。文件被手动覆盖/删除后，虽然元数据还在，
+    // 也不能再当作一键安装，否则用户拿不到更新按钮。老元数据没有清单，保持原行为。
+    if let Some(files) = entry.get("files").and_then(Value::as_array) {
+        if !files.is_empty() {
+            if let Some(path) = mod_path(&root.to_string_lossy(), name) {
+                if !manifest_matches(&path, files) {
+                    return ModSource::Manual;
+                }
+            }
+        }
+    }
+    ModSource::OneClick
+}
+
+fn manifest_matches(base: &Path, files: &[Value]) -> bool {
+    for file in files {
+        let Some(rel) = file.get("rel").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(expected) = file.get("sha256").and_then(Value::as_str) else {
+            continue;
+        };
+        let path = base.join(rel);
+        let Ok(bytes) = std::fs::read(&path) else {
+            return false;
+        };
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        let actual = format!("{:x}", hasher.finalize());
+        if !actual.eq_ignore_ascii_case(expected) {
+            return false;
+        }
+    }
+    true
+}
+
+fn installed_manifest(root: &Path, name: &str) -> Vec<Value> {
+    let Some(base) = mod_path(&root.to_string_lossy(), name) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    collect_manifest(&base, &base, &mut files);
+    files.sort_by(|a, b| {
+        a.get("rel")
+            .and_then(Value::as_str)
+            .cmp(&b.get("rel").and_then(Value::as_str))
+    });
+    files
+}
+
+fn collect_manifest(base: &Path, dir: &Path, out: &mut Vec<Value>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_manifest(base, &path, out);
+        } else if path.is_file()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+        {
+            // 只记 dll：游戏运行后改配置/日志不应把一键安装误判为手动覆盖。
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let mut hasher = Sha256::new();
+            hasher.update(&bytes);
+            let rel = path
+                .strip_prefix(base)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push(serde_json::json!({
+                "rel": rel,
+                "sha256": format!("{:x}", hasher.finalize()),
+            }));
+        }
     }
 }
 
@@ -602,8 +686,25 @@ pub fn record_install(
             "version": version,
             "install_time": crate::backend::now_hms(),
             "repository": repository,
+            "files": installed_manifest(root, name),
         }),
     );
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&Value::Object(map)) {
+        let _ = std::fs::write(&file, text);
+    }
+}
+
+/// 手动安装同名 Mod 时清掉旧的一键安装记录，避免继续显示「一键安装」。
+pub fn forget_install(game_path: &str, name: &str) {
+    let _guard = RECORD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Path::new(game_path);
+    let file = metadata_file(root);
+    let mut map = read_metadata(root);
+    let key = normalize_key(name);
+    map.retain(|existing, _| normalize_key(existing) != key);
     if let Some(dir) = file.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -658,6 +759,8 @@ pub fn install_files(
         match result {
             Ok(()) => {
                 installed += 1;
+                // 本地导入覆盖了同名在线安装时，旧的「一键安装」元数据不再成立。
+                forget_install(game_path, &stem);
                 report(Msg::success(format!("已安装 {stem}")));
             }
             Err(e) => report(Msg::error(format!("{stem} 安装失败：{e}"))),
@@ -913,6 +1016,62 @@ mod tests {
         assert_eq!(online.version, "2.0.0");
         let manual = list.iter().find(|mod_| mod_.name == "Manual").unwrap();
         assert_eq!(manual.source, ModSource::Manual);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn overwritten_online_mod_becomes_manual_source() {
+        let root = temp_root("overwrite-source");
+        let dir = mods_dir(&root).join("Alpha");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.dll"), b"original").unwrap();
+        record_install(root.to_str().unwrap(), "Alpha", "1.0", "ZIP", "repo");
+
+        let source = |name: &str| {
+            scan(root.to_str().unwrap())
+                .into_iter()
+                .find(|mod_| mod_.name == name)
+                .map(|mod_| mod_.source)
+        };
+        assert_eq!(source("Alpha"), Some(ModSource::OneClick));
+
+        std::fs::write(dir.join("main.dll"), b"manual overwrite").unwrap();
+        assert_eq!(source("Alpha"), Some(ModSource::Manual));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_metadata_without_file_manifest_stays_one_click() {
+        let root = temp_root("legacy-source");
+        let dir = mods_dir(&root).join("Beta");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.dll"), b"dll").unwrap();
+        std::fs::write(
+            metadata_file(&root),
+            r#"{"Beta":{"version":"1.0","package_sha256":"ABC"}}"#,
+        )
+        .unwrap();
+        let found = scan(root.to_str().unwrap())
+            .into_iter()
+            .find(|mod_| mod_.name == "Beta")
+            .unwrap();
+        assert_eq!(found.source, ModSource::OneClick);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manual_install_clears_stale_online_metadata() {
+        let root = temp_root("manual-clears");
+        let dir = mods_dir(&root).join("Gamma");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Gamma.dll"), b"online").unwrap();
+        record_install(root.to_str().unwrap(), "Gamma", "1.0", "ZIP", "repo");
+        let source = root.join("Gamma.dll");
+        std::fs::write(&source, b"manual").unwrap();
+
+        install_files(root.to_str().unwrap(), &[source], &mut |_| {}).unwrap();
+        let text = std::fs::read_to_string(metadata_file(&root)).unwrap_or_default();
+        assert!(!text.contains("Gamma"), "手动安装后旧的一键安装记录应清除");
         let _ = std::fs::remove_dir_all(&root);
     }
 

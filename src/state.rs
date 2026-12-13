@@ -29,13 +29,21 @@ impl DownloadTask {
         }
     }
 
-    pub fn status_text(&self) -> String {
+    /// 只给阶段文字，不带百分比；行内进度组件自己显示百分比，避免重复。
+    pub fn stage_text(&self) -> String {
         if self.paused {
             "已暂停".to_string()
-        } else if self.stage == "下载中" && self.total > 0 {
-            format!("{} · {}%", self.stage, self.percent())
         } else {
             self.stage.clone()
+        }
+    }
+
+    /// 汇总条等没有独立百分比文字的地方才用这个带百分比的版本。
+    pub fn status_text(&self) -> String {
+        if !self.paused && self.stage == "下载中" && self.total > 0 {
+            format!("{} · {}%", self.stage, self.percent())
+        } else {
+            self.stage_text()
         }
     }
 }
@@ -226,21 +234,17 @@ impl DetailTarget {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum OnlineSort {
     Name,
-    Recent,
 }
 
 impl OnlineSort {
-    pub const ALL: [(Self, &'static str); 2] = [
-        (Self::Recent, "最新更新"),
-        (Self::Name, "按字母顺序"),
-    ];
+    pub const ALL: [(Self, &'static str); 1] = [(Self::Name, "按字母顺序")];
 
     pub fn label(self) -> &'static str {
         Self::ALL
             .iter()
             .find(|(value, _)| *value == self)
             .map(|(_, label)| *label)
-            .unwrap_or("最新更新")
+            .unwrap_or("按字母顺序")
     }
 }
 
@@ -341,6 +345,9 @@ pub enum SilkTranslateField {
 pub struct SilkState {
     pub mods: Vec<thunderstore::ThunderMod>,
     pub installed: Vec<thunderstore::InstalledRecord>,
+    /// 安装来源缓存：小写 record key -> 是否为手动安装。
+    /// `effective_source` 要读文件算 SHA256，绝不能放进每帧渲染；只在 installed 刷新时重建一次。
+    pub source_manual: HashSet<String>,
     pub total: usize,
     pub query: String,
     /// 服务端排序与筛选条件，搜索走 Thunderstore `q` 参数而不是本地过滤。
@@ -732,7 +739,6 @@ pub struct AppState {
     pub account_open: bool,
     /// 下拉菜单在窗口中的落点（点击触发按钮时记录）
     pub dropdown_origin: Option<gpui::Point<gpui::Pixels>>,
-    pub online_activity: std::collections::HashMap<String, net::ModActivity>,
     pub online: OnlineState,
     pub silk: SilkState,
     pub settings: SettingsState,
@@ -859,7 +865,6 @@ impl AppState {
             silk_filter_open: false,
             account_open: false,
             dropdown_origin: None,
-            online_activity: net::load_mod_activity(),
             online: {
                 let mut online = OnlineState::default();
                 if let Some(mods) = net::load_cached_modlinks() {
@@ -906,6 +911,8 @@ impl AppState {
             local_anchor: None,
             local_dragging: false,
         };
+        // 启动时就把安装来源算好，避免首次渲染走无哈希兜底口径。
+        state.rebuild_silk_sources();
 
         // 开发期预览开关：KM_UI_PREVIEW=home|local|online|silk
         if let Ok(page) = std::env::var("KM_UI_PREVIEW") {
@@ -980,7 +987,14 @@ impl AppState {
     }
 
     pub fn refresh_silk_installed(&mut self) {
-        self.silk.installed = thunderstore::load_installed(&self.silksong_game_path);
+        self.set_silk_installed(thunderstore::load_installed(&self.silksong_game_path));
+    }
+
+    /// 统一入口：替换已安装快照并同步重建来源缓存。
+    /// 哈希只在快照变化时算一次，渲染路径只读缓存，避免每帧重复读盘。
+    pub fn set_silk_installed(&mut self, installed: Vec<thunderstore::InstalledRecord>) {
+        self.silk.installed = installed;
+        self.rebuild_silk_sources();
         if self
             .silk
             .installed_selected
@@ -1333,45 +1347,22 @@ impl AppState {
         if self.favorites_only {
             result.retain(|m| self.is_favorite(&Self::hk_favorite_key(&m.name)));
         }
-        match self.online_sort {
-            OnlineSort::Name => result
-                .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
-            OnlineSort::Recent => result.sort_by(|a, b| {
-                let ta = self
-                    .online_activity
-                    .get(&a.name)
-                    .map(|v| v.latest())
-                    .unwrap_or(0);
-                let tb = self
-                    .online_activity
-                    .get(&b.name)
-                    .map(|v| v.latest())
-                    .unwrap_or(0);
-                tb.cmp(&ta)
-                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            }),
-        }
+        result.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         result
     }
 
     /// 空洞骑士在线项的安装状态：有更新优先算作“待更新”，与列表按钮口径一致。
-    /// 这里只用版本号，不读 metadata 文件，避免给每项反复做磁盘 IO。
+    /// 只读已扫描的本地 Mod，不读 metadata 文件，避免给每项反复做磁盘 IO。
     fn hollow_install_status(&self, name: &str) -> OnlineInstallFilter {
-        let key = name_key(name);
-        let Some(local) = self
-            .local_mods
-            .iter()
-            .find(|m| name_key(&m.name) == key)
-            .map(|m| m.version.clone())
-        else {
+        let Some(local) = self.local_mod(name) else {
             return OnlineInstallFilter::NotInstalled;
         };
         let outdated = self
             .online
             .mods
             .iter()
-            .find(|m| name_key(&m.name) == key)
-            .and_then(|m| update_version_for(&local, "", &m.version, ""));
+            .find(|m| name_key(&m.name) == name_key(name))
+            .and_then(|m| hollow_update_for(local, &m.version));
         if outdated.is_some() {
             OnlineInstallFilter::Outdated
         } else {
@@ -1404,13 +1395,27 @@ impl AppState {
             .copied()
     }
 
-    /// 本地已装的同名 Mod（忽略大小写/空格/连字符），给「已安装 / 重新安装」用。
-    pub fn installed_version(&self, name: &str) -> Option<String> {
+    fn local_mod(&self, name: &str) -> Option<&mods::LocalMod> {
         let key = name_key(name);
         self.local_mods
             .iter()
             .find(|m| name_key(&m.name) == key)
-            .map(|m| m.version.clone())
+    }
+
+    /// 下载任务用在线 Mod 名做 key；本地目录名可能只是大小写/空格不同，
+    /// 本地行要显示进度时必须按同样的归一化规则查。
+    pub fn online_task_for(&self, name: &str) -> Option<&DownloadTask> {
+        let key = name_key(name);
+        self.online
+            .tasks
+            .iter()
+            .find(|(task_name, _)| name_key(task_name) == key)
+            .map(|(_, task)| task)
+    }
+
+    /// 本地已装的同名 Mod（忽略大小写/空格/连字符），给「已安装 / 重新安装」用。
+    pub fn installed_version(&self, name: &str) -> Option<String> {
+        self.local_mod(name).map(|m| m.version.clone())
     }
 
     /// 丝之歌在线页的“已安装”判定：安装记录 key 就是 `namespace-name`。
@@ -1425,63 +1430,85 @@ impl AppState {
     }
 
     /// 丝之歌 Thunderstore 包是否有新版本；返回在线的新版本号。
-    /// 列表接口带版本，详情加载后也兼容；本地手动安装的 `local-` 包不在在线目录里，返回 None。
+    /// 一键安装按版本号比较；手动安装的记录按名字匹配到在线包就无条件给更新按钮。
     pub fn silk_update_for(&self, key: &str) -> Option<String> {
         let target = key.trim().to_ascii_lowercase();
         if target.is_empty() {
             return None;
         }
-        let local = self
-            .silk
-            .installed
-            .iter()
-            .find(|record| record.key.trim().eq_ignore_ascii_case(&target))
-            .map(|record| record.version.clone())?;
         let online = self
             .silk
             .mods
             .iter()
             .find(|m| m.key().eq_ignore_ascii_case(&target))
-            .map(|m| m.version.clone())
             .or_else(|| {
                 self.silk
                     .detail
                     .as_ref()
                     .filter(|m| m.key().eq_ignore_ascii_case(&target))
-                    .map(|m| m.version.clone())
             })?;
-        update_version_for(&local, "", &online, "")
+        if let Some(record) = self
+            .silk
+            .installed
+            .iter()
+            .find(|record| record.key.trim().eq_ignore_ascii_case(&target))
+        {
+            if self.silk_record_is_manual(record) {
+                return Some(online.version.clone());
+            }
+            return update_version_for(&record.version, "", &online.version, "");
+        }
+        if self.silk_manual_record(&self.silk.installed, online).is_some() {
+            return Some(online.version.clone());
+        }
+        None
     }
 
     /// 丝之歌在线项的安装状态，口径与列表上的“更新 / 已安装 / 安装”按钮一致。
     fn silk_install_status(&self, key: &str) -> OnlineInstallFilter {
         let target = key.trim().to_ascii_lowercase();
-        let Some(local) = self
-            .silk
-            .installed
-            .iter()
-            .find(|record| record.key.trim().eq_ignore_ascii_case(&target))
-            .map(|record| record.version.clone())
-        else {
-            return OnlineInstallFilter::NotInstalled;
-        };
         let online = self
             .silk
             .mods
             .iter()
             .find(|m| m.key().eq_ignore_ascii_case(&target))
-            .map(|m| m.version.clone())
             .or_else(|| {
                 self.silk
                     .detail
                     .as_ref()
                     .filter(|m| m.key().eq_ignore_ascii_case(&target))
-                    .map(|m| m.version.clone())
             });
-        if online.is_some_and(|version| update_version_for(&local, "", &version, "").is_some()) {
+        let Some(online) = online else {
+            // 没有在线包可匹配时，手动安装只能按已安装显示。
+            return if self
+                .silk
+                .installed
+                .iter()
+                .any(|record| record.key.trim().eq_ignore_ascii_case(&target))
+            {
+                OnlineInstallFilter::Installed
+            } else {
+                OnlineInstallFilter::NotInstalled
+            };
+        };
+        if let Some(record) = self
+            .silk
+            .installed
+            .iter()
+            .find(|record| record.key.trim().eq_ignore_ascii_case(&target))
+        {
+            return if self.silk_record_is_manual(record)
+                || update_version_for(&record.version, "", &online.version, "").is_some()
+            {
+                OnlineInstallFilter::Outdated
+            } else {
+                OnlineInstallFilter::Installed
+            };
+        }
+        if self.silk_manual_record(&self.silk.installed, online).is_some() {
             OnlineInstallFilter::Outdated
         } else {
-            OnlineInstallFilter::Installed
+            OnlineInstallFilter::NotInstalled
         }
     }
 
@@ -1556,8 +1583,7 @@ impl AppState {
     }
 
     pub fn has_installed(&self, name: &str) -> bool {
-        let key = name_key(name);
-        self.local_mods.iter().any(|m| name_key(&m.name) == key)
+        self.local_mod(name).is_some()
     }
 
     /// 在线目录里同名 Mod 的下标（完整目录，不受搜索词影响）。
@@ -1571,8 +1597,8 @@ impl AppState {
     }
 
     /// 本地的 `name` 在在线目录里有更新版本时返回在线版本号。
-    /// 包哈希不一致优先于版本号：metadata 里的 version 可能只是安装时的目录声明，
-    /// 实际装进去的却可能是过期分享包。目录没拉 / 名字对不上都返回 `None`。
+    /// 手动安装的 Mod 没有版本元数据：只要名字能匹配到在线目录，就无条件给更新按钮。
+    /// 目录没拉 / 名字对不上都返回 `None`。
     pub fn online_update_for(&self, name: &str) -> Option<String> {
         let key = name_key(name);
         let online = self
@@ -1580,9 +1606,8 @@ impl AppState {
             .mods
             .iter()
             .find(|m| name_key(&m.name) == key)?;
-        let local = self.installed_version(name)?;
-        let local_sha = self.installed_package_sha256(name).unwrap_or_default();
-        update_version_for(&local, &local_sha, &online.version, &online.sha256)
+        let local = self.local_mod(name)?;
+        hollow_update_for(local, &online.version)
     }
 
     pub(crate) fn next_dialog_id(&mut self) -> u64 {
@@ -1731,6 +1756,69 @@ pub fn version_gt(a: &str, b: &str) -> bool {
     false
 }
 
+/// 空洞骑士的更新判定：手动安装没有版本元数据，只要在线目录按名字匹配到，
+/// 就无条件返回在线版本，让界面显示「更新」；一键安装仍按版本号比较。
+fn hollow_update_for(local: &mods::LocalMod, online_version: &str) -> Option<String> {
+    if local.source == mods::ModSource::Manual {
+        Some(online_version.to_string())
+    } else {
+        update_version_for(&local.version, "", online_version, "")
+    }
+}
+
+impl AppState {
+    /// 重建安装来源缓存：只在 installed 快照变化时调用一次。
+    /// effective_source 要读文件算 SHA256，放进渲染路径会随每次 cx.notify 触发读盘风暴。
+    pub fn rebuild_silk_sources(&mut self) {
+        let path = self.silksong_game_path.trim();
+        self.silk.source_manual = self
+            .silk
+            .installed
+            .iter()
+            .filter(|record| {
+                if path.is_empty() {
+                    thunderstore::install_source(record) == mods::ModSource::Manual
+                } else {
+                    thunderstore::effective_source(std::path::Path::new(path), record)
+                        == mods::ModSource::Manual
+                }
+            })
+            .map(|record| record.key.trim().to_ascii_lowercase())
+            .collect();
+    }
+
+    /// 渲染路径专用：只读缓存，绝不读盘算哈希。
+    /// 缓存尚未建立时退回不读文件的 key 口径（local-* / 手动安装命名空间）。
+    pub fn silk_effective_source(&self, record: &thunderstore::InstalledRecord) -> mods::ModSource {
+        if self
+            .silk
+            .source_manual
+            .contains(&record.key.trim().to_ascii_lowercase())
+        {
+            mods::ModSource::Manual
+        } else {
+            thunderstore::install_source(record)
+        }
+    }
+
+    fn silk_record_is_manual(&self, record: &thunderstore::InstalledRecord) -> bool {
+        self.silk_effective_source(record) == mods::ModSource::Manual
+    }
+
+    /// 丝之歌手动安装的记录 key 是 `local-*` / `local-dir-*` / `local-dll-*`，
+    /// 无法和在线的 `namespace-name` 对齐；按名字归一化匹配，供更新按钮使用。
+    fn silk_manual_record<'a>(
+        &self,
+        installed: &'a [thunderstore::InstalledRecord],
+        online: &thunderstore::ThunderMod,
+    ) -> Option<&'a thunderstore::InstalledRecord> {
+        let key = name_key(&online.name);
+        installed
+            .iter()
+            .find(|record| self.silk_record_is_manual(record) && name_key(&record.name) == key)
+    }
+}
+
 /// 判断在线是否比本地新：只看版本号是否真的变大。
 ///
 /// 以前把「安装包 SHA256 不同」也当成更新，但线上目录换过哈希口径后，
@@ -1772,11 +1860,11 @@ mod tests {
     use super::{
         format_size, install_filter_labels, update_version_for, version_gt, version_transition,
         AppState, DetailTarget, DialogAction, DownloadTask, Filter, Game, LocalSort, Mode,
-        OnlineInstallFilter, OnlineSort, Page, SilkOrdering, SilkState, SilkTranslateField,
+        OnlineInstallFilter, Page, SilkOrdering, SilkState, SilkTranslateField,
         MODPACKS_SECTION_UUID,
     };
     use crate::backend::mods::LocalMod;
-    use crate::backend::thunderstore::{InstalledRecord, ThunderMod};
+    use crate::backend::thunderstore::{InstalledFile, InstalledRecord, ThunderMod};
 
     #[test]
     fn favorite_keys_are_prefixed_and_normalized() {
@@ -1865,66 +1953,6 @@ mod tests {
         state.online_included_tags.clear();
         state.online_excluded_tags.clear();
         assert_eq!(names(&state).len(), 3);
-    }
-
-    #[test]
-    fn recent_sort_uses_update_time_for_updated_and_new_mods() {
-        fn online(name: &str) -> crate::backend::net::OnlineMod {
-            crate::backend::net::OnlineMod {
-                name: name.into(),
-                name_cn: String::new(),
-                version: "1".into(),
-                desc_cn: String::new(),
-                desc_en: String::new(),
-                tags: String::new(),
-                link: String::new(),
-                repository: String::new(),
-                dependencies: Vec::new(),
-                integrations: Vec::new(),
-                sha256: String::new(),
-                download_name: String::new(),
-            }
-        }
-
-        let mut state = AppState::load();
-        state.online.mods = vec![online("Alpha"), online("Beta"), online("Gamma")];
-        state.online_sort = OnlineSort::Recent;
-        state.online_activity.clear();
-        // first_seen 故意设得更大：本地第一次看到不能盖过上游真实更新时间。
-        state.online_activity.insert(
-            "Alpha".into(),
-            crate::backend::net::ModActivity {
-                first_seen: 900,
-                version_changed: 0,
-                version: "1".into(),
-                upstream_updated: 100,
-            },
-        );
-        state.online_activity.insert(
-            "Beta".into(),
-            crate::backend::net::ModActivity {
-                first_seen: 100,
-                version_changed: 0,
-                version: "2".into(),
-                upstream_updated: 300,
-            },
-        );
-        state.online_activity.insert(
-            "Gamma".into(),
-            crate::backend::net::ModActivity {
-                first_seen: 800,
-                version_changed: 0,
-                version: "1".into(),
-                upstream_updated: 200,
-            },
-        );
-
-        let names: Vec<_> = state
-            .online_filtered()
-            .iter()
-            .map(|m| m.name.clone())
-            .collect();
-        assert_eq!(names, vec!["Beta", "Gamma", "Alpha"]);
     }
 
     #[test]
@@ -2033,9 +2061,11 @@ mod tests {
             control: Default::default(),
         };
         assert_eq!(task.percent(), 50);
+        assert_eq!(task.stage_text(), "下载中");
         assert_eq!(task.status_text(), "下载中 · 50%");
 
         task.paused = true;
+        assert_eq!(task.stage_text(), "已暂停");
         assert_eq!(task.status_text(), "已暂停");
 
         assert_eq!(format_size(0), "未知大小");
@@ -2119,6 +2149,170 @@ mod tests {
         );
         assert_eq!(update_version_for("2.0.1.1", "", "2.0.1.1", ""), None);
         assert_eq!(update_version_for("", "", "2.0.1.1", ""), None);
+    }
+
+    #[test]
+    fn online_task_lookup_normalizes_local_folder_names() {
+        let mut state = AppState::load();
+        state.online.tasks.insert(
+            "Pale Court".into(),
+            DownloadTask {
+                label: "Pale Court".into(),
+                stage: "下载中".into(),
+                done: 1,
+                total: 2,
+                paused: false,
+                control: Default::default(),
+            },
+        );
+        assert!(state.online_task_for("palecourt").is_some());
+        assert!(state.online_task_for("Other-Mod").is_none());
+    }
+
+    #[test]
+    fn manual_hollow_mod_gets_update_when_online_name_matches() {
+        let mut state = AppState::load();
+        state.local_mods = vec![LocalMod {
+            name: "Alpha".into(),
+            enabled: true,
+            is_dir: true,
+            version: String::new(),
+            source: crate::backend::mods::ModSource::Manual,
+        }];
+        state.online.mods = vec![crate::backend::net::OnlineMod {
+            name: "Alpha".into(),
+            version: "2.0".into(),
+            ..Default::default()
+        }];
+        assert_eq!(state.online_update_for("Alpha"), Some("2.0".into()));
+        assert_eq!(state.online_install_counts()[3], 1);
+
+        state.online.mods[0].name = "Beta".into();
+        assert_eq!(state.online_update_for("Alpha"), None);
+        assert_eq!(state.online_install_counts()[3], 0);
+    }
+
+    #[test]
+    fn overwritten_silk_install_gets_update_even_with_same_version() {
+        let mut state = AppState::load();
+        let root = std::env::temp_dir().join(format!(
+            "km-silk-overwritten-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let rel = "BepInEx/plugins/Alpha/main.dll";
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"manual overwrite").unwrap();
+        state.silksong_game_path = root.to_string_lossy().to_string();
+        state.silk.installed = vec![InstalledRecord {
+            key: "team-alpha".into(),
+            name: "Alpha".into(),
+            namespace: "team".into(),
+            version: "1.0".into(),
+            files: vec![InstalledFile {
+                rel: rel.into(),
+                sha256: "NOT-THE-ORIGINAL-HASH".into(),
+            }],
+            ..Default::default()
+        }];
+        state.rebuild_silk_sources();
+        state.silk.mods = vec![ThunderMod {
+            namespace: "team".into(),
+            name: "Alpha".into(),
+            version: "1.0".into(),
+            ..Default::default()
+        }];
+        assert_eq!(state.silk_update_for("team-alpha"), Some("1.0".into()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn app_state_load_builds_source_cache_once() {
+        let src = include_str!("state.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = code
+            .find("pub fn load() -> Self")
+            .expect("应有 AppState::load");
+        let end = code.find("pub fn log(").expect("应能定位 load 末尾");
+        assert!(
+            code[start..end].contains("state.rebuild_silk_sources()"),
+            "启动时要算好来源缓存，不能等首次刷新才让徽标/更新按钮变正确"
+        );
+    }
+
+    #[test]
+    fn silk_source_cache_avoids_rehashing_on_render() {
+        use sha2::{Digest, Sha256};
+
+        let mut state = AppState::load();
+        let root = std::env::temp_dir().join(format!("km-source-cache-{}", std::process::id()));
+        let rel = "BepInEx/plugins/Alpha/main.dll";
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"original").unwrap();
+        let hash = format!("{:x}", Sha256::digest(b"original"));
+        state.silksong_game_path = root.to_string_lossy().to_string();
+        state.silk.installed = vec![InstalledRecord {
+            key: "team-alpha".into(),
+            name: "Alpha".into(),
+            files: vec![InstalledFile {
+                rel: rel.into(),
+                sha256: hash,
+            }],
+            ..Default::default()
+        }];
+
+        // 缓存未建立时按 key 口径兜底，不算手动覆盖。
+        assert_eq!(
+            state.silk_effective_source(&state.silk.installed[0]),
+            crate::backend::mods::ModSource::OneClick
+        );
+        state.rebuild_silk_sources();
+        assert_eq!(
+            state.silk_effective_source(&state.silk.installed[0]),
+            crate::backend::mods::ModSource::OneClick
+        );
+
+        // 文件被手动覆盖后，渲染路径只读缓存，绝不重新读盘算哈希。
+        std::fs::write(&path, b"overwritten").unwrap();
+        assert_eq!(
+            state.silk_effective_source(&state.silk.installed[0]),
+            crate::backend::mods::ModSource::OneClick
+        );
+        // 只有显式刷新快照才反映磁盘变化。
+        state.rebuild_silk_sources();
+        assert_eq!(
+            state.silk_effective_source(&state.silk.installed[0]),
+            crate::backend::mods::ModSource::Manual
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manual_silk_mod_gets_update_when_online_name_matches() {
+        let mut state = AppState::load();
+        state.silk.installed = vec![InstalledRecord {
+            key: "local-dir-Alpha".into(),
+            name: "Alpha".into(),
+            namespace: "手动安装".into(),
+            ..Default::default()
+        }];
+        state.silk.mods = vec![ThunderMod {
+            namespace: "Team".into(),
+            name: "Alpha".into(),
+            version: "2.0".into(),
+            ..Default::default()
+        }];
+        assert_eq!(state.silk_update_for("Team-Alpha"), Some("2.0".into()));
+        assert_eq!(state.silk_install_counts()[3], 1);
+
+        state.silk.mods[0].name = "Beta".into();
+        assert_eq!(state.silk_update_for("Team-Alpha"), None);
+        assert_eq!(state.silk_install_counts()[3], 0);
     }
 
     #[test]

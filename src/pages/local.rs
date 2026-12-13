@@ -14,7 +14,7 @@ use crate::app::AppRoot;
 use crate::backend::{mods, paths};
 use crate::pages::detail::DetailSections;
 use crate::pages::local_common as common;
-use crate::state::{DetailTarget, Dialog, DialogAction, Filter, Page};
+use crate::state::{DetailTarget, Dialog, DialogAction, Filter};
 use crate::theme::*;
 use crate::widgets::*;
 
@@ -130,34 +130,35 @@ impl AppRoot {
                 );
             }
             badges.push(common::source_badge(source));
-            let trailing = update_to.clone().map(|_| {
-                let name_for_update = name_for_update.clone();
-                common::row_update_button("update", index).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        match this.state.online_index_of(&name_for_update) {
-                            Some(idx) => {
-                                this.state.online.query.clear();
-                                let field = this.online_search.clone();
-                                let _ = field.update(cx, |field, cx| field.clear(cx));
-                                this.state.close_dropdowns();
-                                this.state.close_detail();
-                                this.state.page = Page::Online;
-                                this.state.online.selected = idx;
-                                this.install_online(idx, cx);
+            // 下载期间把「更新」按钮换成行内进度，留在本地页也能看到状态。
+            let trailing = if let Some(task) = self.state.online_task_for(&name) {
+                Some(
+                    div()
+                        .w(px(140.))
+                        .flex_shrink_0()
+                        .child(task_progress(task))
+                        .into_any_element(),
+                )
+            } else {
+                update_to.clone().map(|_| {
+                    let name_for_update = name_for_update.clone();
+                    common::row_update_button("update", index).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            if !this.install_online_named(&name_for_update, cx) {
+                                this.state.show_error(
+                                    "在线目录里没有这个 Mod",
+                                    format!(
+                                        "「{name_for_update}」不在当前在线目录中，\
+                                         可能已下架。可以到「在线模组」搜索，\
+                                         或手动下载后从「手动安装Mod」导入。"
+                                    ),
+                                );
                             }
-                            None => this.state.show_error(
-                                "在线目录里没有这个 Mod",
-                                format!(
-                                    "「{name_for_update}」不在当前在线目录中，\
-                                     可能已下架。可以到「在线模组」搜索，\
-                                     或手动下载后从「手动安装Mod」导入。"
-                                ),
-                            ),
-                        }
-                        cx.notify();
-                    }))
-                    .into_any_element()
-            });
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                })
+            };
 
             row_elements.push(common::local_row(
                 common::LocalRowContent {
@@ -469,7 +470,8 @@ impl AppRoot {
                     )),
                 )
                 .child(div().w(px(1.)).h(px(20.)).bg(rgb(BORDER)))
-                .child(common::selected_count(1));
+                .child(common::selected_count(1))
+                .child(common::right_click_hint());
         } else {
             let for_enable = selected.clone();
             let for_disable = selected.clone();
@@ -543,7 +545,8 @@ impl AppRoot {
                         })),
                 )
                 .child(div().w(px(1.)).h(px(20.)).bg(rgb(BORDER)))
-                .child(common::selected_count(selected.len()));
+                .child(common::selected_count(selected.len()))
+                .child(common::right_click_hint());
         }
         div()
             .id("local-page")
