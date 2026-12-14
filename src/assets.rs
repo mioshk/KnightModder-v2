@@ -22,7 +22,7 @@ const ICONS: &[(&str, &[u8])] = icon_set![
     "cloud", "code", "close", "coin", "copy", "download", "external", "file", "folder", "grid",
     "home", "image", "install", "key",
     "link", "pause", "pin", "play", "power", "refresh", "shield", "sliders", "sparkle", "swap",
-    "trash", "user",
+    "trash", "user", "plus", "edit", "layers",
 ];
 
 const ART: &[(&str, &[u8])] = &[
@@ -86,6 +86,20 @@ mod tests {
             "icons/chevron-down.svg",
         ] {
             let bytes = assets.load(path).unwrap().expect("日志按钮图标缺失");
+            assert!(bytes.starts_with(b"<svg"));
+        }
+    }
+
+    #[test]
+    fn profile_row_icons_are_bundled() {
+        let assets = Assets;
+        for path in [
+            "icons/plus.svg",
+            "icons/edit.svg",
+            "icons/trash.svg",
+            "icons/layers.svg",
+        ] {
+            let bytes = assets.load(path).unwrap().expect("方案按钮图标缺失");
             assert!(bytes.starts_with(b"<svg"));
         }
     }

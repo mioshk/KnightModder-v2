@@ -6,7 +6,9 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::backend::net::DownloadControl;
-use crate::backend::{api, config, favorites, mods, net, online_install, thunderstore, version};
+use crate::backend::{
+    api, config, favorites, mods, net, online_install, profiles, thunderstore, version,
+};
 use crate::backend::{MsgLevel, Msg};
 
 /// 一个 Mod 的下载/安装任务。多个任务同时存在时，每行只认自己的 key。
@@ -636,6 +638,8 @@ pub enum DialogAction {
     Dismiss,
     DeleteMod(String),
     DeleteMods(Vec<String>),
+    /// 删除一个本地 Mod 方案（按名字）。
+    DeleteProfile(String),
     UninstallSilkMods(Vec<String>),
     Logout,
     ShowQr(String),
@@ -720,12 +724,24 @@ pub struct AppState {
     pub local_filter: Filter,
     pub local_sort: LocalSort,
     pub local_sort_open: bool,
+    /// 本地页方案选择下拉：方案很多时用它统一管理，不再无限排胶囊。
+    pub profile_menu_open: bool,
     pub online_sort: OnlineSort,
     pub online_sort_open: bool,
     /// 两个在线页“模组列表”右侧的安装状态筛选标签（与本地页同款横排 chip）。
     pub online_install_filter: OnlineInstallFilter,
     /// Mod 收藏夹：key 为 `hk:<name_key>` / `silk:<namespace-name>`，两游戏互不串。
     pub favorites: std::collections::HashSet<String>,
+    /// 空洞骑士的 Mod 方案：每个方案拥有自己的一组 Mod。
+    pub hollow_profiles: Vec<profiles::Profile>,
+    /// 丝之歌方案：数据结构先备好，界面接入时直接复用。
+    pub silk_profiles: Vec<profiles::Profile>,
+    /// 当前所在方案：本地列表只显示它名下的 Mod，新装 Mod 也归到它名下。
+    pub hollow_current_profile: String,
+    /// 已经应用到磁盘的方案；与当前方案不一致时表示「还没应用」。
+    pub hollow_applied_profile: String,
+    pub silk_current_profile: String,
+    pub silk_applied_profile: String,
     /// 在线页“只看收藏”开关，两个游戏共用。
     pub favorites_only: bool,
     pub silk_install_filter: OnlineInstallFilter,
@@ -820,6 +836,24 @@ impl AppState {
         let api_enabled = api::is_enabled(&game_path);
         let local_mods = mods::scan(&game_path);
         let silk_installed = thunderstore::load_installed(&silksong_game_path);
+        let saved_profiles = profiles::load();
+        // 旧版 profiles.json 没有 applied：按磁盘上当前启用的集合反推一次，
+        // 让状态栏显示真实的「已应用方案」，而不是随口报第一个。
+        let hollow_applied_profile = if saved_profiles.hollow_applied.is_empty() {
+            let enabled_now: Vec<String> = local_mods
+                .iter()
+                .filter(|m| m.enabled)
+                .map(|m| m.name.clone())
+                .collect();
+            saved_profiles
+                .hollow
+                .iter()
+                .find(|p| p.matches(&enabled_now))
+                .map(|p| p.name.clone())
+                .unwrap_or_default()
+        } else {
+            saved_profiles.hollow_applied.clone()
+        };
 
         // 没有首页选游戏页了：启动直接进入上次使用的游戏，默认空洞骑士。
         let last_game = if config::last_game().eq_ignore_ascii_case("silksong") {
@@ -850,10 +884,17 @@ impl AppState {
             local_filter: Filter::All,
             local_sort: LocalSort::Name,
             local_sort_open: false,
+            profile_menu_open: false,
             online_sort: OnlineSort::Name,
             online_sort_open: false,
             online_install_filter: OnlineInstallFilter::All,
             favorites: favorites::load().into_iter().collect(),
+            hollow_profiles: saved_profiles.hollow.clone(),
+            silk_profiles: saved_profiles.silk.clone(),
+            hollow_current_profile: saved_profiles.hollow_current.clone(),
+            hollow_applied_profile,
+            silk_current_profile: saved_profiles.silk_current.clone(),
+            silk_applied_profile: saved_profiles.silk_applied.clone(),
             favorites_only: false,
             silk_install_filter: OnlineInstallFilter::All,
             online_included_tags: Vec::new(),
@@ -1039,21 +1080,127 @@ impl AppState {
         }
     }
 
+    /// 当前所在的空洞骑士方案；方案列表永远非空（加载时会补「默认方案」）。
+    pub fn current_hollow_profile(&self) -> Option<&profiles::Profile> {
+        self.hollow_profiles
+            .iter()
+            .find(|p| p.name == self.hollow_current_profile)
+    }
+
+    /// 当前方案名下的 Mod 集合；没有任何方案时返回 None，表示不做过归属过滤。
+    pub fn current_profile_keys(&self) -> Option<std::collections::HashSet<String>> {
+        let profile = self.current_hollow_profile()?;
+        Some(profile.mods.iter().map(|n| name_key(n)).collect())
+    }
+
+    /// 这个 Mod 是否属于当前方案（没有方案时全部视为属于）。
+    pub fn profile_owns_mod(&self, name: &str) -> bool {
+        match self.current_profile_keys() {
+            Some(keys) => keys.contains(&name_key(name)),
+            None => true,
+        }
+    }
+
+    /// 当前方案名下的本地 Mod，本地页的计数和列表都用它。
+    pub fn profile_local_mods(&self) -> Vec<&mods::LocalMod> {
+        let keys = self.current_profile_keys();
+        self.local_mods
+            .iter()
+            .filter(|m| {
+                keys.as_ref()
+                    .map_or(true, |k| k.contains(&name_key(&m.name)))
+            })
+            .collect()
+    }
+
+    /// 把整套方案（两款游戏 + 当前/已应用）写回 profiles.json。
+    pub fn save_profiles(&self) -> Result<(), String> {
+        profiles::save(&profiles::Profiles {
+            hollow: self.hollow_profiles.clone(),
+            silk: self.silk_profiles.clone(),
+            hollow_current: self.hollow_current_profile.clone(),
+            hollow_applied: self.hollow_applied_profile.clone(),
+            silk_current: self.silk_current_profile.clone(),
+            silk_applied: self.silk_applied_profile.clone(),
+        })
+    }
+
+    /// 新装但未归属任何方案的 Mod → 当前方案；每次都重新判定，覆盖所有安装入口。
+    fn claim_unowned_mods(&mut self) {
+        if self.hollow_profiles.is_empty() {
+            return;
+        }
+        let owned: std::collections::HashSet<String> = self
+            .hollow_profiles
+            .iter()
+            .flat_map(|p| p.mods.iter().map(|n| name_key(n)))
+            .collect();
+        let newcomers: Vec<String> = self
+            .local_mods
+            .iter()
+            .filter(|m| !owned.contains(&name_key(&m.name)))
+            .map(|m| m.name.clone())
+            .collect();
+        if self.claim_into_current(newcomers) > 0 {
+            if let Err(e) = self.save_profiles() {
+                self.log_error(format!("保存方案归属失败：{e}"));
+            }
+        }
+    }
+
+    /// 把给定的 Mod 名补进当前方案（不落盘），返回实际新增的数量。
+    fn claim_into_current(&mut self, newcomers: Vec<String>) -> usize {
+        if newcomers.is_empty() || self.hollow_profiles.is_empty() {
+            return 0;
+        }
+        let index = self
+            .hollow_profiles
+            .iter()
+            .position(|p| p.name == self.hollow_current_profile)
+            .unwrap_or(0);
+        let mut added = 0;
+        {
+            let profile = &mut self.hollow_profiles[index];
+            for name in newcomers {
+                if !profile.mods.iter().any(|n| name_key(n) == name_key(&name)) {
+                    profile.mods.push(name);
+                    added += 1;
+                }
+            }
+            profile.mods.sort();
+        }
+        added
+    }
+
     pub fn refresh_mods(&mut self) {
         let migrated = online_install::migrate_legacy_installs(&self.game_path, &self.online.mods);
         if migrated > 0 {
             self.log_success(format!("已修正 {migrated} 个旧版 Mod 目录名"));
         }
         self.local_mods = mods::scan(&self.game_path);
+        // 新装进 Mods 目录、但还不属于任何方案的 Mod，直接归到当前方案：
+        // 用户「人站在哪个方案上，装的就属于哪个方案」，不再需要另外保存。
+        self.claim_unowned_mods();
         // 列表变了以后保持已有选区有效；启动时绝不能自动造出一个高亮项。
         let keep = self
             .selected_local
             .as_ref()
             .filter(|name| self.local_mods.iter().any(|m| &m.name == *name))
             .cloned();
-        self.selected_local = keep.or_else(|| self.local_mods.first().map(|m| m.name.clone()));
+        // 默认高亮也只能落在当前方案可见的 Mod 上，避免选中被隐藏的行。
+        let keys = self.current_profile_keys();
+        let visible = |name: &str| {
+            keys.as_ref()
+                .map_or(true, |k| k.contains(&name_key(name)))
+        };
+        self.selected_local = keep.or_else(|| {
+            self.local_mods
+                .iter()
+                .find(|m| visible(&m.name))
+                .map(|m| m.name.clone())
+        });
         self.local_selected
-            .retain(|name| self.local_mods.iter().any(|m| &m.name == name));
+            .retain(|name| self.local_mods.iter().any(|m| &m.name == name) && visible(name));
         if let Some(DetailTarget::HollowLocal(name)) = self.detail_target.clone() {
             if !self.local_mods.iter().any(|m| m.name == name) {
                 self.detail_target = None;
@@ -1161,6 +1308,7 @@ impl AppState {
 
     pub fn close_dropdowns(&mut self) {
         self.local_sort_open = false;
+        self.profile_menu_open = false;
         self.online_sort_open = false;
         self.online_filter_open = false;
         self.silk_sort_open = false;
@@ -1240,9 +1388,15 @@ impl AppState {
 
     pub fn local_filtered(&self) -> Vec<&mods::LocalMod> {
         let query = self.local_query.trim().to_lowercase();
+        // 本地列表只展示当前方案名下的 Mod：方案之间互不干扰。
+        let keys = self.current_profile_keys();
         let mut result: Vec<_> = self
             .local_mods
             .iter()
+            .filter(|m| {
+                keys.as_ref()
+                    .map_or(true, |k| k.contains(&name_key(&m.name)))
+            })
             .filter(|m| match self.local_filter {
                 Filter::All => true,
                 Filter::Enabled => m.enabled,
@@ -1862,6 +2016,7 @@ mod tests {
         MODPACKS_SECTION_UUID,
     };
     use crate::backend::mods::LocalMod;
+    use crate::backend::profiles;
     use crate::backend::thunderstore::{InstalledFile, InstalledRecord, ThunderMod};
 
     #[test]
@@ -2637,6 +2792,12 @@ mod tests {
     #[test]
     fn hollow_ctrl_a_selects_only_visible_local_mods() {
         let mut state = AppState::load();
+        state.hollow_profiles = vec![profiles::Profile::new(
+            profiles::DEFAULT_PROFILE_NAME,
+            "",
+        )];
+        state.hollow_current_profile = profiles::DEFAULT_PROFILE_NAME.into();
+        state.hollow_profiles[0].mods = vec!["Alpha".into(), "Beta".into()];
         state.local_mods = vec![
             LocalMod {
                 name: "Alpha".into(),
@@ -2673,6 +2834,65 @@ mod tests {
 
         state.local_query = "nothing".into();
         assert!(!state.select_all_local());
+    }
+
+    #[test]
+    fn local_list_follows_current_profile_and_new_mods_join_it() {
+        let mut state = AppState::load();
+        state.hollow_profiles = vec![
+            profiles::Profile::new("默认方案", ""),
+            profiles::Profile::new("纯净档", "不开 Mod"),
+        ];
+        state.hollow_profiles[0].mods = vec!["Alpha".into()];
+        state.hollow_current_profile = "纯净档".into();
+        state.hollow_applied_profile = "默认方案".into();
+        state.local_mods = vec![
+            LocalMod {
+                name: "Alpha".into(),
+                enabled: true,
+                is_dir: true,
+                version: "1.0.0".into(),
+                source: crate::backend::mods::ModSource::Manual,
+            },
+            LocalMod {
+                name: "Beta".into(),
+                enabled: false,
+                is_dir: true,
+                version: "2.0.0".into(),
+                source: crate::backend::mods::ModSource::OneClick,
+            },
+        ];
+
+        // 新方案名下没有任何 Mod：列表必须为空，不能把别的方案的 Mod 混进来。
+        assert!(state.local_filtered().is_empty());
+        assert!(state.profile_local_mods().is_empty());
+        assert!(!state.profile_owns_mod("Alpha"));
+
+        // 站在「纯净档」上装出来的 Mod 自动归它，不需要另外保存。
+        assert_eq!(state.claim_into_current(vec!["Beta".into()]), 1);
+        assert_eq!(
+            state.claim_into_current(vec!["Beta".into()]),
+            0,
+            "同一个 Mod 不应重复归属"
+        );
+        assert_eq!(state.hollow_profiles[1].mods, vec!["Beta".to_string()]);
+        assert_eq!(state.profile_local_mods().len(), 1);
+        assert!(state.profile_owns_mod("beta"), "归属判断应忽略大小写");
+
+        // 切回默认方案：只看到它自己的 Alpha。
+        state.hollow_current_profile = "默认方案".into();
+        assert_eq!(
+            state
+                .local_filtered()
+                .iter()
+                .map(|m| m.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Alpha"]
+        );
+        assert_eq!(
+            state.current_hollow_profile().map(|p| p.name.as_str()),
+            Some("默认方案")
+        );
     }
 
     #[test]

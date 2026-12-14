@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use gpui::{
-    div, prelude::*, px, AnyElement, Context, FontWeight, IntoElement, MouseDownEvent,
+    div, prelude::*, px, AnyElement, Context, Div, FontWeight, IntoElement, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Window,
 };
 
@@ -18,7 +18,192 @@ use crate::state::{DetailTarget, Dialog, DialogAction, Filter};
 use crate::theme::*;
 use crate::widgets::*;
 
+/// 还没应用过任何方案时，行尾状态胶囊给出明确文案。
+fn applied_label(applied: &str) -> &str {
+    if applied.is_empty() {
+        "未应用"
+    } else {
+        applied
+    }
+}
+
 impl AppRoot {
+    /// 本地页顶部「方案」条：新增方案按钮 → 方案下拉（每行可编辑 / 应用 / 删除），
+    /// 最右端用醒目的胶囊显示「当前应用的方案」。
+    fn hollow_profile_row(&mut self, cx: &mut Context<Self>) -> Div {
+        let profiles = self.state.hollow_profiles.clone();
+        let current = self.state.hollow_current_profile.clone();
+        let applied = self.state.hollow_applied_profile.clone();
+        let editing = self.profile_editor.clone();
+
+        let bar = row()
+            .gap(px(8.))
+            .items_center()
+            .flex_wrap()
+            .flex_shrink_0()
+            .min_h(px(38.))
+            .child(
+                row()
+                    .gap(px(6.))
+                    .items_center()
+                    .child(icon("layers", 18., ACCENT))
+                    .child(
+                        div()
+                            .text_size(px(FS_LG))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(TEXT))
+                            .child("方案"),
+                    ),
+            );
+
+        // 新建 / 编辑时整条换成编辑器，避免选择器和输入框挤在一行。
+        if let Some(editor) = editing {
+            let title = if editor.is_new() { "新建方案" } else { "编辑方案" };
+            return bar
+                .child(
+                    div()
+                        .text_size(px(FS_BASE))
+                        .text_color(rgb(TEXT_MUTED))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .w(px(190.))
+                        .child(self.profile_name_field.clone()),
+                )
+                .child(
+                    div()
+                        .w(px(260.))
+                        .child(self.profile_desc_field.clone()),
+                )
+                .child(
+                    btn("保存", Btn::Primary)
+                        .id("btn-profile-commit")
+                        .px(px(16.))
+                        .on_click(cx.listener(|this, _, _, cx| this.commit_profile_edit(cx))),
+                )
+                .child(
+                    btn("取消", Btn::Subtle)
+                        .id("btn-profile-cancel")
+                        .px(px(16.))
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_profile_edit(cx))),
+                );
+        }
+
+        let current_profile = profiles.iter().find(|p| p.name == current);
+        let desc = current_profile
+            .map(|p| p.description.trim().to_string())
+            .unwrap_or_default();
+        let has_desc = !desc.is_empty();
+        let menu_open = self.state.profile_menu_open;
+
+        // 新增方案：图标 + 文字，放在方案下拉的左边（与「手动安装Mod」同款按钮）。
+        bar.child(
+            btn_icon("新增方案", "plus", Btn::Primary)
+                .id("btn-profile-new")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.begin_profile_new(cx);
+                    let handle = this.profile_name_field.read(cx).focus_handle().clone();
+                    window.focus(&handle);
+                })),
+        )
+        .child(
+            div()
+                // 先测出选择器的实际位置，下拉菜单固定锚在它正下方，不随点击点漂移。
+                .on_children_prepainted({
+                    let bounds_slot = self.profile_select_bounds.clone();
+                    move |children: Vec<gpui::Bounds<gpui::Pixels>>, _, _| {
+                        if let Some(first) = children.first() {
+                            if let Ok(mut slot) = bounds_slot.lock() {
+                                *slot = Some(*first);
+                            }
+                        }
+                    }
+                })
+                .id("profile-select")
+                .h(px(32.))
+                .min_w(px(230.))
+                .max_w(px(420.))
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .rounded(px(R_MD))
+                .border_1()
+                .border_color(rgb(if menu_open { ACCENT } else { BORDER_STRONG }))
+                .bg(rgb(if menu_open { ACCENT_SOFT } else { RAISED }))
+                .cursor_pointer()
+                .hover(|s| s.border_color(rgb(ACCENT)).bg(rgb(PANEL_HOVER)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let was_open = this.state.profile_menu_open;
+                    this.state.close_dropdowns();
+                    // 菜单锚在选择器正下方：位置来自 prepaint 测到的选择器 bounds，
+                    // 与点击点无关，所以每次展开都在同一个地方。
+                    if let Ok(slot) = this.profile_select_bounds.lock() {
+                        if let Some(inner) = *slot {
+                            this.state.dropdown_origin = Some(gpui::point(
+                                inner.origin.x - px(12.),
+                                inner.origin.y + inner.size.height + px(10.),
+                            ));
+                        }
+                    }
+                    this.state.profile_menu_open = !was_open;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .min_w(px(0.))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(FS_BASE))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(TEXT))
+                                .child(current.clone()),
+                        )
+                        .when(has_desc, |d| {
+                            d.child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(FS_SM))
+                                    .text_color(rgb(TEXT_FAINT))
+                                    .child(desc),
+                            )
+                        })
+                        .when(!has_desc, |d| d.child(div().flex_1()))
+                        .child(icon("chevron-down", 14., TEXT_MUTED)),
+                ),
+        )
+        .child(div().flex_1())
+        .child(
+            // 行尾：当前应用的方案，明显的一枚强调胶囊。
+            row()
+                .h(px(30.))
+                .px(px(12.))
+                .gap(px(7.))
+                .items_center()
+                .rounded(px(R_MD))
+                .border_1()
+                .border_color(rgb(ACCENT))
+                .bg(rgb(ACCENT_SOFT))
+                .child(div().w(px(7.)).h(px(7.)).rounded_full().bg(rgb(ACCENT_HOVER)))
+                .child(
+                    div()
+                        .text_size(px(FS_SM))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(ACCENT_HOVER))
+                        .child(format!("当前应用的方案：{}", applied_label(&applied))),
+                ),
+        )
+    }
+
     pub(crate) fn local_view(
         &mut self,
         page_width: f32,
@@ -36,22 +221,22 @@ impl AppRoot {
         let mods_dir_exists = mods_dir.is_dir();
 
         let filter = self.state.local_filter;
-        let total = self.state.local_mods.len();
-        let enabled = self.state.local_mods.iter().filter(|m| m.enabled).count();
         let game_path = self.state.game_path.clone();
-        let noted = self
-            .state
-            .local_mods
-            .iter()
-            .filter(|m| mods::has_note_data(&game_path, &m.name))
-            .count();
-        // 「有更新」数量按全量本地模组统计，和其余档位口径一致，不受当前筛选影响。
-        let outdated = self
-            .state
-            .local_mods
-            .iter()
-            .filter(|m| self.state.online_update_for(&m.name).is_some())
-            .count();
+        // 计数只看当前方案名下的 Mod：方案之间互不干扰。
+        let (total, enabled, noted, outdated) = {
+            let profile_mods = self.state.profile_local_mods();
+            let total = profile_mods.len();
+            let enabled = profile_mods.iter().filter(|m| m.enabled).count();
+            let noted = profile_mods
+                .iter()
+                .filter(|m| mods::has_note_data(&game_path, &m.name))
+                .count();
+            let outdated = profile_mods
+                .iter()
+                .filter(|m| self.state.online_update_for(&m.name).is_some())
+                .count();
+            (total, enabled, noted, outdated)
+        };
 
         let mut chips = row().gap(px(2.));
         let labels = common::filter_labels(total, enabled, outdated, noted);
@@ -67,6 +252,7 @@ impl AppRoot {
                     .id(("chip", value as usize))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.local_filter = value;
+                        this.state.profile_menu_open = false;
                         cx.notify();
                     })),
             );
@@ -108,7 +294,7 @@ impl AppRoot {
                 } else if !mods_dir_exists {
                     "Mods目录还不存在，请到在线模组页安装第一个 Mod"
                 } else if total == 0 {
-                    "Mods目录是空的，请到在线模组页挑选你想要安装的mod"
+                    "当前方案还没有 Mod：到在线模组页安装的 Mod 会自动归到这个方案"
                 } else {
                     "没有符合条件的 Mod"
                 })
@@ -394,6 +580,7 @@ impl AppRoot {
                         })),
                     ),
             )
+            .child(self.hollow_profile_row(cx))
             .child(main);
 
         // 底栏在选中本地模组时出现：单选放单项操作，多选放批量操作。
@@ -687,6 +874,8 @@ fn apply_local_selection(
     shift: bool,
     dragging: bool,
 ) {
+    // 点列表就是在面板外操作，顺手把展开的方案管理面板收起来。
+    state.profile_menu_open = false;
     let Some(outcome) = common::selection_outcome(
         names,
         &state.local_selected,

@@ -15,6 +15,7 @@ pub mod net;
 pub mod thunderstore;
 pub mod online_install;
 pub mod paths;
+pub mod profiles;
 pub mod quark;
 pub mod refs;
 pub mod quark_login;

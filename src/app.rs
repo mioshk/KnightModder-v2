@@ -18,8 +18,8 @@ use gpui::{
 };
 
 use crate::backend::{
-    api, art, clipboard_image, config, launch, mods, net, online_install, quark, quark_login, refs,
-    steam, thunderstore, Msg,
+    api, art, clipboard_image, config, launch, mods, net, online_install, profiles, quark,
+    quark_login, refs, steam, thunderstore, Msg,
 };
 use crate::backend::mods::ModNote;
 use crate::log_view::{LogLineData, LogView};
@@ -239,6 +239,19 @@ enum OnlineSizeEvent {
     WorkerDone,
 }
 
+/// 本地页「新增 / 编辑方案」的内联编辑器状态：只保存「在编辑哪个原方案」。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProfileEditor {
+    /// 正在编辑的原方案名；空字符串表示新建。
+    pub original: String,
+}
+
+impl ProfileEditor {
+    pub fn is_new(&self) -> bool {
+        self.original.is_empty()
+    }
+}
+
 pub struct AppRoot {
     pub state: AppState,
     pub local_search: Entity<TextField>,
@@ -249,6 +262,15 @@ pub struct AppRoot {
     pub silk_search: Entity<TextField>,
     /// 丝之歌本地模组页搜索框
     pub silk_local_search: Entity<TextField>,
+    /// 本地页「新增 / 编辑方案」的名称输入框
+    pub profile_name_field: Entity<TextField>,
+    /// 本地页「新增 / 编辑方案」的描述输入框
+    pub profile_desc_field: Entity<TextField>,
+    /// 正在新增 / 编辑方案；None 表示收起
+    pub profile_editor: Option<ProfileEditor>,
+    /// 方案选择器在窗口里的实际位置：prepaint 时测量，下拉菜单固定锚在它正下方。
+    pub profile_select_bounds:
+        Arc<std::sync::Mutex<Option<gpui::Bounds<gpui::Pixels>>>>,
     /// 笔记编辑器：纯文字输入框（只放文字），图片集中放在输入框下方。
     pub note_text_field: Option<Entity<TextArea>>,
     /// 笔记编辑器集中展示的图片 data URL，按插入顺序排列。
@@ -391,6 +413,8 @@ impl AppRoot {
         })
         .detach();
 
+        let profile_name_field = cx.new(|cx| TextField::new("方案名称（例如：纯净通关档）", cx));
+        let profile_desc_field = cx.new(|cx| TextField::new("方案描述（可选，例如：只留帧数优化）", cx));
         let silk_local_search = cx.new(|cx| {
             TextField::new("搜索已安装插件…", cx).with_right_padding(px(30.))
         });
@@ -422,6 +446,10 @@ impl AppRoot {
             login_field,
             silk_search,
             silk_local_search,
+            profile_name_field,
+            profile_desc_field,
+            profile_editor: None,
+            profile_select_bounds: Arc::new(std::sync::Mutex::new(None)),
             note_text_field: None,
             note_image_urls: Vec::new(),
             note_loaded_key: None,
@@ -750,6 +778,8 @@ impl AppRoot {
             cx.notify();
             return;
         } else {
+            // 点「开始Mod版游戏」＝加载当前方案：先把方案同步到磁盘再启动。
+            self.sync_profile_before_launch(cx);
             launch::launch(&path)
         };
 
@@ -762,6 +792,21 @@ impl AppRoot {
             }
         }
         cx.notify();
+    }
+
+    /// 启动 Mod 版前把「当前方案」同步到磁盘：只有它名下的 Mod 处于启用状态。
+    /// 已经应用过就什么都不做，避免每次启动都搬一遍目录。
+    fn sync_profile_before_launch(&mut self, cx: &mut Context<Self>) {
+        if self.state.game_path.trim().is_empty() {
+            return;
+        }
+        let current = self.state.hollow_current_profile.clone();
+        if current.is_empty() || self.state.hollow_applied_profile == current {
+            return;
+        }
+        self.apply_hollow_profile(&current, cx);
+        self.state
+            .log_success(format!("已按当前方案「{current}」同步 Mod 后启动"));
     }
 
     /// 缓存立即可用；启动时仍后台全量核对一次，避免旧缓存把待更新压成“最新”。
@@ -2193,6 +2238,316 @@ impl AppRoot {
         self.start_online_install(target, cx);
     }
 
+    /// 应用一个空洞骑士 Mod 方案：方案名下的 Mod 全部启用，其余全部停用。
+    /// 只改本地目录，不联网；方案里缺失的项记警告，其余照常应用。
+    pub fn apply_hollow_profile(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(profile) = self
+            .state
+            .hollow_profiles
+            .iter()
+            .find(|p| p.name == name)
+            .cloned()
+        else {
+            return;
+        };
+        if self.state.game_path.trim().is_empty() {
+            self.state.show_error("未选择游戏路径", "请先在首页选择《空洞骑士》游戏目录。");
+            cx.notify();
+            return;
+        }
+        let path = self.state.game_path.clone();
+        let local = self.state.local_mods.clone();
+        let wanted: std::collections::HashSet<String> = profile
+            .mods
+            .iter()
+            .map(|n| crate::state::name_key(n))
+            .collect();
+        let mut enabled_now = 0usize;
+        let mut disabled_now = 0usize;
+        let mut errors = Vec::new();
+        for item in &local {
+            let desired = wanted.contains(&crate::state::name_key(&item.name));
+            if item.enabled == desired {
+                continue;
+            }
+            match mods::set_enabled(&path, &item.name, desired) {
+                Ok(()) => {
+                    if desired {
+                        enabled_now += 1;
+                    } else {
+                        disabled_now += 1;
+                    }
+                }
+                Err(e) => errors.push(format!("{}：{e}", item.name)),
+            }
+        }
+        let missing: Vec<String> = profile
+            .mods
+            .iter()
+            .filter(|n| {
+                let key = crate::state::name_key(n);
+                !local.iter().any(|m| crate::state::name_key(&m.name) == key)
+            })
+            .cloned()
+            .collect();
+
+        // 应用即「站到这个方案上」：之后新装的 Mod 也归它。
+        self.state.hollow_current_profile = profile.name.clone();
+        self.state.hollow_applied_profile = profile.name.clone();
+        if let Err(e) = self.state.save_profiles() {
+            self.state.log_error(format!("记录已应用方案失败：{e}"));
+        }
+        self.state.refresh_mods();
+        self.state.close_detail();
+        self.state.local_selected.clear();
+        self.state.local_anchor = None;
+        self.state.selected_local = None;
+        self.state.log_success(format!(
+            "已应用方案「{}」：启用 {enabled_now} 个，停用 {disabled_now} 个",
+            profile.name
+        ));
+        if !missing.is_empty() {
+            let preview = missing
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("、");
+            let suffix = if missing.len() > 3 { " 等" } else { "" };
+            self.state.log_warning(format!(
+                "方案「{}」有 {} 个 Mod 未安装：{preview}{suffix}（可从在线模组页安装后重新应用）",
+                profile.name,
+                missing.len()
+            ));
+        }
+        for error in errors {
+            self.state.log_error(error);
+        }
+        cx.notify();
+    }
+
+    /// 切换「当前方案」：只换列表和安装归属，不改磁盘上的启用状态。
+    pub fn select_hollow_profile(&mut self, name: &str, cx: &mut Context<Self>) {
+        if !self.state.hollow_profiles.iter().any(|p| p.name == name) {
+            return;
+        }
+        if self.state.hollow_current_profile == name {
+            return;
+        }
+        self.state.hollow_current_profile = name.to_string();
+        self.state.close_detail();
+        self.state.local_selected.clear();
+        self.state.local_anchor = None;
+        self.state.selected_local = None;
+        if let Err(e) = self.state.save_profiles() {
+            self.state.log_error(format!("切换方案失败：{e}"));
+        }
+        cx.notify();
+    }
+
+    /// 打开「新增方案」编辑器：新建出来的方案不带任何 Mod。
+    pub fn begin_profile_new(&mut self, cx: &mut Context<Self>) {
+        self.profile_editor = Some(ProfileEditor::default());
+        let _ = self.profile_name_field.update(cx, |field, cx| field.clear(cx));
+        let _ = self.profile_desc_field.update(cx, |field, cx| field.clear(cx));
+        cx.notify();
+    }
+
+    /// 打开「编辑方案」编辑器：点哪个方案的铅笔图标就编辑哪个，预填名字和描述。
+    pub fn begin_profile_edit(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(profile) = self
+            .state
+            .hollow_profiles
+            .iter()
+            .find(|p| p.name == name)
+            .cloned()
+        else {
+            return;
+        };
+        self.profile_editor = Some(ProfileEditor {
+            original: profile.name.clone(),
+        });
+        let _ = self
+            .profile_name_field
+            .update(cx, |field, cx| field.set_content(profile.name, cx));
+        let _ = self
+            .profile_desc_field
+            .update(cx, |field, cx| field.set_content(profile.description, cx));
+        cx.notify();
+    }
+
+    pub fn cancel_profile_edit(&mut self, cx: &mut Context<Self>) {
+        self.profile_editor = None;
+        let _ = self.profile_name_field.update(cx, |field, cx| field.clear(cx));
+        let _ = self.profile_desc_field.update(cx, |field, cx| field.clear(cx));
+        cx.notify();
+    }
+
+    /// 保存「新增方案 / 编辑方案」：名称必填、描述可选，重名拒绝。
+    pub fn commit_profile_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.profile_editor.clone() else {
+            return;
+        };
+        let name = self.profile_name_field.read(cx).content().trim().to_string();
+        let description = self
+            .profile_desc_field
+            .read(cx)
+            .content()
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            self.state
+                .show_error("方案名不能为空", "给方案起个名字，例如「纯净通关档」。");
+            cx.notify();
+            return;
+        }
+        if name.chars().count() > 24 {
+            self.state.show_error("方案名太长", "请控制在 24 个字符以内。");
+            cx.notify();
+            return;
+        }
+        if description.chars().count() > 60 {
+            self.state.show_error("方案描述太长", "请控制在 60 个字符以内。");
+            cx.notify();
+            return;
+        }
+        let duplicated = self
+            .state
+            .hollow_profiles
+            .iter()
+            .any(|p| p.name == name && p.name != editor.original);
+        if duplicated {
+            self.state.show_error(
+                "方案名重复",
+                format!("已经有叫「{name}」的方案了，换一个名字吧。"),
+            );
+            cx.notify();
+            return;
+        }
+
+        // 写盘失败时整体回滚，避免界面上出现重启后就消失的方案。
+        let snapshot = (
+            self.state.hollow_profiles.clone(),
+            self.state.hollow_current_profile.clone(),
+            self.state.hollow_applied_profile.clone(),
+        );
+        let action;
+        if editor.is_new() {
+            action = "已新增";
+            self.state.hollow_profiles.push(profiles::Profile {
+                name: name.clone(),
+                description,
+                mods: Vec::new(),
+            });
+            // 新建后直接站到新方案上：之后装的 Mod 都归它。
+            self.state.hollow_current_profile = name.clone();
+        } else {
+            action = "已更新";
+            let old_name = editor.original.clone();
+            if let Some(profile) = self
+                .state
+                .hollow_profiles
+                .iter_mut()
+                .find(|p| p.name == old_name)
+            {
+                profile.name = name.clone();
+                profile.description = description;
+            }
+            if self.state.hollow_current_profile == old_name {
+                self.state.hollow_current_profile = name.clone();
+            }
+            if self.state.hollow_applied_profile == old_name {
+                self.state.hollow_applied_profile = name.clone();
+            }
+        }
+
+        match self.state.save_profiles() {
+            Ok(()) => {
+                self.profile_editor = None;
+                let _ = self.profile_name_field.update(cx, |field, cx| field.clear(cx));
+                let _ = self.profile_desc_field.update(cx, |field, cx| field.clear(cx));
+                self.state.close_detail();
+                self.state.local_selected.clear();
+                self.state.local_anchor = None;
+                self.state.selected_local = None;
+                self.state.log_success(format!("{action}方案「{name}」"));
+            }
+            Err(e) => {
+                self.state.hollow_profiles = snapshot.0;
+                self.state.hollow_current_profile = snapshot.1;
+                self.state.hollow_applied_profile = snapshot.2;
+                self.state.show_error("保存方案失败", e);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Mod 被删除后，把它从所有方案的归属列表里清掉，避免应用时一直报「未安装」。
+    fn forget_profile_mods(&mut self, names: &[String]) {
+        let keys: std::collections::HashSet<String> = names
+            .iter()
+            .map(|n| crate::state::name_key(n))
+            .collect();
+        let mut changed = false;
+        for profile in &mut self.state.hollow_profiles {
+            let before = profile.mods.len();
+            profile
+                .mods
+                .retain(|n| !keys.contains(&crate::state::name_key(n)));
+            changed |= profile.mods.len() != before;
+        }
+        if changed {
+            if let Err(e) = self.state.save_profiles() {
+                self.state.log_error(format!("同步方案删除记录失败：{e}"));
+            }
+        }
+    }
+
+    /// 删除方案：只删记录，Mod 本体留在游戏目录；最后一个方案不允许删。
+    pub fn delete_hollow_profile(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self.state.hollow_profiles.len() <= 1 {
+            self.state.show_error(
+                "不能删除最后一个方案",
+                "至少保留一个方案。可以把它改名或清空，不影响已安装的 Mod。",
+            );
+            cx.notify();
+            return;
+        }
+        let snapshot = (
+            self.state.hollow_profiles.clone(),
+            self.state.hollow_current_profile.clone(),
+            self.state.hollow_applied_profile.clone(),
+        );
+        self.state.hollow_profiles.retain(|p| p.name != name);
+        if self.state.hollow_current_profile == name {
+            if let Some(first) = self.state.hollow_profiles.first() {
+                self.state.hollow_current_profile = first.name.clone();
+            }
+        }
+        if self.state.hollow_applied_profile == name {
+            self.state.hollow_applied_profile.clear();
+        }
+        match self.state.save_profiles() {
+            Ok(()) => {
+                self.state.log_warning(format!(
+                    "已删除方案「{name}」；它名下的 Mod 仍留在游戏目录，会归到当前方案"
+                ));
+                self.state.refresh_mods();
+                self.state.close_detail();
+                self.state.local_selected.clear();
+                self.state.local_anchor = None;
+                self.state.selected_local = None;
+            }
+            Err(e) => {
+                self.state.hollow_profiles = snapshot.0;
+                self.state.hollow_current_profile = snapshot.1;
+                self.state.hollow_applied_profile = snapshot.2;
+                self.state.show_error("删除方案失败", e);
+            }
+        }
+        cx.notify();
+    }
+
     /// 本地模组页统一的「更新」入口：列表行（含「有更新」筛选档位）都走这里。
     /// 更新是本地页的原地操作：按名字找到在线包直接安装，不依赖在线列表下标，
     /// 并把当前页面锁在本地页，绝不让更新流程把用户甩到「在线模组」。
@@ -3146,6 +3501,7 @@ impl AppRoot {
                 match crate::backend::mods::remove(&path, &name) {
                     Ok(()) => {
                         self.state.log_warning(format!("已删除 {name}"));
+                        self.forget_profile_mods(std::slice::from_ref(&name));
                         self.state.refresh_mods();
                     }
                     Err(e) => self.state.show_error("删除失败", e),
@@ -3165,8 +3521,10 @@ impl AppRoot {
                 for error in errors {
                     self.state.log_error(error);
                 }
+                self.forget_profile_mods(&names);
                 self.state.refresh_mods();
             }
+            DialogAction::DeleteProfile(name) => self.delete_hollow_profile(&name, cx),
             DialogAction::UninstallSilkMods(keys) => {
                 let path = self.state.silksong_game_path.clone();
                 let mut ok = 0;
@@ -4957,7 +5315,146 @@ impl AppRoot {
     /// 下拉菜单作为最后绘制的浮层，避免被详情卡 / 虚拟列表盖住。
     fn dropdown_overlay(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let origin = self.state.dropdown_origin.clone()?;
-        let mut menu = if self.state.local_sort_open {
+        let mut menu = if self.state.profile_menu_open {
+            // 方案下拉：锚定在选择器正下方，位置固定；每行「编辑 / 应用 / 删除」。
+            let profiles = self.state.hollow_profiles.clone();
+            let current = self.state.hollow_current_profile.clone();
+            let applied = self.state.hollow_applied_profile.clone();
+            let mut content = div()
+                .id("profile-menu-content")
+                .min_h(px(0.))
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .overflow_y_scroll()
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
+            for (index, profile) in profiles.iter().enumerate() {
+                let is_current = profile.name == current;
+                let is_applied = profile.name == applied;
+                let select_name = profile.name.clone();
+                let edit_name = profile.name.clone();
+                let apply_name = profile.name.clone();
+                let delete_name = profile.name.clone();
+                content = content.child(
+                    div()
+                        .id(("profile-menu-row", index))
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(R_SM))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .cursor_pointer()
+                        .when(is_current, |d| d.bg(rgb(ACCENT_SOFT)))
+                        .when(!is_current, |d| d.hover(|s| s.bg(rgb(PANEL_HOVER))))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_hollow_profile(&select_name, cx);
+                            this.state.close_dropdowns();
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .w(px(20.))
+                                .h(px(20.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .when(is_applied, |d| {
+                                    d.bg(rgb(ACCENT)).child(icon("check", 12., 0xFFFFFF))
+                                }),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(
+                                    div()
+                                        .text_size(px(FS_BASE))
+                                        .text_color(rgb(if is_current {
+                                            ACCENT_HOVER
+                                        } else {
+                                            TEXT
+                                        }))
+                                        .child(profile.name.clone()),
+                                )
+                                .when(!profile.description.trim().is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .text_size(px(FS_SM))
+                                            .text_color(rgb(TEXT_FAINT))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .child(profile.description.clone()),
+                                    )
+                                }),
+                        )
+                        .child(
+                            btn_icon("编辑", "edit", Btn::Subtle)
+                                .id(("profile-menu-edit", index))
+                                .h(px(28.))
+                                .px(px(10.))
+                                .flex_shrink_0()
+                                .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.state.close_dropdowns();
+                                    this.begin_profile_edit(&edit_name, cx);
+                                    let handle =
+                                        this.profile_name_field.read(cx).focus_handle().clone();
+                                    window.focus(&handle);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            btn_icon("应用", "play", Btn::Primary)
+                                .id(("profile-menu-apply", index))
+                                .h(px(28.))
+                                .px(px(10.))
+                                .flex_shrink_0()
+                                .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.state.close_dropdowns();
+                                    this.apply_hollow_profile(&apply_name, cx);
+                                })),
+                        )
+                        .child(
+                            btn_icon("删除", "trash", Btn::Danger)
+                                .id(("profile-menu-delete", index))
+                                .h(px(28.))
+                                .px(px(10.))
+                                .flex_shrink_0()
+                                .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.state.close_dropdowns();
+                                    this.state.dialog = Some(Dialog {
+                                        id: this.state.next_dialog_id(),
+                                        title: "删除方案".to_string(),
+                                        body: format!(
+                                            "确定删除方案「{delete_name}」吗？\n\n\
+                                             只删除这条方案记录，已安装的 Mod 不会被删除，\
+                                             它们会归到当前方案。"
+                                        ),
+                                        danger: true,
+                                        confirm_label: Some("删除".to_string()),
+                                        action: DialogAction::DeleteProfile(delete_name.clone()),
+                                        choices: Vec::new(),
+                                    });
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+            dropdown_panel()
+                .id("profile-menu")
+                .w(px(480.))
+                .max_h(px(420.))
+                .overflow_hidden()
+                .child(content)
+        } else if self.state.local_sort_open {
             let mut menu = dropdown_panel()
                 .id("local-sort-menu")
                 .overflow_y_scroll();
@@ -5426,6 +5923,9 @@ impl AppRoot {
                 .size_full()
                 .on_any_mouse_down(cx.listener(|this, _, _, cx| {
                     this.state.close_dropdowns();
+                    // 关键：遮罩吃掉这一次按下，事件不能再漏给底下的元素，
+                    // 否则「再点一下收起」会立刻被当成又一次打开。
+                    cx.stop_propagation();
                     cx.notify();
                 }))
                 .child(menu)
@@ -6817,6 +7317,165 @@ mod tests {
     }
 
     #[test]
+    fn hollow_profiles_are_owned_creatable_editable_and_applyable() {
+        let app = include_str!("app.rs");
+        let code = app.split("#[cfg(test)]").next().unwrap_or(app);
+        for needle in [
+            "pub fn apply_hollow_profile(",
+            "pub fn select_hollow_profile(",
+            "pub fn begin_profile_new(",
+            "pub fn begin_profile_edit(",
+            "pub fn commit_profile_edit(",
+            "pub fn delete_hollow_profile(",
+            "fn sync_profile_before_launch(",
+            "DialogAction::DeleteProfile(name)",
+            "self.state.save_profiles()",
+        ] {
+            assert!(code.contains(needle), "方案功能缺少入口: {needle}");
+        }
+        assert!(
+            !code.contains("fn save_hollow_profile(") && !code.contains("profile_naming_open"),
+            "「保存当前」快照逻辑应彻底移除"
+        );
+
+        let start = code
+            .find("pub fn apply_hollow_profile(")
+            .expect("应有应用方案入口");
+        let end = code[start..]
+            .find("pub fn select_hollow_profile(")
+            .map(|offset| start + offset)
+            .unwrap_or(code.len());
+        let apply = &code[start..end];
+        assert!(
+            apply.contains("mods::set_enabled(") && apply.contains("refresh_mods()"),
+            "应用方案必须真正按方案启停本地 Mod 并刷新列表"
+        );
+        assert!(
+            apply.contains("self.state.hollow_applied_profile = profile.name.clone()"),
+            "应用方案必须记录「已应用」方案，供状态栏显示"
+        );
+        assert!(
+            !apply.contains("Page::Online") && !apply.contains("this.state.page ="),
+            "应用方案是本地操作，不得切页"
+        );
+
+        let launch = code
+            .find("pub fn launch_game(")
+            .expect("应有启动游戏入口");
+        let launch_end = code[launch..]
+            .find("/// 缓存立即可用")
+            .map(|offset| launch + offset)
+            .unwrap_or(code.len());
+        assert!(
+            code[launch..launch_end].contains("self.sync_profile_before_launch(cx)"),
+            "点「开始Mod版游戏」前必须把当前方案同步到磁盘"
+        );
+
+        let local = include_str!("pages/local.rs");
+        let local = local.split("#[cfg(test)]").next().unwrap_or(local);
+        for needle in [
+            "fn hollow_profile_row(",
+            "id(\"profile-select\")",
+            "this.begin_profile_new(cx)",
+            "this.commit_profile_edit(cx)",
+            ".child(self.hollow_profile_row(cx))",
+        ] {
+            assert!(local.contains(needle), "本地页方案条缺少接线: {needle}");
+        }
+        assert!(
+            !local.contains("保存当前"),
+            "本地页不应再出现「保存当前」按钮"
+        );
+        assert!(
+            local.contains("已应用：") || local.contains("当前应用的方案："),
+            "方案条必须有显示当前应用方案的状态栏"
+        );
+        // 新增方案是「图标 + 文字」按钮；应用方案已经移进下拉的每一行。
+        assert!(
+            local.contains("btn_icon(\"新增方案\", \"plus\", Btn::Primary)"),
+            "「新增方案」应是加号图标 + 文字按钮"
+        );
+        assert!(
+            local.contains("icon(\"layers\", 18., ACCENT)")
+                && local.contains("FontWeight::BOLD")
+                && local.contains("text_size(px(FS_LG))"),
+            "「方案」标题要放大加粗并配图标"
+        );
+        assert!(
+            local.contains("profile_menu_open = !was_open")
+                && local.contains("this.state.close_dropdowns();"),
+            "点选择器再点一下要能收起：开合走同一个纯布尔开关"
+        );
+        assert!(
+            local.contains("on_children_prepainted") && local.contains("profile_select_bounds"),
+            "下拉必须锚定在选择器正下方（prepaint 测量 bounds），不随点击点漂移"
+        );
+        let plus_at = local
+            .find("btn_icon(\"新增方案\"")
+            .unwrap_or(usize::MAX);
+        let select_at = local.find(".id(\"profile-select\")").unwrap_or(0);
+        assert!(
+            plus_at < select_at,
+            "「新增方案」按钮要放在方案下拉菜单的左边"
+        );
+        assert!(
+            local.contains("当前应用的方案：") && local.contains("applied_label("),
+            "行尾状态胶囊只写「当前应用的方案：XXX」"
+        );
+        assert!(
+            !local.contains("btn-profile-apply") && !local.contains("应用方案"),
+            "方案栏不再单独放「应用方案」按钮"
+        );
+        assert!(
+            !local.contains("profile-chip") && !local.contains("profile-delete"),
+            "方案列表应收进下拉菜单，不再在页面上无限排胶囊"
+        );
+        assert!(
+            !local.contains("count} 个 Mod"),
+            "方案选择器不应再显示 Mod 数量文字"
+        );
+        let menu_start = code
+            .find("if self.state.profile_menu_open")
+            .expect("应有方案下拉分支");
+        let menu_end = code
+            .find("} else if self.state.local_sort_open {")
+            .unwrap_or(code.len());
+        let menu = &code[menu_start..menu_end];
+        for needle in [
+            "btn_icon(\"编辑\", \"edit\", Btn::Subtle)",
+            "btn_icon(\"应用\", \"play\", Btn::Primary)",
+            "btn_icon(\"删除\", \"trash\", Btn::Danger)",
+            "this.apply_hollow_profile(&apply_name, cx)",
+            "(\"profile-menu-edit\", index)",
+            "(\"profile-menu-apply\", index)",
+            "(\"profile-menu-delete\", index)",
+        ] {
+            assert!(menu.contains(needle), "方案下拉行内按钮缺少: {needle}");
+        }
+        assert!(
+            !menu.contains("个 Mod"),
+            "方案下拉不应写「X 个 Mod」之类的数量文字"
+        );
+        let edit_at = menu.find("(\"profile-menu-edit\"").unwrap_or(usize::MAX);
+        let apply_at = menu.find("(\"profile-menu-apply\"").unwrap_or(0);
+        let delete_at = menu.find("(\"profile-menu-delete\"").unwrap_or(0);
+        assert!(
+            edit_at < apply_at && apply_at < delete_at,
+            "下拉行内按钮顺序应为：编辑 → 应用 → 删除"
+        );
+        // 遮罩按下即收起并拦截事件：这是「再点一下收起」能生效的关键。
+        let catcher_at = code
+            .find(".on_any_mouse_down(cx.listener(|this, _, _, cx| {")
+            .expect("应有下拉遮罩");
+        // 窗口要足够大：遮罩闭包里含中文注释（UTF-8 每字 3 字节），300 字节会截断。
+        let catcher = &code[catcher_at..catcher_at + 500];
+        assert!(
+            catcher.contains("close_dropdowns") && catcher.contains("cx.stop_propagation();"),
+            "下拉遮罩必须在收起后拦截事件，防止底下的按钮又被点一次"
+        );
+    }
+
+    #[test]
     fn local_filtered_update_stays_on_local_page_for_both_games() {
         let hk = include_str!("pages/local.rs");
         let hk = hk.split("#[cfg(test)]").next().unwrap_or(hk);
@@ -7389,6 +8048,12 @@ mod tests {
 
         window
             .update(cx, |root, _, _| {
+                root.state.hollow_profiles = vec![profiles::Profile::new(
+                    profiles::DEFAULT_PROFILE_NAME,
+                    "",
+                )];
+                root.state.hollow_current_profile = profiles::DEFAULT_PROFILE_NAME.into();
+                root.state.hollow_profiles[0].mods = vec!["Alpha".into(), "Beta".into()];
                 root.state.local_mods = vec![
                     LocalMod {
                         name: "Alpha".into(),
