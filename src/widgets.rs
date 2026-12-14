@@ -489,34 +489,78 @@ pub enum Btn {
     Primary,
     Subtle,
     Ghost,
+    Warning,
     Danger,
 }
 
-fn btn_surface(kind: Btn) -> Div {
-    let base = div()
+/// 所有按钮共用的尺寸与圆角，保证 Primary / Warning / Subtle / Disabled 视觉统一。
+fn btn_shape() -> Div {
+    div()
         .flex()
         .items_center()
         .justify_center()
         .gap(px(6.))
         .h(px(30.))
-        .px(px(13.))
+        .px(px(14.))
         .rounded(px(R_MD))
         .text_size(px(FS_BASE))
         .font_weight(FontWeight::MEDIUM)
         .whitespace_nowrap()
-        .cursor_pointer();
+}
+
+fn btn_surface(kind: Btn) -> Div {
+    let base = btn_shape().cursor_pointer();
 
     match kind {
         Btn::Primary => base
             .bg(linear_gradient(
-                100.,
+                110.,
                 linear_color_stop(rgb(ACCENT), 0.),
                 linear_color_stop(rgb(ACCENT_DEEP), 1.),
             ))
+            .border_1()
+            .border_color(rgb(ACCENT_HOVER))
             .text_color(rgb(0xFFFFFF))
-            .hover(|s| s.bg(rgb(ACCENT_HOVER))),
+            .hover(|s| {
+                s.bg(linear_gradient(
+                    110.,
+                    linear_color_stop(rgb(ACCENT_HOVER), 0.),
+                    linear_color_stop(rgb(ACCENT), 1.),
+                ))
+            }),
+        Btn::Warning => base
+            .bg(linear_gradient(
+                110.,
+                linear_color_stop(rgb(ORANGE), 0.),
+                linear_color_stop(rgb(ORANGE_DEEP), 1.),
+            ))
+            .border_1()
+            .border_color(rgb(ORANGE_HOVER))
+            .text_color(rgb(0xFFFFFF))
+            .hover(|s| {
+                s.bg(linear_gradient(
+                    110.,
+                    linear_color_stop(rgb(ORANGE_HOVER), 0.),
+                    linear_color_stop(rgb(ORANGE), 1.),
+                ))
+                .border_color(rgb(WARNING))
+            }),
+        Btn::Danger => base
+            .bg(linear_gradient(
+                110.,
+                linear_color_stop(rgb(DANGER), 0.),
+                linear_color_stop(rgb(DANGER_DEEP), 1.),
+            ))
+            .border_1()
+            .border_color(rgb(DANGER))
+            .text_color(rgb(0xFFFFFF))
+            .hover(|s| s.bg(rgb(DANGER)).border_color(rgb(DANGER))),
         Btn::Subtle => base
-            .bg(rgb(RAISED))
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(rgb(RAISED), 0.),
+                linear_color_stop(rgb(PANEL), 1.),
+            ))
             .border_1()
             .border_color(rgb(BORDER_STRONG))
             .text_color(rgb(TEXT))
@@ -524,12 +568,6 @@ fn btn_surface(kind: Btn) -> Div {
         Btn::Ghost => base
             .text_color(rgb(TEXT_MUTED))
             .hover(|s| s.bg(rgb(PANEL_HOVER)).text_color(rgb(TEXT))),
-        Btn::Danger => base
-            .bg(rgb(DANGER_SOFT))
-            .border_1()
-            .border_color(rgb(DANGER))
-            .text_color(rgb(DANGER))
-            .hover(|s| s.bg(rgb(DANGER_HOVER)).border_color(rgb(DANGER)).text_color(rgb(DANGER))),
     }
 }
 
@@ -544,8 +582,7 @@ pub fn btn_icon(
     kind: Btn,
 ) -> Div {
     let color = match kind {
-        Btn::Primary => 0xFFFFFF,
-        Btn::Danger => DANGER,
+        Btn::Primary | Btn::Warning | Btn::Danger => 0xFFFFFF,
         Btn::Subtle => TEXT,
         Btn::Ghost => TEXT_MUTED,
     };
@@ -556,15 +593,15 @@ pub fn btn_icon(
 
 /// 只有图标的方形按钮，用于工具栏。
 pub fn icon_button(name: &'static str, color: u32) -> Div {
-    div()
-        .size(px(30.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(R_MD))
+    btn_shape()
+        .w(px(30.))
+        .px(px(0.))
         .cursor_pointer()
+        .bg(rgb(RAISED))
+        .border_1()
+        .border_color(rgb(BORDER_STRONG))
         .text_color(rgb(color))
-        .hover(|s| s.bg(rgb(PANEL_HOVER)))
+        .hover(|s| s.bg(rgb(PANEL_HOVER)).border_color(rgb(ACCENT)))
         .child(icon(name, 16., color))
 }
 
@@ -647,40 +684,20 @@ pub fn path_box(text: impl Into<gpui::SharedString>) -> Div {
 
 /// 不可点击的按钮（版本不符 / 有任务在执行）。
 pub fn btn_disabled(text: impl Into<gpui::SharedString>) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(6.))
-        .h(px(30.))
-        .px(px(13.))
-        .rounded(px(R_MD))
-        .bg(rgb(PANEL))
+    btn_shape()
+        .bg(rgb(BG_SOFT))
         .border_1()
         .border_color(rgb(BORDER))
-        .text_size(px(FS_BASE))
-        .font_weight(FontWeight::MEDIUM)
-        .whitespace_nowrap()
         .text_color(rgb(TEXT_FAINT))
         .child(text.into())
 }
 
 /// 带图标的禁用按钮，和 `btn_icon` 的图标位置保持一致。
 pub fn btn_disabled_icon(text: impl Into<gpui::SharedString>, icon_name: &'static str) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(6.))
-        .h(px(30.))
-        .px(px(13.))
-        .rounded(px(R_MD))
-        .bg(rgb(PANEL))
+    btn_shape()
+        .bg(rgb(BG_SOFT))
         .border_1()
         .border_color(rgb(BORDER))
-        .text_size(px(FS_BASE))
-        .font_weight(FontWeight::MEDIUM)
-        .whitespace_nowrap()
         .text_color(rgb(TEXT_FAINT))
         .child(icon(icon_name, 14., TEXT_FAINT))
         .child(text.into())
@@ -831,6 +848,52 @@ pub fn qrcode(data: &str, size: f32) -> Div {
 mod tests {
     use super::dragged_offset;
     use crate::theme::SCROLL_GUTTER;
+
+    #[test]
+    fn solid_buttons_use_unified_surface() {
+        let src = include_str!("widgets.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+
+        let shape_start = code.find("fn btn_shape(").expect("应有按钮统一外形");
+        let shape_end = code.find("fn btn_surface(").expect("应有按钮样式入口");
+        let shape = &code[shape_start..shape_end];
+        assert!(shape.contains(".h(px(30.))"));
+        assert!(shape.contains(".rounded(px(R_MD))"));
+        assert!(shape.contains(".font_weight(FontWeight::MEDIUM)"));
+
+        let start = shape_end;
+        let end = code.find("pub fn btn(").expect("应有按钮组件");
+        let block = &code[start..end];
+        let names = [
+            "Btn::Primary",
+            "Btn::Warning",
+            "Btn::Danger",
+            "Btn::Subtle",
+            "Btn::Ghost",
+        ];
+        let positions: Vec<usize> = names
+            .iter()
+            .map(|name| block.find(name).unwrap_or_else(|| panic!("缺少 {name}")))
+            .collect();
+        for index in 0..3 {
+            let solid = names[index];
+            let variant = &block[positions[index]..positions[index + 1]];
+            assert!(variant.contains("linear_gradient("), "{solid} 应为实心渐变");
+            assert!(variant.contains(".border_1()"), "{solid} 应有统一描边");
+            assert!(variant.contains(".text_color(rgb(0xFFFFFF))"), "{solid} 应为白色文字");
+        }
+        assert!(block.contains("linear_color_stop(rgb(ORANGE), 0.)"));
+        assert!(block.contains("linear_color_stop(rgb(ORANGE_DEEP), 1.)"));
+        assert!(!block.contains("bg(rgb(ORANGE_SOFT))"), "更新按钮不能再是软底描边");
+
+        let icon_start = code.find("pub fn btn_icon(").expect("应有图标按钮组件");
+        let icon_end = code.find("pub fn icon_button(").expect("应有纯图标按钮组件");
+        let icon_block = &code[icon_start..icon_end];
+        assert!(
+            icon_block.contains("Btn::Primary | Btn::Warning | Btn::Danger => 0xFFFFFF"),
+            "实心按钮图标必须统一为白色"
+        );
+    }
 
     #[test]
     fn progress_label_keeps_status_whole_and_percent() {

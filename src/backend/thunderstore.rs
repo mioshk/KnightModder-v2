@@ -375,7 +375,10 @@ fn ju64(value: &Value, key: &str) -> u64 {
 }
 
 fn cache_path() -> PathBuf {
-    config::silksong_cache_dir().join(format!("thunderstore-{COMMUNITY}.cache.json"))
+    // v2：旧文件名里的条目被旧版 merge_mods 锁死成首次下载的 updated/version，
+    // 首屏用它排序、后台刷新后再按新值重排会瞬间跳变。换名让旧缓存一次性作废，
+    // 由启动静默拉取重新写入「新值胜出」的缓存。
+    config::silksong_cache_dir().join(format!("thunderstore-{COMMUNITY}.cache.v2.json"))
 }
 
 fn filters_cache_path() -> PathBuf {
@@ -450,16 +453,6 @@ fn list_meta_from_page(page: &ThunderListPage) -> ThunderListMeta {
             .to_string(),
         saved_at: now_secs(),
     }
-}
-
-/// 只取第一页的轻量指纹；总数或最新更新时间变了才需要全量刷新。
-pub fn fetch_listing_meta() -> Result<ThunderListMeta, String> {
-    let first = fetch_page_raw(1, &ThunderListFilter::default())?;
-    Ok(list_meta_from_page(&first))
-}
-
-pub fn cache_meta_matches(cached: &ThunderListMeta, fresh: &ThunderListMeta) -> bool {
-    cached.total == fresh.total && cached.newest_updated == fresh.newest_updated
 }
 
 fn detail_cache_path(namespace: &str, name: &str) -> PathBuf {
@@ -699,7 +692,11 @@ pub fn version_from_icon_url(url: &str) -> String {
 fn merge_mods(existing: Vec<ThunderMod>, incoming: Vec<ThunderMod>) -> Vec<ThunderMod> {
     let mut seen = HashSet::new();
     let mut list = Vec::new();
-    for m in existing.into_iter().chain(incoming) {
+    // 新拉取的数据必须覆盖缓存同名条目：否则 updated/version/download_count 会被
+    // 首次写入的旧值永久锁死。启动时先渲染旧缓存排序、后台拉取完成后又按新值重排，
+    // 用户就会看到列表顺序瞬间跳变，「已安装」也会误跳成「更新」。
+    // incoming 在前保证新值胜出；只在服务端这次没返回的缓存条目留作兜底。
+    for m in incoming.into_iter().chain(existing) {
         if seen.insert(m.key().to_ascii_lowercase()) {
             list.push(m);
         }
@@ -3640,33 +3637,44 @@ mod tests {
         );
         assert_eq!(page.mods.len(), page.total);
         assert!(!page.mods.is_empty());
-
-        // 全量拉取后写下的指纹，必须能被启动时的单页检查判定为未变化。
-        let cached_meta = load_cache_meta();
-        let fresh_meta = fetch_listing_meta().expect("轻量指纹检查失败");
-        assert!(cache_meta_matches(&cached_meta, &fresh_meta));
-        println!("startup check matches cached fingerprint: {cached_meta:?}");
     }
 
     #[test]
-    fn listing_meta_tracks_newest_update_and_fingerprint_ignores_save_time() {
-        let page = ThunderListPage {
-            mods: vec![
-                ThunderMod { updated: "2026-12-01".into(), ..Default::default() },
-                ThunderMod { updated: "2026-12-08".into(), ..Default::default() },
-                ThunderMod { updated: "2026-12-05".into(), ..Default::default() },
-            ],
-            page: 1,
-            total: 472,
+    fn merge_mods_fresh_listing_overrides_stale_cache_fields() {
+        let stale = ThunderMod {
+            namespace: "ns".into(),
+            name: "demo".into(),
+            updated: "2020-01-01T00:00:00Z".into(),
+            version: "1.0.0".into(),
+            download_count: 10,
+            ..Default::default()
         };
-        let cached = list_meta_from_page(&page);
-        assert_eq!(cached.total, 472);
-        assert_eq!(cached.newest_updated, "2026-12-08");
+        let fresh = ThunderMod {
+            namespace: "ns".into(),
+            name: "demo".into(),
+            updated: "2026-12-14T00:00:00Z".into(),
+            version: "2.0.0".into(),
+            download_count: 999,
+            ..Default::default()
+        };
+        // 服务端这次没返回的缓存条目必须保留兜底，但同名字段以新数据为准，
+        // 否则缓存被旧值锁死，启动渲染与后台刷新排序不一致产生瞬间跳变。
+        let only_cached = ThunderMod {
+            namespace: "ns".into(),
+            name: "old-only".into(),
+            ..Default::default()
+        };
+        let mut merged = merge_mods(vec![stale, only_cached.clone()], vec![fresh]);
+        assert_eq!(merged.len(), 2);
+        let demo = merged.iter().find(|m| m.name == "demo").unwrap();
+        assert_eq!(demo.updated, "2026-12-14T00:00:00Z");
+        assert_eq!(demo.version, "2.0.0");
+        assert_eq!(demo.download_count, 999);
+        assert!(merged.iter().any(|m| m.name == "old-only"));
 
-        let fresh = ThunderListMeta { saved_at: cached.saved_at + 999, ..cached.clone() };
-        assert!(cache_meta_matches(&cached, &fresh));
-        let changed = ThunderListMeta { newest_updated: "2026-12-09".into(), ..fresh };
-        assert!(!cache_meta_matches(&cached, &changed));
+        // 同名只保留一条，不因合并而重复。
+        merged.retain(|m| m.name == "demo");
+        assert_eq!(merged.len(), 1);
     }
 
     #[test]

@@ -1,0 +1,6 @@
+# 统一换行策略：仓库内一律存 LF，Windows 工作区按 Git 默认检出。
+* text=auto
+
+# cargo 重写 Cargo.lock 时用 LF；固定为 LF，避免每次版本更新都报
+# "LF will be replaced by CRLF the next time Git touches it"。
+Cargo.lock text eol=lf

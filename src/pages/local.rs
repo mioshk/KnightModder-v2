@@ -45,14 +45,22 @@ impl AppRoot {
             .iter()
             .filter(|m| mods::has_note_data(&game_path, &m.name))
             .count();
+        // 「有更新」数量按全量本地模组统计，和其余档位口径一致，不受当前筛选影响。
+        let outdated = self
+            .state
+            .local_mods
+            .iter()
+            .filter(|m| self.state.online_update_for(&m.name).is_some())
+            .count();
 
         let mut chips = row().gap(px(2.));
-        let labels = common::filter_labels(total, enabled, noted);
+        let labels = common::filter_labels(total, enabled, outdated, noted);
         for (value, label) in [
             (Filter::All, labels[0].clone()),
             (Filter::Enabled, labels[1].clone()),
             (Filter::Disabled, labels[2].clone()),
-            (Filter::Noted, labels[3].clone()),
+            (Filter::Outdated, labels[3].clone()),
+            (Filter::Noted, labels[4].clone()),
         ] {
             chips = chips.child(
                 chip(label, filter == value)
@@ -108,7 +116,7 @@ impl AppRoot {
             );
         }
 
-        for (index, ((name, cn, is_enabled, version, _is_dir, source), update_to)) in
+        for (index, ((name, cn, is_enabled, _version, _is_dir, source), update_to)) in
             visible.into_iter().zip(updates).enumerate()
         {
             let is_selected = self
@@ -122,16 +130,13 @@ impl AppRoot {
             let name_for_update = name.clone();
             let name_for_detail = name.clone();
 
+            // 与丝之歌本地页保持一致：行内不再放版本文字徽章，
+            // 有更新只由左侧「更新」按钮表达。
             let mut badges: Vec<AnyElement> = Vec::new();
-            if let Some(update) = update_to.clone() {
-                let text = crate::state::version_transition(&version, Some(&update));
-                badges.push(
-                    badge(format!("待更新 {text}"), WARNING, WARNING_SOFT).into_any_element(),
-                );
-            }
             badges.push(common::source_badge(source));
-            // 下载期间把「更新」按钮换成行内进度，留在本地页也能看到状态。
-            let trailing = if let Some(task) = self.state.online_task_for(&name) {
+            // 下载期间把「更新」按钮换成行内进度；两者都放在行最左侧，
+            // 不挤占右侧「一键安装 / 手动安装」来源徽章的位置。
+            let update = if let Some(task) = self.state.online_task_for(&name) {
                 Some(
                     div()
                         .w(px(140.))
@@ -144,17 +149,7 @@ impl AppRoot {
                     let name_for_update = name_for_update.clone();
                     common::row_update_button("update", index).on_click(cx.listener(
                         move |this, _, _, cx| {
-                            if !this.install_online_named(&name_for_update, cx) {
-                                this.state.show_error(
-                                    "在线目录里没有这个 Mod",
-                                    format!(
-                                        "「{name_for_update}」不在当前在线目录中，\
-                                         可能已下架。可以到「在线模组」搜索，\
-                                         或手动下载后从「手动安装Mod」导入。"
-                                    ),
-                                );
-                            }
-                            cx.notify();
+                            this.update_local_mod(&name_for_update, cx);
                         }))
                         .into_any_element()
                 })
@@ -170,7 +165,7 @@ impl AppRoot {
                     primary: name.clone(),
                     secondary: cn.clone(),
                     badges,
-                    trailing,
+                    update,
                 },
                 common::LocalRowCallbacks {
                     left_down: Arc::new(

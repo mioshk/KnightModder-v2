@@ -1,6 +1,6 @@
 [package]
 name = "knightmodder"
-version = "2.1.7"
+version = "2.1.8"
 edition = "2021"
 description = "KnightModder - Hollow Knight mod manager (Rust + gpui)"
 

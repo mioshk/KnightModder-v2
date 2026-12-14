@@ -16,7 +16,9 @@ use crate::backend::thunderstore::{self, ThunderMod};
 use crate::backend::{art, config, launch, mods};
 use crate::pages::detail::DetailSections;
 use crate::pages::local_common as common;
-use crate::state::{version_transition, DetailTarget, Dialog, DialogAction};
+use crate::state::{
+    version_transition, DetailTarget, Dialog, DialogAction, OnlineInstallFilter,
+};
 use crate::theme::*;
 use crate::widgets::*;
 
@@ -305,12 +307,11 @@ impl AppRoot {
             .silk
             .filtered_installed()
             .into_iter()
-            .filter(|record| {
-                self.state.silk.local_kind != 3
-                    || mods::has_note_data(
-                        &self.state.silksong_game_path,
-                        &record.key,
-                    )
+            .filter(|record| match self.state.silk.local_kind {
+                // 3 = 笔记，4 = 有更新；其余档位在 filtered_installed() 里处理，这里放行。
+                3 => mods::has_note_data(&self.state.silksong_game_path, &record.key),
+                4 => self.state.silk_update_for(&record.key).is_some(),
+                _ => true,
             })
             .map(|record| {
                 let icon = mod_info
@@ -380,8 +381,9 @@ impl AppRoot {
                 if framework { " · 框架" } else { "" },
                 version_transition(&version, update_to.as_deref())
             );
-            // 下载期间把「更新」按钮换成行内进度，留在本地页也能看到状态。
-            let trailing = if let Some(task) = self.state.silk.tasks.get(&key) {
+            // 下载期间把「更新」按钮换成行内进度；两者都放在行最左侧，
+            // 不挤占右侧「一键安装 / 手动安装」来源徽章的位置。
+            let update = if let Some(task) = self.state.silk.tasks.get(&key) {
                 Some(
                     div()
                         .w(px(140.))
@@ -394,7 +396,7 @@ impl AppRoot {
                     let key_for_update = key_for_update.clone();
                     common::row_update_button("silk-update", index)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.update_silk(key_for_update.clone(), cx);
+                            this.update_local_silk_mod(key_for_update.clone(), cx);
                         }))
                         .into_any_element()
                 })
@@ -410,7 +412,7 @@ impl AppRoot {
                     primary: name,
                     secondary,
                     badges: vec![common::source_badge(source)],
-                    trailing,
+                    update,
                 },
                 common::LocalRowCallbacks {
                     left_down: Arc::new(
@@ -594,24 +596,32 @@ impl AppRoot {
                 ),
             );
 
-        // 第二行：与空洞骑士一致的全部 / 已启用 / 已停用 / 笔记。
+        // 第二行：与空洞骑士一致的全部 / 已启用 / 已停用 / 有更新 / 笔记。
         let kind = self.state.silk.local_kind;
         let silk_game_path = self.state.silksong_game_path.clone();
         let noted = installed
             .iter()
             .filter(|r| mods::has_note_data(&silk_game_path, &r.key))
             .count();
+        // 「有更新」数量按全量安装记录统计，与其余档位一致，不受当前筛选影响。
+        let outdated = installed
+            .iter()
+            .filter(|r| self.state.silk_update_for(&r.key).is_some())
+            .count();
         let labels = common::filter_labels(
             installed.len(),
             installed.iter().filter(|r| r.enabled).count(),
+            outdated,
             noted,
         );
         let mut chips = row().gap(px(2.)).flex_shrink_0();
+        // 笔记仍用 3（与过滤链一致），新增「有更新」用 4，避免改动既有取值。
         for (value, label) in [
             (0u8, labels[0].clone()),
             (1, labels[1].clone()),
             (2, labels[2].clone()),
-            (3, labels[3].clone()),
+            (4, labels[3].clone()),
+            (3, labels[4].clone()),
         ] {
             chips = chips.child(
                 chip(label, kind == value)
@@ -996,7 +1006,7 @@ impl AppRoot {
                         Btn::Primary,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.update_silk(key_for_update.clone(), cx);
+                        this.update_local_silk_mod(key_for_update.clone(), cx);
                     })),
                 )
             })
@@ -1183,7 +1193,7 @@ impl AppRoot {
                     )
                     .into_any_element()
             } else if update_to.is_some() {
-                btn("更新", Btn::Subtle)
+                btn("更新", Btn::Warning)
                     .w(px(64.))
                     .id(("silk-online-row-action", index))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1411,28 +1421,32 @@ impl AppRoot {
                     .child(
                         row()
                             .gap(px(10.))
+                            .flex_wrap()
                             .items_center()
                             .child(icon("box", 17., ACCENT))
                             .child(title("模组列表"))
-                            .child(div().flex_1())
+                            // 与本地模组页一致：安装状态横排标签紧跟在标题右侧。
                             .child({
                                 let labels = self.state.silk_install_labels();
-                                let label =
-                                    labels[self.state.silk_install_filter as usize].clone();
-                                btn(format!("{label}  ▾"), Btn::Subtle)
-                                    .id("btn-silk-install-filter")
-                                    .on_click(cx.listener(
-                                        |this, event: &gpui::ClickEvent, _, cx| {
-                                            let pos = event.position();
-                                            this.state.close_dropdowns();
-                                            this.state.dropdown_origin = Some(gpui::point(
-                                                pos.x - px(70.),
-                                                pos.y + px(20.),
-                                            ));
-                                            this.state.silk_install_filter_open = true;
-                                            cx.notify();
-                                        },
-                                    ))
+                                let current = self.state.silk_install_filter;
+                                let mut chips = row().gap(px(2.));
+                                for (index, (value, label)) in OnlineInstallFilter::ALL
+                                    .iter()
+                                    .zip(labels)
+                                    .enumerate()
+                                {
+                                    let value = *value;
+                                    chips = chips.child(
+                                        chip(label, current == value)
+                                            .id(("silk-install-chip", index))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.state.silk_install_filter = value;
+                                                this.state.silk.selected = None;
+                                                cx.notify();
+                                            })),
+                                    );
+                                }
+                                chips
                             }),
                     )
                     .child(
@@ -1684,7 +1698,7 @@ impl AppRoot {
                     .into_any_element()
             } else if let Some(update) = update_to.clone() {
                 let update_key = key.clone();
-                btn_icon(format!("更新到 v{update}"), "download", Btn::Primary)
+                btn_icon(format!("更新到 v{update}"), "download", Btn::Warning)
                     .w_full()
                     .id("silk-online-install")
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -2092,10 +2106,22 @@ mod tests {
             "列表标题必须用与顶部相同的图标尺寸/间距，并随 18px 列表边距一起对齐"
         );
         assert!(
-            code.contains("btn-silk-install-filter")
+            code.contains("silk-install-chip")
                 && code.contains("silk_install_labels()")
+                && code.contains("chip(label, current == value)")
+                && !code.contains("btn-silk-install-filter")
                 && !code.contains("faint(format!(\"{} / {total}\", rows.len()))"),
-            "模组列表右侧应是带数量的安装状态下拉，不再是 x/total 文本"
+            "模组列表右侧应是和本地页同款的横排安装状态标签，不再是下拉或 x/total 文本"
+        );
+        let title_at = code
+            .find("title(\"模组列表\")")
+            .expect("应有模组列表标题");
+        let chip_at = code
+            .find("silk-install-chip")
+            .expect("应有安装状态标签");
+        assert!(
+            !code[title_at..chip_at].contains("flex_1()"),
+            "安装状态标签必须紧贴「模组列表」标题右侧，不能被占位撑到最右边"
         );
         assert!(
             code.contains(".silk_filtered()") && !code.contains(".silk\n            .filtered()"),
@@ -2103,19 +2129,11 @@ mod tests {
         );
         let app = include_str!("../app.rs");
         let app = app.split("#[cfg(test)]").next().unwrap_or(app);
-        let install_start = app
-            .find("} else if self.state.silk_install_filter_open {")
-            .expect("应有丝之歌安装状态下拉");
-        let install_end = app[install_start..]
-            .find("} else if self.state.online_sort_open {")
-            .map(|offset| install_start + offset)
-            .unwrap_or(app.len());
-        let install = &app[install_start..install_end];
         assert!(
-            install.contains("silk-install-filter-menu")
-                && install.contains("silk_install_labels()")
-                && install.contains("silk-install-filter-option"),
-            "丝之歌安装状态下拉应列出全部/已安装/未安装/待更新及各自数量"
+            !app.contains("silk_install_filter_open")
+                && !app.contains("silk-install-filter-menu")
+                && !app.contains("silk-install-filter-option"),
+            "丝之歌安装状态已改成横排标签，不能再保留下拉菜单"
         );
         let widgets = include_str!("../widgets.rs");
         let widgets = widgets.split("#[cfg(test)]").next().unwrap_or(widgets);
@@ -2165,7 +2183,7 @@ mod tests {
         let code = src.split("#[cfg(test)]").next().unwrap_or(src);
         for needle in [
             "(\"silk-online-row-action\", index)",
-            "btn(\"更新\", Btn::Subtle)",
+            "btn(\"更新\", Btn::Warning)",
             "btn_disabled(\"已安装\")",
             "btn(\"安装\", Btn::Primary)",
             "this.install_silk(install_key.clone(), cx)",
@@ -2196,6 +2214,10 @@ mod tests {
             detail.contains("btn_icon(\"安装\", \"download\", Btn::Primary)")
                 && detail.contains("this.install_silk(install_key.clone(), cx)"),
             "详情打开时就应显示可点击的安装按钮"
+        );
+        assert!(
+            detail.contains("btn_icon(format!(\"更新到 v{update}\"), \"download\", Btn::Warning)"),
+            "详情更新按钮应使用醒目的橙色样式"
         );
     }
 

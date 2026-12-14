@@ -3,7 +3,9 @@
 //! - 安装包来自 GitHub `hk-modding/api` 的最新 release（走国内代理），按运行平台选 zip；
 //! - 下载后缓存在 `<下载目录>/api/`，用户删掉后下次点安装会重新下载；
 //! - 首次安装前把当前原版 `Assembly-CSharp.dll` 备份到游戏目录的 `hollow_knight_Data/Managed/`；
-//! - 还原时优先用这个备份，备份缺失才退回随软件分发的原版 dll。
+//! - 安装完成后把 Modding API 版 `Assembly-CSharp.dll` 也备份在同一个 Managed 目录，
+//!   下载目录里的 API 包被删掉后，下次安装可直接用这份备份，不必重新下载；
+//! - 还原时优先用原版备份，备份缺失才退回随软件分发的原版 dll。
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +25,8 @@ use crate::backend::{Msg, MsgLevel, Reporter};
 const BUILTIN_VANILLA_DLL: &str = "Assembly-CSharp.1.5.78.vanilla.dll";
 const DLL_NAME: &str = "Assembly-CSharp.dll";
 const BACKUP_DLL: &str = "Assembly-CSharp.vanilla.backup.dll";
+/// Modding API 版 dll 的备份：安装包被删掉时也用它直接恢复安装。
+const MODDED_BACKUP_DLL: &str = "Assembly-CSharp.moddingapi.backup.dll";
 
 /// GitHub API 不可用时的兜底：当前 release 的资产名和官方 sha256。
 const FALLBACK_ASSETS: &[(&str, &str, &str, u64)] = &[
@@ -135,6 +139,21 @@ fn api_sha_path(zip: &Path) -> PathBuf {
 /// 备份直接放在游戏自己的 Managed 目录里，和 Assembly-CSharp.dll 同目录。
 fn backup_dll_path(game_path: &str) -> PathBuf {
     managed_dir(Path::new(game_path)).join(BACKUP_DLL)
+}
+
+/// Modding API 版 dll 的备份路径：同样放在 Managed，和原版备份并列。
+fn modded_backup_dll_path(game_path: &str) -> PathBuf {
+    managed_dir(Path::new(game_path)).join(MODDED_BACKUP_DLL)
+}
+
+/// 点击安装前用：Managed 里已有可用的 Modding API 版 dll 备份时，
+/// 即使下载目录里的 API 包被删掉也不需要重新下载。
+pub fn has_modded_backup(game_path: &str) -> bool {
+    if game_path.trim().is_empty() {
+        return false;
+    }
+    let path = modded_backup_dll_path(game_path);
+    path.is_file() && is_modded_dll(&path)
 }
 
 struct ReleaseAsset {
@@ -367,6 +386,32 @@ fn ensure_vanilla_backup(game_path: &str, report: Reporter<'_>) -> Result<PathBu
     Err("无法备份原版 Assembly-CSharp.dll：当前 dll 已被注入，且没有可用的原版 dll".to_string())
 }
 
+/// 安装完成后把 Modding API 版 dll 备份一份：下次下载包不在时直接复制它，
+/// 不再联网下载、也不再解压。备份失败不影响本次安装，只提示一行警告。
+fn save_modded_backup(game_path: &str, report: Reporter<'_>) {
+    let managed = managed_dir(Path::new(game_path));
+    let current = managed.join(DLL_NAME);
+    if !current.is_file() || !is_modded_dll(&current) {
+        return;
+    }
+    let backup = modded_backup_dll_path(game_path);
+    if backup.is_file() {
+        let same = match (version::sha256_file(&current), version::sha256_file(&backup)) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b),
+            _ => false,
+        };
+        if same {
+            return;
+        }
+    }
+    match std::fs::copy(&current, &backup) {
+        Ok(_) => report(Msg::success("已备份 Modding API 版 Assembly-CSharp.dll")),
+        Err(e) => report(Msg::warning(format!(
+            "备份 Modding API 版 Assembly-CSharp.dll 失败（不影响本次启动）：{e}"
+        ))),
+    }
+}
+
 /// 安装 / 启用 Modding API，并把下载进度回传给界面。
 /// 已启用时是幂等的，不会重复解压。
 pub fn install(
@@ -396,11 +441,26 @@ pub fn install(
     }
 
     ensure_vanilla_backup(game_path, report)?;
+
+    // 下载包可能已被用户删掉：Managed 里有 Modding API 版 dll 备份时直接还原安装，
+    // 完全不联网、也不解压。
+    if has_modded_backup(game_path) {
+        let target = managed.join(DLL_NAME);
+        std::fs::copy(modded_backup_dll_path(game_path), &target)
+            .map_err(|e| format!("从本地 Modding API 备份恢复安装失败：{e}"))?;
+        report(Msg::success(
+            "已用本地 Modding API 备份完成安装，无需重新下载",
+        ));
+        return Ok(());
+    }
+
     let zip_path = ensure_api_zip(report, progress, control)?;
     if !fsutil::is_zip(&zip_path) {
         return Err("下载的 Modding API 安装包不是有效 zip，请删除后重试".to_string());
     }
     fsutil::unzip_to(&zip_path, &managed)?;
+    // 解压出的 Modding API 版 dll 也留一份在 Managed，供下次离线恢复。
+    save_modded_backup(game_path, report);
     report(Msg::success("Modding API 安装完成，可以启动游戏了"));
     Ok(())
 }
@@ -508,6 +568,61 @@ mod tests {
         assert_eq!(
             path.parent().unwrap().parent().unwrap().file_name().unwrap(),
             "hollow_knight_Data"
+        );
+    }
+
+    #[test]
+    fn modded_backup_lives_in_managed_dir() {
+        let path = modded_backup_dll_path("game");
+        assert_eq!(path.file_name().unwrap(), MODDED_BACKUP_DLL);
+        assert_eq!(path.parent().unwrap().file_name().unwrap(), "Managed");
+    }
+
+    #[test]
+    fn modded_backup_is_recognized_without_download_cache() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let game = std::env::temp_dir().join(format!("km-api-modded-backup-{nanos}"));
+        let managed = managed_dir(&game);
+        std::fs::create_dir_all(&managed).unwrap();
+        let game_path = game.to_string_lossy().to_string();
+
+        std::fs::write(managed.join(DLL_NAME), b"vanilla assembly").unwrap();
+        assert!(!has_modded_backup(&game_path), "原版 dll 不能被当成 API 备份");
+
+        std::fs::write(modded_backup_dll_path(&game_path), b"ModHooks.ModLoader").unwrap();
+        assert!(
+            has_modded_backup(&game_path),
+            "Managed 里的 Modding API 版 dll 备份应被识别"
+        );
+
+        std::fs::remove_dir_all(&game).unwrap();
+    }
+
+    #[test]
+    fn install_reuses_modded_backup_before_any_download() {
+        let src = include_str!("api.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = code.find("pub fn install(").expect("应有安装入口");
+        let end = code[start..]
+            .find("pub enum RestoreOutcome")
+            .map(|offset| start + offset)
+            .unwrap_or(code.len());
+        let block = &code[start..end];
+
+        let backup_at = block
+            .find("has_modded_backup(game_path)")
+            .expect("安装应先查 Modding API 版 dll 备份");
+        let download_at = block.find("ensure_api_zip(").expect("应有下载/缓存逻辑");
+        assert!(
+            backup_at < download_at,
+            "有 Managed 备份时必须先走离线还原，不能先下载 API 包"
+        );
+        assert!(
+            block.contains("save_modded_backup(game_path, report)"),
+            "解压安装完成后必须把 Modding API 版 dll 备份到 Managed"
         );
     }
 }

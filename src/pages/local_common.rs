@@ -252,7 +252,8 @@ pub(crate) struct LocalRowContent {
     pub primary: String,
     pub secondary: String,
     pub badges: Vec<AnyElement>,
-    pub trailing: Option<AnyElement>,
+    /// 更新按钮 / 下载进度，紧贴「一键安装 / 手动安装」来源徽章左侧。
+    pub update: Option<AnyElement>,
 }
 
 /// 列表容器统一用 2px 行距，两个游戏的「两个 Mod 之间」从此完全一致。
@@ -282,7 +283,7 @@ pub(crate) fn local_row(
         primary,
         secondary,
         badges,
-        trailing,
+        update,
     } = content;
     let LocalRowCallbacks {
         left_down,
@@ -325,12 +326,13 @@ pub(crate) fn local_row(
                 ),
         )
         .child(div().flex_1());
+    // 更新按钮紧贴「一键安装 / 手动安装」来源徽章左侧：只占据徽章区最左一个槽，
+    // 不会跑到行首，也不会挤掉来源徽章。下载进度同样留在这个位置。
+    pick = pick.when_some(update, |d, update| d.child(update));
     for badge in badges {
         pick = pick.child(badge);
     }
     let pick = pick
-        // 更新按钮放在状态左边：有更新和无更新的行，右侧「已启用」始终对齐。
-        .when_some(trailing, |d, trailing| d.child(trailing))
         .child(
             row()
                 .gap(px(5.))
@@ -380,12 +382,18 @@ pub(crate) fn local_row(
         .into_any_element()
 }
 
-/// 四档筛选的统一文案口径：全部 / 已启用 / 已停用 / 笔记，数量都来自同一处计算。
-pub(crate) fn filter_labels(total: usize, enabled: usize, noted: usize) -> [String; 4] {
+/// 五档筛选的统一文案口径：全部 / 已启用 / 已停用 / 有更新 / 笔记，数量都来自同一处计算。
+pub(crate) fn filter_labels(
+    total: usize,
+    enabled: usize,
+    outdated: usize,
+    noted: usize,
+) -> [String; 5] {
     [
         format!("全部 {total}"),
         format!("已启用 {enabled}"),
         format!("已停用 {}", total.saturating_sub(enabled)),
+        format!("有更新 {outdated}"),
         format!("笔记 {noted}"),
     ]
 }
@@ -502,16 +510,18 @@ mod tests {
     #[test]
     fn filter_labels_keep_disabled_count_non_negative() {
         assert_eq!(
-            filter_labels(5, 2, 3),
+            filter_labels(5, 2, 1, 3),
             [
                 "全部 5".to_string(),
                 "已启用 2".to_string(),
                 "已停用 3".to_string(),
+                "有更新 1".to_string(),
                 "笔记 3".to_string(),
             ]
         );
-        assert_eq!(filter_labels(1, 2, 0)[2], "已停用 0");
-        assert_eq!(filter_labels(1, 2, 0)[3], "笔记 0");
+        assert_eq!(filter_labels(1, 2, 0, 0)[2], "已停用 0");
+        assert_eq!(filter_labels(1, 2, 0, 0)[3], "有更新 0");
+        assert_eq!(filter_labels(1, 2, 0, 0)[4], "笔记 0");
     }
 
     #[test]
@@ -659,6 +669,29 @@ mod tests {
     }
 
     #[test]
+    fn local_filter_has_outdated_tab_between_disabled_and_noted() {
+        let hk = include_str!("local.rs");
+        let hk = hk.split("#[cfg(test)]").next().unwrap_or(hk);
+        let disabled = hk.find("(Filter::Disabled, labels[2].clone())").unwrap();
+        let outdated = hk.find("(Filter::Outdated, labels[3].clone())").unwrap();
+        let noted = hk.find("(Filter::Noted, labels[4].clone())").unwrap();
+        assert!(
+            disabled < outdated && outdated < noted,
+            "空洞骑士筛选栏必须是 已停用 → 有更新 → 笔记"
+        );
+
+        let silk = include_str!("silksong.rs");
+        let silk = silk.split("#[cfg(test)]").next().unwrap_or(silk);
+        let disabled = silk.find("(2, labels[2].clone())").unwrap();
+        let outdated = silk.find("(4, labels[3].clone())").unwrap();
+        let noted = silk.find("(3, labels[4].clone())").unwrap();
+        assert!(
+            disabled < outdated && outdated < noted,
+            "丝之歌筛选栏必须是 已停用 → 有更新 → 笔记"
+        );
+    }
+
+    #[test]
     fn local_pages_put_mod_dir_button_after_install_and_drop_refresh() {
         for page in [include_str!("local.rs"), include_str!("silksong.rs")] {
             let code = page.split("#[cfg(test)]").next().unwrap_or(page);
@@ -793,11 +826,33 @@ mod tests {
     #[test]
     fn local_list_rows_are_rendered_by_shared_component() {
         let common = include_str!("local_common.rs");
-        let update = common.find(".when_some(trailing").expect("共用行应插入更新按钮");
-        let status = common
+        let code = common.split("#[cfg(test)]").next().unwrap_or(common);
+        let row_at = code.find("pub(crate) fn local_row(").expect("应有共用行");
+        let update = code[row_at..]
+            .find("pick = pick.when_some(update")
+            .map(|offset| row_at + offset)
+            .expect("共用行应在徽章区插入更新按钮");
+        let leading = code[row_at..]
+            .find(".when_some(leading")
+            .map(|offset| row_at + offset)
+            .expect("共用行应绘制封面");
+        let badge_loop = code[row_at..]
+            .find("for badge in badges")
+            .map(|offset| row_at + offset)
+            .expect("共用行应绘制来源徽章");
+        let status = code
             .find("child(if enabled { \"已启用\" }")
             .expect("共用行应绘制启用状态");
+        assert!(leading < update, "更新按钮不能跑到封面左边的行首");
+        assert!(
+            update < badge_loop,
+            "更新按钮必须紧贴「一键安装 / 手动安装」来源徽章左侧"
+        );
         assert!(update < status, "更新按钮必须在启用状态左边");
+        assert!(
+            !code.contains(".when_some(trailing"),
+            "更新按钮不应再占据旧的右侧槽位"
+        );
 
         for page in [include_str!("local.rs"), include_str!("silksong.rs")] {
             assert_eq!(page.matches("common::local_row(").count(), 1);

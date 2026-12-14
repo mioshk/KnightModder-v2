@@ -148,9 +148,12 @@ pub enum Filter {
     Enabled,
     Disabled,
     Noted,
+    /// 本地模组筛选：在线目录里有新版本（追加在末尾，避免改动前四档的 chip id）。
+    Outdated,
 }
 
-/// 两个在线模组页共用的“安装状态”下拉筛选：全部 / 已安装 / 未安装 / 待更新。
+/// 两个在线模组页共用的“安装状态”筛选：全部 / 已安装 / 未安装 / 有更新。
+/// 界面按本地模组页的横排 chip 呈现，不再收进下拉菜单。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(usize)]
 pub enum OnlineInstallFilter {
@@ -179,12 +182,12 @@ impl OnlineInstallFilter {
             Self::All => "全部",
             Self::Installed => "已安装",
             Self::NotInstalled => "未安装",
-            Self::Outdated => "待更新",
+            Self::Outdated => "有更新",
         }
     }
 }
 
-/// 下拉按钮/菜单的统一文案：名称后面跟对应数量。
+/// 筛选标签的统一文案：名称后面跟对应数量，和本地模组页的 chip 一致。
 pub fn install_filter_labels(counts: [usize; 4]) -> [String; 4] {
     OnlineInstallFilter::ALL.map(|value| format!("{} {}", value.label(), counts[value as usize]))
 }
@@ -719,15 +722,13 @@ pub struct AppState {
     pub local_sort_open: bool,
     pub online_sort: OnlineSort,
     pub online_sort_open: bool,
-    /// 两个在线页“模组列表”右侧的安装状态筛选下拉。
+    /// 两个在线页“模组列表”右侧的安装状态筛选标签（与本地页同款横排 chip）。
     pub online_install_filter: OnlineInstallFilter,
-    pub online_install_filter_open: bool,
     /// Mod 收藏夹：key 为 `hk:<name_key>` / `silk:<namespace-name>`，两游戏互不串。
     pub favorites: std::collections::HashSet<String>,
     /// 在线页“只看收藏”开关，两个游戏共用。
     pub favorites_only: bool,
     pub silk_install_filter: OnlineInstallFilter,
-    pub silk_install_filter_open: bool,
     /// 空洞骑士在线筛选：左侧勾选“包含”，右侧 ⊘ 是“排除”，与丝之歌三态一致。
     pub online_included_tags: Vec<String>,
     pub online_excluded_tags: Vec<String>,
@@ -852,11 +853,9 @@ impl AppState {
             online_sort: OnlineSort::Name,
             online_sort_open: false,
             online_install_filter: OnlineInstallFilter::All,
-            online_install_filter_open: false,
             favorites: favorites::load().into_iter().collect(),
             favorites_only: false,
             silk_install_filter: OnlineInstallFilter::All,
-            silk_install_filter_open: false,
             online_included_tags: Vec::new(),
             online_excluded_tags: Vec::new(),
             online_filter_open: false,
@@ -1164,8 +1163,6 @@ impl AppState {
         self.local_sort_open = false;
         self.online_sort_open = false;
         self.online_filter_open = false;
-        self.online_install_filter_open = false;
-        self.silk_install_filter_open = false;
         self.silk_sort_open = false;
         self.silk_local_sort_open = false;
         self.silk_filter_open = false;
@@ -1251,6 +1248,7 @@ impl AppState {
                 Filter::Enabled => m.enabled,
                 Filter::Disabled => !m.enabled,
                 Filter::Noted => mods::has_note_data(&self.game_path, &m.name),
+                Filter::Outdated => self.online_update_for(&m.name).is_some(),
             })
             .filter(|m| query.is_empty() || m.name.to_lowercase().contains(&query))
             .collect();
@@ -1351,7 +1349,7 @@ impl AppState {
         result
     }
 
-    /// 空洞骑士在线项的安装状态：有更新优先算作“待更新”，与列表按钮口径一致。
+    /// 空洞骑士在线项的安装状态：有更新优先算作「有更新」，与列表按钮口径一致。
     /// 只读已扫描的本地 Mod，不读 metadata 文件，避免给每项反复做磁盘 IO。
     fn hollow_install_status(&self, name: &str) -> OnlineInstallFilter {
         let Some(local) = self.local_mod(name) else {
@@ -1370,7 +1368,7 @@ impl AppState {
         }
     }
 
-    /// 顺序固定为 [全部, 已安装, 未安装, 待更新]，与 OnlineInstallFilter::ALL 对齐。
+    /// 顺序固定为 [全部, 已安装, 未安装, 有更新]，与 OnlineInstallFilter::ALL 对齐。
     pub fn online_install_counts(&self) -> [usize; 4] {
         let mut counts = [self.online.mods.len(), 0, 0, 0];
         for m in &self.online.mods {
@@ -1512,7 +1510,7 @@ impl AppState {
         }
     }
 
-    /// 顺序固定为 [全部, 已安装, 未安装, 待更新]，与 OnlineInstallFilter::ALL 对齐。
+    /// 顺序固定为 [全部, 已安装, 未安装, 有更新]，与 OnlineInstallFilter::ALL 对齐。
     pub fn silk_install_counts(&self) -> [usize; 4] {
         let mut counts = [self.silk.mods.len(), 0, 0, 0];
         for m in &self.silk.mods {
@@ -2875,7 +2873,7 @@ mod tests {
     fn online_install_filter_labels_keep_fixed_order() {
         assert_eq!(
             OnlineInstallFilter::ALL.map(|value| value.label()),
-            ["全部", "已安装", "未安装", "待更新"]
+            ["全部", "已安装", "未安装", "有更新"]
         );
         assert_eq!(
             install_filter_labels([10, 2, 7, 1]),
@@ -2883,7 +2881,7 @@ mod tests {
                 "全部 10".to_string(),
                 "已安装 2".to_string(),
                 "未安装 7".to_string(),
-                "待更新 1".to_string(),
+                "有更新 1".to_string(),
             ]
         );
     }

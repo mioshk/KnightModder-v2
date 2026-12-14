@@ -5,7 +5,7 @@ use gpui::{
 use crate::app::AppRoot;
 use crate::pages::detail::DetailSections;
 use crate::pages::local_common as common;
-use crate::state::{format_size, DetailTarget};
+use crate::state::{format_size, DetailTarget, OnlineInstallFilter};
 use crate::theme::*;
 use crate::widgets::*;
 
@@ -161,7 +161,7 @@ impl AppRoot {
                                         )
                                         .into_any_element()
                                 } else if update_to.is_some() {
-                                    btn("更新", Btn::Subtle)
+                                    btn("更新", Btn::Warning)
                                         .w(px(64.))
                                         .id(action_id)
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -421,29 +421,34 @@ impl AppRoot {
                             .child(
                                 row()
                                     .gap(px(10.))
+                                    .flex_wrap()
                                     .items_center()
                                     .child(icon("box", 17., ACCENT))
                                     .child(title("模组列表"))
-                                    .child(div().flex_1())
+                                    // 与本地模组页一致：安装状态横排标签紧跟在标题右侧。
                                     .child({
                                         let labels = self.state.online_install_labels();
-                                        let label =
-                                            labels[self.state.online_install_filter as usize]
-                                                .clone();
-                                        btn(format!("{label}  ▾"), Btn::Subtle)
-                                            .id("btn-online-install-filter")
-                                            .on_click(cx.listener(
-                                                |this, event: &gpui::ClickEvent, _, cx| {
-                                                    let pos = event.position();
-                                                    this.state.close_dropdowns();
-                                                    this.state.dropdown_origin = Some(gpui::point(
-                                                        pos.x - px(70.),
-                                                        pos.y + px(20.),
-                                                    ));
-                                                    this.state.online_install_filter_open = true;
-                                                    cx.notify();
-                                                },
-                                            ))
+                                        let current = self.state.online_install_filter;
+                                        let mut chips = row().gap(px(2.));
+                                        for (index, (value, label)) in OnlineInstallFilter::ALL
+                                            .iter()
+                                            .zip(labels)
+                                            .enumerate()
+                                        {
+                                            let value = *value;
+                                            chips = chips.child(
+                                                chip(label, current == value)
+                                                    .id(("online-install-chip", index))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.state.online_install_filter = value;
+                                                            this.state.online.selected = 0;
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            );
+                                        }
+                                        chips
                                     }),
                             )
                             .child(
@@ -697,7 +702,7 @@ impl AppRoot {
                                     installed.as_deref().unwrap_or(""),
                                     Some(&update),
                                 );
-                                d.child(badge(format!("待更新 {text}"), WARNING, WARNING_SOFT))
+                                d.child(badge(format!("有更新 {text}"), WARNING, WARNING_SOFT))
                             })
                             .child(badge(format!("大小 {size}"), TEAL, TEAL_SOFT)),
                     ),
@@ -770,7 +775,7 @@ impl AppRoot {
                     .into_any_element()
             } else if let Some(update) = update_to.clone() {
                 if can_install {
-                    btn_icon(format!("更新到 v{update}"), "download", Btn::Primary)
+                    btn_icon(format!("更新到 v{update}"), "download", Btn::Warning)
                         .w_full()
                         .id("online-detail-install")
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -923,7 +928,7 @@ mod tests {
         );
         assert!(
             !code.contains("OnlineFilter") && !code.contains("online_chips"),
-            "空洞骑士在线页不应再有全部/已安装/待更新三项状态筛选"
+            "空洞骑士在线页不应再有全部/已安装/有更新三项状态筛选"
         );
         assert!(
             code.contains("btn_icon(")
@@ -949,15 +954,28 @@ mod tests {
             "列表标题必须用与顶部相同的图标尺寸/间距，并随 18px 列表边距一起对齐"
         );
         assert!(
-            code.contains("btn-online-install-filter")
+            code.contains("online-install-chip")
                 && code.contains("online_install_labels()")
+                && code.contains("chip(label, current == value)")
+                && !code.contains("btn-online-install-filter")
                 && !code.contains("faint(format!(\"{} / {total}\", rows_data.len()))"),
-            "模组列表右侧应是带数量的安装状态下拉，不再是 x/total 文本"
+            "模组列表右侧应是和本地页同款的横排安装状态标签，不再是下拉或 x/total 文本"
+        );
+        let title_at = code
+            .find("title(\"模组列表\")")
+            .expect("应有模组列表标题");
+        let chip_at = code
+            .find("online-install-chip")
+            .expect("应有安装状态标签");
+        assert!(
+            !code[title_at..chip_at].contains("flex_1()"),
+            "安装状态标签必须紧贴「模组列表」标题右侧，不能被占位撑到最右边"
         );
         assert!(
             !code.contains(".silk_filtered()")
-                && code.contains("self.state.online_install_filter as usize"),
-            "空洞在线列表应按当前安装状态筛选"
+                && code.contains("current = self.state.online_install_filter")
+                && code.contains("this.state.online_install_filter = value"),
+            "空洞在线列表应按当前安装状态筛选，标签点击直接写入筛选状态"
         );
         assert!(
             code.contains(".track_scroll(&scroll_bounds)")
@@ -970,12 +988,12 @@ mod tests {
             .find("} else if self.state.online_filter_open {")
             .expect("应有筛选下拉");
         let menu_end = app[menu_start..]
-            .find("} else if self.state.online_install_filter_open {")
+            .find("} else if self.state.online_sort_open {")
             .map(|offset| menu_start + offset)
             .unwrap_or(app.len());
         let menu = &app[menu_start..menu_end];
         assert!(
-            !menu.contains("待更新") && !menu.contains("已安装"),
+            !menu.contains("有更新") && !menu.contains("已安装"),
             "筛选下拉里不能再出现三项状态"
         );
         assert!(
@@ -985,20 +1003,11 @@ mod tests {
                 && menu.contains("Scrollbar::new(filter_scroll, filter_scrollbar_drag)"),
             "空洞骑士筛选弹窗必须和丝之歌同款：复选框、⊘ 排除、固定清除按钮、滚动条"
         );
-        let install_start = app
-            .find("} else if self.state.online_install_filter_open {")
-            .expect("应有安装状态下拉");
-        let install_end = app[install_start..]
-            .find("} else if self.state.silk_install_filter_open {")
-            .map(|offset| install_start + offset)
-            .unwrap_or(app.len());
-        let install = &app[install_start..install_end];
         assert!(
-            install.contains("online-install-filter-menu")
-                && install.contains("online_install_labels()")
-                && install.contains("OnlineInstallFilter::ALL.iter().zip(labels)")
-                && install.contains("online-install-filter-option"),
-            "安装状态下拉应列出全部/已安装/未安装/待更新及各自数量"
+            !app.contains("online_install_filter_open")
+                && !app.contains("online-install-filter-menu")
+                && !app.contains("online-install-filter-option"),
+            "两个在线页的安装状态已改成横排标签，不能再保留下拉菜单"
         );
         let state = include_str!("../state.rs");
         let state = state.split("#[cfg(test)]").next().unwrap_or(state);
@@ -1060,6 +1069,7 @@ mod tests {
         for needle in [
             ".w_full()",
             "btn_icon(\"安装\", \"download\", Btn::Primary)",
+            "btn_icon(format!(\"更新到 v{update}\"), \"download\", Btn::Warning)",
             "btn_disabled(\"已安装\")",
             ".id(\"online-detail-install\")",
             "btn_icon(\"在 GitHub 打开\", \"external\", Btn::Subtle)",

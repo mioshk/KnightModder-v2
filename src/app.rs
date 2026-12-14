@@ -26,15 +26,14 @@ use crate::log_view::{LogLineData, LogView};
 use crate::backend::net::DownloadControl;
 use crate::state::{
     AppState, DetailTarget, Dialog, DialogAction, DownloadTask, Game, LocalSort, LoginStatus,
-    LogLevel, NoteEditorState, OnlineInstallFilter, OnlineSort, Page, SilkOrdering,
-    SilkTranslateField,
+    LogLevel, NoteEditorState, OnlineSort, Page, SilkOrdering, SilkTranslateField,
 };
 use crate::text_area::TextArea;
 use crate::text_field::TextField;
 use crate::theme::*;
 use crate::widgets::*;
 
-pub const APP_VERSION: &str = "2.1.7";
+pub const APP_VERSION: &str = "2.1.8";
 
 /// 暂时隐藏所有夸克登录入口；以后需要恢复时改成 `true` 即可，登录实现保持原样。
 const QUARK_LOGIN_UI_ENABLED: bool = false;
@@ -765,7 +764,7 @@ impl AppRoot {
         cx.notify();
     }
 
-    /// 缓存立即可用；启动时只取第一页做指纹检查，数据变了才后台全量刷新。
+    /// 缓存立即可用；启动时仍后台全量核对一次，避免旧缓存把待更新压成“最新”。
     pub fn ensure_silk_list(&mut self, cx: &mut Context<Self>) {
         if self.silk_startup_check_done {
             return;
@@ -776,25 +775,10 @@ impl AppRoot {
         // 详情也不等点击：第一项先用本地缓存显示，再后台拉 README / 依赖。
         self.ensure_silk_detail(cx);
 
-        // 没有缓存时仍要完整拉一次，但不显示前台拉取状态。
-        if self.state.silk.mods.is_empty() {
-            self.fetch_silk_silently(cx);
-            return;
-        }
-        let cached = thunderstore::load_cache_meta();
-        let task = cx
-            .background_executor()
-            .spawn(async { thunderstore::fetch_listing_meta() });
-        cx.spawn(async move |this, cx| {
-            match task.await {
-                Ok(fresh) if !thunderstore::cache_meta_matches(&cached, &fresh) => {
-                    let _ = this.update(cx, |this, cx| this.fetch_silk_silently(cx));
-                }
-                // 缓存没变就什么都不做，离线时保持静默，不打扰用户。
-                _ => {}
-            }
-        })
-        .detach();
+        // 轻量指纹只看第一页的总数和最新更新时间，老 Mod 的新版本不会改变它；
+        // 因此只要有缓存也必须全量拉一次，和空洞骑士启动核对保持一致。
+        // 后台失败时 fetch_silk_silently 会静默保留缓存，不打扰用户。
+        self.fetch_silk_silently(cx);
     }
 
     /// 加载 Thunderstore 分类与分区；缓存命中时先显示，网络结果再覆盖。
@@ -1512,10 +1496,15 @@ impl AppRoot {
         let seq = self.silk_list_seq.wrapping_add(1);
         self.silk_list_seq = seq;
         let previous_selection = self.state.silk.selected.clone();
-        if !silent {
+        // 显式刷新显示加载态；后台静默刷新平时不打扰用户，但缓存为空时（如缓存升版作废后
+        // 的首次启动）也要显示“拉取中”，避免先闪一下“列表是空的”再被新数据替换。
+        let show_loading = !silent || self.state.silk.mods.is_empty();
+        if show_loading {
             self.state.silk.loading = true;
-            self.state.silk.error.clear();
             cx.notify();
+        }
+        if !silent {
+            self.state.silk.error.clear();
         }
 
         let filter = thunderstore::ThunderListFilter::default();
@@ -1529,7 +1518,8 @@ impl AppRoot {
                 if this.silk_list_seq != seq {
                     return;
                 }
-                if !silent {
+                // 无论显式还是静默，只要进入过加载态就要复位，避免按钮/占位卡在“拉取中”。
+                if show_loading {
                     this.state.silk.loading = false;
                 }
                 match result {
@@ -2203,6 +2193,38 @@ impl AppRoot {
         self.start_online_install(target, cx);
     }
 
+    /// 本地模组页统一的「更新」入口：列表行（含「有更新」筛选档位）都走这里。
+    /// 更新是本地页的原地操作：按名字找到在线包直接安装，不依赖在线列表下标，
+    /// 并把当前页面锁在本地页，绝不让更新流程把用户甩到「在线模组」。
+    pub fn update_local_mod(&mut self, name: &str, cx: &mut Context<Self>) {
+        let page = self.state.page;
+        if !self.install_online_named(name, cx) {
+            self.state.show_error(
+                "在线目录里没有这个 Mod",
+                format!(
+                    "「{name}」不在当前在线目录中，\
+                     可能已下架。可以到「在线模组」搜索，\
+                     或手动下载后从「手动安装Mod」导入。"
+                ),
+            );
+        }
+        if self.state.page != page {
+            self.state.page = page;
+        }
+        cx.notify();
+    }
+
+    /// 丝之歌本地模组页统一的「更新」入口，语义与空洞骑士完全一致：
+    /// 任何筛选档位点更新都只更新当前本地页，不切到在线页。
+    pub fn update_local_silk_mod(&mut self, key: String, cx: &mut Context<Self>) {
+        let page = self.state.page;
+        self.update_silk(key, cx);
+        if self.state.page != page {
+            self.state.page = page;
+        }
+        cx.notify();
+    }
+
     /// 本地模组页的「更新」：按名字找到在线包并直接安装，不切页面，
     /// 也不依赖在线列表当前的搜索/筛选下标。
     pub fn install_online_named(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
@@ -2399,7 +2421,8 @@ impl AppRoot {
             return;
         }
 
-        let has_local_api = api::is_enabled(&path) || api::has_cached_zip();
+        let has_local_api =
+            api::is_enabled(&path) || api::has_cached_zip() || api::has_modded_backup(&path);
         let needs_download = !has_local_api;
         let control = DownloadControl::default();
         self.state.api_control = Some(control.clone());
@@ -5087,48 +5110,6 @@ impl AppRoot {
                         .child("清除全部筛选"),
                 );
             menu
-        } else if self.state.online_install_filter_open {
-            let mut menu = dropdown_panel()
-                .id("online-install-filter-menu")
-                .min_w(px(150.))
-                .overflow_y_scroll();
-            let labels = self.state.online_install_labels();
-            let current = self.state.online_install_filter;
-            for (index, (value, label)) in OnlineInstallFilter::ALL.iter().zip(labels).enumerate() {
-                let value = *value;
-                menu = menu.child(
-                    dropdown_item(label, current == value)
-                        .id(("online-install-filter-option", index))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.state.online_install_filter = value;
-                            this.state.close_dropdowns();
-                            this.state.online.selected = 0;
-                            cx.notify();
-                        })),
-                );
-            }
-            menu
-        } else if self.state.silk_install_filter_open {
-            let mut menu = dropdown_panel()
-                .id("silk-install-filter-menu")
-                .min_w(px(150.))
-                .overflow_y_scroll();
-            let labels = self.state.silk_install_labels();
-            let current = self.state.silk_install_filter;
-            for (index, (value, label)) in OnlineInstallFilter::ALL.iter().zip(labels).enumerate() {
-                let value = *value;
-                menu = menu.child(
-                    dropdown_item(label, current == value)
-                        .id(("silk-install-filter-option", index))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.state.silk_install_filter = value;
-                            this.state.close_dropdowns();
-                            this.state.silk.selected = None;
-                            cx.notify();
-                        })),
-                );
-            }
-            menu
         } else if self.state.online_sort_open {
             let mut menu = dropdown_panel()
                 .id("online-sort-menu")
@@ -5464,8 +5445,10 @@ impl AppRoot {
         let choices = dialog.choices.clone();
         let has_choices = !choices.is_empty();
         let loading = matches!(&dialog.action, DialogAction::CheckUpdate);
+        // 更新弹窗的下载二维码与夸克登录无关：QUARK_LOGIN_UI_ENABLED 只隐藏登录入口，
+        // 不能连带把「检查更新 / 发现新版本」的下载二维码一起藏掉。
         let qr_url = match &dialog.action {
-            DialogAction::ShowQr(url) if QUARK_LOGIN_UI_ENABLED => Some(url.clone()),
+            DialogAction::ShowQr(url) => Some(url.clone()),
             _ => None,
         };
 
@@ -6663,6 +6646,32 @@ mod tests {
     }
 
     #[test]
+    fn silk_startup_always_refreshes_catalog_even_with_cache() {
+        let src = include_str!("app.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = code
+            .find("pub fn ensure_silk_list(")
+            .expect("应有丝之歌启动目录准备");
+        let end = start + code[start..]
+            .find("pub fn ensure_silk_filters(")
+            .expect("应能定位到后续函数");
+        let block = &code[start..end];
+        assert!(
+            block.contains("self.fetch_silk_silently(cx);"),
+            "有缓存时启动时也要后台全量核对，否则旧缓存会吞掉待更新状态"
+        );
+        assert!(
+            !block.contains("thunderstore::cache_meta_matches")
+                && !block.contains("thunderstore::fetch_listing_meta"),
+            "第一页轻量指纹不能决定丝之歌是否刷新；老 Mod 的版本变化不会改变它"
+        );
+        assert!(
+            !block.contains("self.state.silk.mods.is_empty()"),
+            "有缓存时同样要核对，不能只在空列表时拉取"
+        );
+    }
+
+    #[test]
     fn boot_checks_update_once_without_loading_dialog() {
         let src = include_str!("app.rs");
         let src = src.split("#[cfg(test)]").next().unwrap_or(src);
@@ -6698,6 +6707,28 @@ mod tests {
     }
 
     #[test]
+    fn update_dialog_qr_is_not_gated_by_login_ui_switch() {
+        let src = include_str!("app.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = code
+            .find("fn dialog_overlay(")
+            .expect("应有弹窗渲染函数");
+        let end = start + code[start..].find("    }\n}").unwrap_or(code.len() - start);
+        let overlay = &code[start..end];
+
+        // 下载二维码必须总是渲染，不能被“隐藏夸克登录入口”的开关连带关掉。
+        assert!(
+            overlay.contains("DialogAction::ShowQr(url) => Some(url.clone())"),
+            "ShowQr 弹窗必须无条件生成二维码 URL"
+        );
+        assert!(
+            !overlay.contains("DialogAction::ShowQr(url) if QUARK_LOGIN_UI_ENABLED"),
+            "下载二维码不能再被 QUARK_LOGIN_UI_ENABLED 过滤"
+        );
+        assert!(overlay.contains("qrcode(&url, 200.)"));
+    }
+
+    #[test]
     fn silk_startup_prefetches_bounded_icons_and_batches_ui_updates() {
         let src = include_str!("app.rs");
         let code = src.split("#[cfg(test)]").next().unwrap_or(src);
@@ -6722,8 +6753,8 @@ mod tests {
     }
 
     #[test]
-    fn app_version_is_2_1_7() {
-        assert_eq!(APP_VERSION, "2.1.7");
+    fn app_version_is_2_1_8() {
+        assert_eq!(APP_VERSION, "2.1.8");
     }
 
     #[test]
@@ -6753,7 +6784,7 @@ mod tests {
         let src = include_str!("pages/local.rs");
         let code = src.split("#[cfg(test)]").next().unwrap_or(src);
         let start = code
-            .find("let trailing = if let Some(task) = self.state.online_task_for(&name)")
+            .find("let update = if let Some(task) = self.state.online_task_for(&name)")
             .expect("本地行应有更新/进度分支");
         let end = code[start..]
             .find("row_elements.push(")
@@ -6761,8 +6792,8 @@ mod tests {
             .unwrap_or(code.len());
         let block = &code[start..end];
         assert!(
-            block.contains("install_online_named"),
-            "本地更新须按名字直接安装"
+            block.contains("this.update_local_mod("),
+            "本地列表（包括「有更新」筛选档位）更新须走原地入口"
         );
         assert!(
             !block.contains("Page::Online") && !block.contains("this.state.page ="),
@@ -6786,6 +6817,81 @@ mod tests {
     }
 
     #[test]
+    fn local_filtered_update_stays_on_local_page_for_both_games() {
+        let hk = include_str!("pages/local.rs");
+        let hk = hk.split("#[cfg(test)]").next().unwrap_or(hk);
+        assert!(
+            hk.contains("this.update_local_mod(&name_for_update, cx)"),
+            "空洞骑士本地列表（含「有更新」筛选）必须走原地更新入口"
+        );
+        assert!(
+            !hk.contains("this.install_online_named("),
+            "列表行不能再绕过原地入口自行安装"
+        );
+
+        let silk = include_str!("pages/silksong.rs");
+        let silk = silk.split("#[cfg(test)]").next().unwrap_or(silk);
+        assert!(
+            silk.matches("this.update_local_silk_mod(").count() >= 2,
+            "丝之歌列表行与本地详情更新都必须走原地更新入口"
+        );
+        let silk_local = &silk[..silk
+            .find("pub(crate) fn silk_online_view(")
+            .expect("应能定位丝之歌在线页起点")];
+        assert!(
+            !silk_local.contains("this.update_silk("),
+            "丝之歌本地更新不能再绕过原地入口"
+        );
+
+        let app = include_str!("app.rs");
+        let code = app.split("#[cfg(test)]").next().unwrap_or(app);
+        for entry in ["pub fn update_local_mod(", "pub fn update_local_silk_mod("] {
+            let start = code.find(entry).expect("应有本地原地更新入口");
+            let end = start + code[start..]
+                .find("\n    /// ")
+                .unwrap_or_else(|| code[start..].len());
+            let block = &code[start..end];
+            assert!(
+                block.contains("let page = self.state.page;")
+                    && block.contains("if self.state.page != page {")
+                    && block.contains("self.state.page = page;"),
+                "本地更新入口必须把页面锁回进来时的本地页"
+            );
+            assert!(
+                !block.contains("Page::Online"),
+                "本地更新入口不得切到在线模组页"
+            );
+        }
+    }
+
+    #[test]
+    fn local_rows_drop_outdated_badge_for_both_games() {
+        let hk = include_str!("pages/local.rs");
+        let hk = hk.split("#[cfg(test)]").next().unwrap_or(hk);
+        let row_start = hk
+            .find("for (index, ((name, cn, is_enabled")
+            .expect("应有空洞骑士本地行循环");
+        let row_end = hk[row_start..]
+            .find("row_elements.push(")
+            .map(|offset| row_start + offset)
+            .unwrap_or(hk.len());
+        assert!(
+            !hk[row_start..row_end].contains("待更新"),
+            "空洞骑士本地行不得再有「待更新」文字徽章，有更新只由「更新」按钮表达"
+        );
+
+        let silk = include_str!("pages/silksong.rs");
+        let silk = silk.split("#[cfg(test)]").next().unwrap_or(silk);
+        let silk_local = &silk[..silk
+            .find("pub(crate) fn silk_online_view(")
+            .expect("应能定位丝之歌在线页起点")];
+        assert!(
+            !silk_local.contains("待更新"),
+            "丝之歌本地行同样不得出现「待更新」文字徽章"
+        );
+    }
+
+    #[test]
     fn local_rows_show_progress_while_update_is_downloading() {
         let hk = include_str!("pages/local.rs");
         let hk = hk.split("#[cfg(test)]").next().unwrap_or(hk);
@@ -6795,7 +6901,7 @@ mod tests {
         let silk = include_str!("pages/silksong.rs");
         let silk = silk.split("#[cfg(test)]").next().unwrap_or(silk);
         let start = silk
-            .find("let trailing = if let Some(task) = self.state.silk.tasks.get(&key)")
+            .find("let update = if let Some(task) = self.state.silk.tasks.get(&key)")
             .expect("丝之歌本地行应按 key 查下载任务");
         let block = &silk[start..start + 600];
         assert!(block.contains("task_progress(task)"), "丝之歌本地行须显示下载进度");
@@ -7168,15 +7274,15 @@ mod tests {
 
         let current = APP_VERSION;
         let fake = UpdateInfo {
-            version: "2.1.8".into(),
+            version: "2.1.9".into(),
             changelog: "修好了下载，界面也更好用了。".into(),
             link: "https://example.com/KnightModder.exe".into(),
             release_page: String::new(),
         };
         let (body, url) = AppRoot::startup_update_payload(&fake, current)
             .expect("发现新版本时应生成弹窗内容");
+        assert!(body.contains("v2.1.9"));
         assert!(body.contains("v2.1.8"));
-        assert!(body.contains("v2.1.7"));
         assert!(body.contains("修好了下载"));
         assert!(url.as_ref().unwrap().contains("example.com"));
 
@@ -7185,7 +7291,7 @@ mod tests {
         state.show_update_available(body, url);
         let dialog = state.dialog.as_ref().expect("新版本应自动弹出更新窗口");
         assert_eq!(dialog.title, "发现新版本");
-        assert!(dialog.body.contains("v2.1.7"));
+        assert!(dialog.body.contains("v2.1.8"));
         assert!(matches!(
             dialog.action,
             crate::state::DialogAction::ShowQr(_)
