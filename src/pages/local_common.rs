@@ -16,27 +16,27 @@ use crate::backend::launch;
 use crate::backend::mods::ModSource;
 use crate::theme::*;
 use crate::widgets::{
-    badge, btn_icon, col, dot, faint, filter_checkbox, icon, icon_tile, muted, row,
+    badge, btn_icon, btn_row_icon, col, dot, faint, filter_checkbox, icon, icon_tile, muted, row,
     title as title_text, Btn,
 };
 
 /// 两个本地页共用的「多选」复选框：开启后单击只加选，不打开详情抽屉。
 pub(crate) fn multi_select_checkbox(checked: bool, id: &'static str) -> Stateful<Div> {
     div()
-        .h(px(30.))
+        .h(px(32.))
         .flex()
         .items_center()
-        .gap(px(6.))
-        .px(px(9.))
-        .rounded(px(R_SM))
+        .gap(px(7.))
+        .px(px(11.))
+        .rounded(px(R_MD))
         .border_1()
         .border_color(rgb(if checked { SUCCESS } else { BORDER }))
         .bg(rgb(if checked { SUCCESS_SOFT } else { PANEL }))
         .cursor_pointer()
-        .text_size(px(FS_SM))
-        .font_weight(FontWeight::MEDIUM)
+        .text_size(px(FS_BASE))
+        .font_weight(FontWeight::NORMAL)
         .text_color(rgb(if checked { SUCCESS } else { TEXT_MUTED }))
-        .hover(|s| s.bg(rgb(RAISED)))
+        .hover(|s| s.bg(rgb(PANEL_HOVER)))
         .child(filter_checkbox(checked))
         .child(if checked { "多选中" } else { "多选" })
         .id(id)
@@ -101,14 +101,17 @@ pub(crate) fn empty_detail(
         .child(muted(message))
 }
 
-/// 顶部「手动安装Mod」按钮：文字、图标、主色都只在这里定义一次。
+/// 顶部「手动安装Mod」按钮：文字、图标、配色都只在这里定义一次，
+/// 与后面的「打开模组目录」保持同一套次级按钮配色。
 pub(crate) fn install_files_button(id: &'static str) -> Stateful<Div> {
-    btn_icon("手动安装Mod", "install", Btn::Primary).id(id)
+    btn_icon("手动安装Mod", "install", Btn::Subtle).id(id)
 }
 
 /// 详情卡里整行的「打开 Mod 文件夹」。
 pub(crate) fn open_mod_folder_button(id: &'static str) -> Stateful<Div> {
     btn_icon("打开 Mod 文件夹", "folder", Btn::Subtle)
+        .h(px(34.))
+        .rounded(px(7.))
         .w_full()
         .id(id)
 }
@@ -127,6 +130,8 @@ pub(crate) fn config_file_button(
 ) -> AnyElement {
     if let Some(file) = file {
         btn_icon("编辑配置文件", "sliders", Btn::Subtle)
+            .h(px(34.))
+            .rounded(px(7.))
             .w_full()
             .id(id)
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -141,6 +146,8 @@ pub(crate) fn config_file_button(
             .into_any_element()
     } else {
         btn_icon("编辑配置文件", "sliders", Btn::Ghost)
+            .h(px(34.))
+            .rounded(px(7.))
             .w_full()
             .text_color(rgb(TEXT_FAINT))
             .id(id)
@@ -184,31 +191,18 @@ pub(crate) fn update_button(
     id: &'static str,
     kind: Btn,
 ) -> Stateful<Div> {
-    btn_icon(text, "download", kind).w_full().id(id)
+    btn_icon(text, "download", kind)
+        .h(px(34.))
+        .rounded(px(7.))
+        .w_full()
+        .id(id)
 }
 
-/// 列表行内的「更新」按钮：两个本地页共用同一个样式和文案。
+/// 列表行内的「更新」按钮：与在线行共用同一套 .btn.h28 规范（固定 76×28）。
 pub(crate) fn row_update_button(id_prefix: &'static str, index: usize) -> Stateful<Div> {
-    div()
-        .h(px(24.))
-        .px(px(9.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(5.))
-        .rounded(px(R_SM))
-        .bg(rgb(ORANGE_SOFT))
-        .border_1()
-        .border_color(rgb(ORANGE_SOFT))
-        .text_size(px(FS_XS))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(ORANGE))
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(RAISED)).border_color(rgb(ORANGE)))
+    btn_row_icon("更新", "refresh", Btn::Warning)
         // 行外壳在 mouse_down 时会打开详情抽屉；更新按钮必须先吞掉按下事件。
         .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
-        .child(icon("refresh", 12., ORANGE))
-        .child("更新")
         .id((id_prefix, index))
 }
 
@@ -367,13 +361,13 @@ pub(crate) fn local_row(
         .id(id)
         .w_full()
         .h(px(54.))
-        .gap(px(8.))
-        .px(px(8.))
+        .gap(px(10.))
+        .px(px(10.))
         .rounded(px(R_MD))
         .when(selected, |d| {
             d.bg(rgb(ACCENT_SOFT))
                 .border_1()
-                .border_color(rgb(0x2A3D63))
+                .border_color(rgb(ACCENT))
         })
         .when(!selected, |d| d.hover(|s| s.bg(rgb(PANEL_HOVER))))
         .child(pick);

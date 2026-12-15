@@ -19,6 +19,13 @@ use gpui::{
 };
 
 fn main() {
+    // 命令行清理开发期跑测试遗留的 km-* 临时目录（不启动 GUI）。
+    // 每次 cargo test 后调用，避免测试残留把系统临时目录塞满。
+    if std::env::args().any(|a| a == "--cleanup-temp") {
+        let removed = cleanup_stale_temp_dirs();
+        println!("已清理 {removed} 个 km-* 临时残留");
+        return;
+    }
     if std::env::args().any(|a| a == "--selftest") {
         selftest();
         return;
@@ -65,6 +72,10 @@ fn main() {
 
     // 首帧之前就定好全局色板；圆形揭示窗口再用线程局部覆盖渲染目标主题。
     theme::set_silk_theme(backend::config::last_game().eq_ignore_ascii_case("silksong"));
+
+    // 后台清理历史遗留的 km-* 临时目录（主要来自 cargo test 的测试残留），
+    // 避免系统临时目录越积越多、占满 C 盘。永久删除，不进回收站。
+    std::thread::spawn(cleanup_stale_temp_dirs);
 
     Application::new().with_assets(assets::Assets).run(|cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
@@ -263,5 +274,112 @@ fn level_tag(level: backend::MsgLevel) -> &'static str {
         backend::MsgLevel::Success => "完成",
         backend::MsgLevel::Warning => "提示",
         backend::MsgLevel::Error => "失败",
+    }
+}
+
+/// 清理历史遗留的 `km-*` 临时目录/文件。
+///
+/// 这些残留主要来自 `cargo test`：几十个测试用 `std::env::temp_dir()`
+/// 拼出 `km-` 前缀 + PID/纳秒后缀的目录，跑完从不清理，时间一长就把系统
+/// 临时目录塞满。程序 GUI 运行时几乎不往系统临时目录写 `km-` 前缀的东西，
+/// 所以启动时清一遍是安全的；删除失败（被占用）静默忽略，不阻塞启动。
+fn cleanup_stale_temp_dirs() -> usize {
+    cleanup_km_entries_in(&std::env::temp_dir(), &std::process::id().to_string())
+}
+
+/// 开发期不能用通用 `km-` 规则删掉的目录：编译目标目录就在 `%TEMP%/km-rs-target`，
+/// 删掉会让下一次编译全部重来（而且正在编译时删会直接让链接器报 LNK1104）。
+const KEEP_TEMP_NAMES: &[&str] = &["km-rs-target"];
+
+/// 删除 `root` 下所有 `km-` 开头的条目；`skip_pid` 非空时跳过名字里含它的
+/// （用于保留当前进程可能正在使用的临时目录）。永久删除，不进回收站。
+/// 返回成功删除的条目数。
+fn cleanup_km_entries_in(root: &std::path::Path, skip_pid: &str) -> usize {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("km-") {
+            continue;
+        }
+        if KEEP_TEMP_NAMES.iter().any(|keep| name.eq_ignore_ascii_case(keep)) {
+            continue;
+        }
+        if !skip_pid.is_empty() && name.contains(skip_pid) {
+            continue;
+        }
+        let path = entry.path();
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        let result = if is_dir {
+            remove_dir_all_long_path(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        if result.is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Windows 上目录层级深时 `remove_dir_all` 会因 MAX_PATH 失败；
+/// 加 `\\?\` 前缀重试一次，测试残留里带长路径的也能清掉。
+fn remove_dir_all_long_path(path: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            #[cfg(windows)]
+            {
+                let mut wide = std::ffi::OsString::from(r"\\?\");
+                wide.push(path.as_os_str());
+                std::fs::remove_dir_all(std::path::Path::new(&wide)).map_err(|_| first)
+            }
+            #[cfg(not(windows))]
+            {
+                Err(first)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cleanup_km_entries_in;
+
+    #[test]
+    fn cleanup_removes_only_km_prefix_and_skips_pid() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "km-cleanup-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 要删的 km- 目录（非空）、要保留的非 km 目录、含 PID 的 km- 目录、
+        // 编译缓存目录、km- 文件
+        for sub in ["km-a", "km-b", "keep", "km-live-999", "km-rs-target"] {
+            let p = root.join(sub);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("f.txt"), b"x").unwrap();
+        }
+        std::fs::write(root.join("km-stray.txt"), b"x").unwrap();
+
+        let removed = cleanup_km_entries_in(&root, "999");
+        assert_eq!(removed, 3, "应删掉 km-a / km-b / km-stray.txt 三个条目");
+
+        assert!(!root.join("km-a").exists(), "km-a 应被删除");
+        assert!(!root.join("km-b").exists(), "km-b 应被删除");
+        assert!(!root.join("km-stray.txt").exists(), "km-stray.txt 应被删除");
+        assert!(root.join("keep").exists(), "非 km 前缀应保留");
+        assert!(root.join("km-live-999").exists(), "含当前 PID 的应保留");
+        assert!(root.join("km-rs-target").exists(), "编译缓存目录应保留");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

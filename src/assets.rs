@@ -21,8 +21,8 @@ const ICONS: &[(&str, &[u8])] = icon_set![
     "alert", "book", "box", "check", "chevron", "chevron-down", "chevron-up", "clock",
     "cloud", "code", "close", "coin", "copy", "download", "external", "file", "folder", "grid",
     "home", "image", "install", "key",
-    "link", "pause", "pin", "play", "power", "refresh", "shield", "sliders", "sparkle", "swap",
-    "trash", "user", "plus", "edit", "layers",
+    "link", "pause", "pin", "play", "power", "refresh", "save", "shield", "sliders", "sparkle",
+    "star", "star-fill", "swap", "trash", "user", "plus", "edit", "layers",
 ];
 
 const ART: &[(&str, &[u8])] = &[
@@ -32,6 +32,9 @@ const ART: &[(&str, &[u8])] = &[
     ("silksong_hero.png", include_bytes!("../assets/art/silksong_hero.png") as &[u8]),
     // 开发者赞赏码：随程序内嵌，点「赞赏支持」直接展示，不落用户文件夹。
     ("reward_qrcode.png", include_bytes!("../assets/art/reward_qrcode.png") as &[u8]),
+    // 方案卡「使用中」右上角渐变斜带：HK 蓝→青，SS 红→橙。
+    ("profile-ribbon.png", include_bytes!("../assets/art/profile-ribbon.png") as &[u8]),
+    ("profile-ribbon-ss.png", include_bytes!("../assets/art/profile-ribbon-ss.png") as &[u8]),
 ];
 
 pub struct Assets;
@@ -153,5 +156,19 @@ mod tests {
             .expect("赞赏码图片缺失");
         assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G']));
         assert!(bytes.len() > 1024);
+    }
+
+    #[test]
+    fn profile_ribbon_is_bundled() {
+        let assets = Assets;
+        for path in ["art/profile-ribbon.png", "art/profile-ribbon-ss.png"] {
+            let bytes = assets.load(path).unwrap().expect("方案卡斜带图片缺失");
+            assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+            assert!(bytes.len() > 1024);
+        }
+        assert!(
+            assets.load("icons/profile-ribbon.svg").unwrap().is_none(),
+            "旧的单色斜带 SVG 图标已废弃，不应再注册"
+        );
     }
 }

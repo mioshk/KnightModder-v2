@@ -1,6 +1,7 @@
 {
-  "version": "2.1.8",
-  "release_date": "2026-12-14",
-  "changelog": "修复了显示更新，却没有二维码的问题。\n优化了空洞骑士的安装API逻辑。\n优化安装进度、来源标记和更新按钮等细节。\n修复了点击开始游戏闪退的问题",
+  "version": "2.2.0",
+  "release_date": "2026-12-15",
+  "changelog": "新增了模组预设方案，现在支持多套模组一键切换了。\n调整了安装器的部分UI。",
+  "quark_url": "https://www.yuque.com/u56387201/gpl4og/tgnkxgzimo4splax",
   "download_url": "https://pan.quark.cn/s/c81e42a30c29"
 }

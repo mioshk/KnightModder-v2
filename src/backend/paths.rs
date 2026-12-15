@@ -44,17 +44,174 @@ pub fn mods_dir(game: &Path) -> PathBuf {
     managed_dir(game).join("Mods")
 }
 
+/// 预设方案目录根：每套方案一个真实的 Mods 目录，切换时让 `Mods` 指向其中一套。
+pub fn profiles_root(game: &Path) -> PathBuf {
+    managed_dir(game).join("KMProfiles")
+}
+
+/// 方案名 → 合法目录名：Windows 非法字符换 `_`，去掉结尾的空格和点。
+pub fn profile_dir_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| match c {
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if (c as u32) < 0x20 => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim_end_matches([' ', '.']);
+    if trimmed.is_empty() {
+        "profile".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// 某个方案的独立目录。
+pub fn profile_dir(game: &Path, name: &str) -> PathBuf {
+    profiles_root(game).join(profile_dir_name(name))
+}
+
+/// 丝之歌方案根目录：放在游戏根目录，卸载 BepInEx 框架时不会被一起删掉。
+pub fn silk_profiles_root(game: &Path) -> PathBuf {
+    game.join("KMProfiles")
+}
+
+/// 丝之歌某个方案的独立目录：像 r2modman 的配置档一样，里面放整套 BepInEx 和根目录加载器文件。
+pub fn silk_profile_dir(game: &Path, name: &str) -> PathBuf {
+    silk_profiles_root(game).join(profile_dir_name(name))
+}
+
+/// 丝之歌某个方案自己的完整 BepInEx 目录（core / config / plugins / patchers 等都在里面）。
+pub fn silk_profile_bepinex_dir(game: &Path, name: &str) -> PathBuf {
+    silk_profile_dir(game, name).join("BepInEx")
+}
+
+/// 丝之歌某个方案自己的插件目录。
+pub fn silk_profile_plugins_dir(game: &Path, name: &str) -> PathBuf {
+    silk_profile_bepinex_dir(game, name).join("plugins")
+}
+
+/// 丝之歌游戏根目录的 BepInEx 目录；方案模式下它是指向当前方案 `BepInEx` 的目录联接。
+pub fn silk_bepinex_dir(game: &Path) -> PathBuf {
+    game.join("BepInEx")
+}
+
+/// 丝之歌实际被 BepInEx 加载的插件目录；方案模式下经由 `BepInEx` 联接落到当前方案里。
+pub fn silk_plugins_dir(game: &Path) -> PathBuf {
+    silk_bepinex_dir(game).join("plugins")
+}
+
 pub fn disabled_dir(game: &Path) -> PathBuf {
     mods_dir(game).join("Disabled")
 }
 
+/// 游戏目录下的 KnightModder 配置文件夹：除 config.json 外，所有配置文件都集中放这里。
+pub fn km_data_dir(game: &Path) -> PathBuf {
+    game.join("KMData")
+}
+
+/// 方案元数据文件：`<游戏目录>/KMData/profiles.json`。
+pub fn profiles_meta_file(game: &Path) -> PathBuf {
+    km_data_dir(game).join("profiles.json")
+}
+
+/// 收藏夹文件：`<游戏目录>/KMData/favorites.json`。
+pub fn favorites_file(game: &Path) -> PathBuf {
+    km_data_dir(game).join("favorites.json")
+}
+
+/// 空洞骑士安装记录：保持老路径 `<游戏目录>/hollow_knight_Data/Managed/Mods/.metadata.json`。
 pub fn metadata_file(game: &Path) -> PathBuf {
     mods_dir(game).join(".metadata.json")
 }
 
 /// 本地模组笔记：与安装元数据分开，避免一键安装覆盖笔记或把手动 Mod 误判为一键安装。
 pub fn notes_file(game: &Path) -> PathBuf {
-    mods_dir(game).join(".notes.json")
+    km_data_dir(game).join(".notes.json")
+}
+
+/// 丝之歌安装记录：保持老路径 `<游戏目录>/BepInEx/.km-thunderstore.json`。
+/// 方案模式下 `BepInEx` 是指向当前方案的联接，记录自然落在当前方案的 `BepInEx` 内。
+pub fn thunderstore_meta_file(game: &Path) -> PathBuf {
+    silk_bepinex_dir(game).join(".km-thunderstore.json")
+}
+
+/// 丝之歌某个方案自己的安装记录：`<方案目录>/BepInEx/.km-thunderstore.json`。
+pub fn thunderstore_profile_meta_file(profile_dir: &Path) -> PathBuf {
+    profile_dir.join("BepInEx").join(".km-thunderstore.json")
+}
+
+fn move_file_if_missing(src: &Path, dst: &Path) {
+    if !src.is_file() || dst.exists() {
+        return;
+    }
+    if let Some(parent) = dst.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::rename(src, dst).is_err() && std::fs::copy(src, dst).is_ok() {
+        let _ = std::fs::remove_file(src);
+    }
+}
+
+/// 启动时把旧版散落在 Mods / KMProfiles 里的配置文件搬进游戏目录 `KMData`。
+/// 只搬旧位置还在、新位置还没有的文件，可重复调用。
+pub fn migrate_game_data_files(game: &Path) {
+    if game.as_os_str().is_empty() {
+        return;
+    }
+    let mods = mods_dir(game);
+    move_file_if_missing(&mods.join(".notes.json"), &notes_file(game));
+
+    // 旧版方案元数据：空洞骑士在 Managed/KMProfiles，丝之歌在游戏根 KMProfiles。
+    move_file_if_missing(
+        &profiles_root(game).join("profiles.json"),
+        &profiles_meta_file(game),
+    );
+    move_file_if_missing(
+        &silk_profiles_root(game).join("profiles.json"),
+        &profiles_meta_file(game),
+    );
+
+    // 空洞骑士方案模式下 Mods 是指向当前方案的联接，旧笔记可能还留在某个方案目录里。
+    for root in [profiles_root(game), silk_profiles_root(game)] {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            move_file_if_missing(&dir.join(".notes.json"), &notes_file(game));
+        }
+    }
+
+    // 安装记录保持老路径（空洞骑士 Mods/.metadata.json，丝之歌 BepInEx/.km-thunderstore.json）：
+    // 若上一版曾把它们集中搬进 KMData，这里搬回老位置。
+    let old_meta = mods.join(".metadata.json");
+    let moved_meta = km_data_dir(game).join(".metadata.json");
+    if !old_meta.is_file() && moved_meta.is_file() {
+        move_file_if_missing(&moved_meta, &old_meta);
+    }
+    if let Ok(entries) = std::fs::read_dir(silk_profiles_root(game)) {
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let old = km_data_dir(game).join(format!("thunderstore-{name}.json"));
+            move_file_if_missing(&old, &thunderstore_profile_meta_file(&dir));
+        }
+    }
+    let old_plain = km_data_dir(game).join("thunderstore.json");
+    let plain_meta = thunderstore_meta_file(game);
+    if !plain_meta.is_file() && old_plain.is_file() {
+        move_file_if_missing(&old_plain, &plain_meta);
+    }
 }
 
 pub fn game_exe(game: &Path) -> PathBuf {

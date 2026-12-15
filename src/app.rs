@@ -10,11 +10,10 @@ use std::time::Duration;
 use image::GenericImageView;
 
 use gpui::{
-    div, ease_in_out, img, linear_color_stop, linear_gradient, prelude::*, px,
-    Animation, AnimationExt as _, AnyElement, App, ClipboardEntry, ClipboardItem, Context,
-    CursorStyle, Div, Entity, ExternalPaths, FocusHandle, Focusable, FontWeight, ImageFormat,
-    IntoElement, ObjectFit, Point, Pixels, Render, ScrollHandle, UniformListScrollHandle, Window,
-    WindowHandle,
+    div, img, linear_color_stop, linear_gradient, prelude::*, px, AnyElement, App, BoxShadow,
+    ClipboardEntry, ClipboardItem, Context, CursorStyle, Div, Entity, ExternalPaths, FocusHandle,
+    Focusable, FontWeight, ImageFormat, IntoElement, ObjectFit, Point, Pixels, Render, ScrollHandle,
+    UniformListScrollHandle, Window, WindowHandle,
 };
 
 use crate::backend::{
@@ -33,57 +32,145 @@ use crate::text_field::TextField;
 use crate::theme::*;
 use crate::widgets::*;
 
-pub const APP_VERSION: &str = "2.1.8";
+pub const APP_VERSION: &str = "2.2.0";
 
 /// 暂时隐藏所有夸克登录入口；以后需要恢复时改成 `true` 即可，登录实现保持原样。
 const QUARK_LOGIN_UI_ENABLED: bool = false;
 
 const LOCAL_WATCH_INTERVAL: Duration = Duration::from_millis(250);
 
-/// 游戏切换淡入淡出：旧内容先淡出，切到目标游戏后再淡入。全程单窗口，无第二窗口/region。
-const GAME_SWITCH_FADE_OUT: Duration = Duration::from_millis(180);
-const GAME_SWITCH_FADE_IN: Duration = Duration::from_millis(260);
+/// 方案目录切换期间暂停后台本地轮询：轮询线程扫描 `Mods` 时会短暂持有目录句柄，
+/// 正巧撞上改名 / 建联接就会报「拒绝访问」。切换前先暂停并等当前扫描结束。
+static LOCAL_WATCH_PAUSED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static LOCAL_WATCH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 暂停本地轮询并等正在进行的扫描结束；离开作用域自动恢复。
+struct WatchPauseGuard {
+    _hold: std::sync::MutexGuard<'static, ()>,
+}
+
+impl WatchPauseGuard {
+    fn new() -> Self {
+        LOCAL_WATCH_PAUSED.store(true, std::sync::atomic::Ordering::SeqCst);
+        let hold = LOCAL_WATCH_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self { _hold: hold }
+    }
+}
+
+impl Drop for WatchPauseGuard {
+    fn drop(&mut self) {
+        LOCAL_WATCH_PAUSED.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LocalWatchSnapshot {
     hollow: Vec<(String, bool, String, mods::ModSource)>,
     silk: Vec<(String, String, String, bool)>,
+    /// `KMProfiles` 下现有的方案目录名（排序后）；外部删掉方案文件夹时靠差集发现。
+    profile_dirs: Vec<String>,
+    /// 丝之歌方案目录（`<游戏目录>/KMProfiles`）下的文件夹名。
+    silk_profile_dirs: Vec<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum LocalWatchChange {
     Hollow,
     Silk,
-}
-
-/// 游戏切换的淡入淡出阶段；配合 switch_seq 组成动画 id，触发 opacity 动画重播。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SwitchPhase {
-    /// 未切换：内容区完全不透明。
-    Idle,
-    /// 旧内容淡出（1→0），此阶段界面仍是旧游戏。
-    FadeOut,
-    /// 已切到目标游戏，新内容淡入（0→1）。
-    FadeIn,
+    /// 两次轮询之间消失的方案目录名（可能是用户从资源管理器删了方案文件夹）。
+    ProfileDirsRemoved(Vec<String>),
+    /// 丝之歌方案目录被外部删除。
+    SilkProfileDirsRemoved(Vec<String>),
 }
 
 const NOTE_EDITOR_PLACEHOLDER: &str = "记录用法、配置要点、需要手动记住的步骤…";
 
+/// 方案卡配色照参考网页（HK 原值；丝之歌主题由 theme.rs 映射为莓果红棕令牌）。
+const PROFILE_CARD_BG: u32 = 0x171A21;
+const PROFILE_CARD_BORDER: u32 = 0x2A2F3A;
+const PROFILE_CARD_BORDER_HOVER: u32 = 0x3A4150;
+const PROFILE_CARD_TEXT: u32 = 0xE6E8EC;
+const PROFILE_CARD_MUTED: u32 = 0x9AA3B2;
+/// 方案说明字数上限：多行输入框下方实时显示「还能输入 xxx 字」。
+const PROFILE_DESC_MAX_CHARS: usize = 233;
+/// 方案卡固定尺寸与网格间距：三列布局，选中卡保持同高，只替换卡内内容。
+const PROFILE_CARD_WIDTH: f32 = 288.;
+const PROFILE_CARD_HEIGHT: f32 = 134.;
+const PROFILE_CARD_GAP: f32 = 12.;
+const PROFILE_CARD_COLS: usize = 3;
+
 impl LocalWatchSnapshot {
     fn capture() -> Self {
+        let game_path = config::game_path();
         Self {
-            hollow: mods::local_snapshot(&config::game_path()),
+            hollow: mods::local_snapshot(&game_path),
             silk: thunderstore::installed_snapshot(&config::silksong_game_path()),
+            profile_dirs: Self::capture_profile_dirs(&game_path),
+            silk_profile_dirs: Self::capture_silk_profile_dirs(&config::silksong_game_path()),
         }
     }
 
+    /// 列出游戏目录 `KMProfiles/` 下现有的方案文件夹名（只算目录，排序保证比较稳定）。
+    fn capture_profile_dirs(game_path: &str) -> Vec<String> {
+        if game_path.trim().is_empty() {
+            return Vec::new();
+        }
+        Self::capture_dirs_in(&crate::backend::paths::profiles_root(std::path::Path::new(
+            game_path,
+        )))
+    }
+
+    /// 丝之歌方案目录在游戏根目录 `KMProfiles/` 下。
+    fn capture_silk_profile_dirs(game_path: &str) -> Vec<String> {
+        if game_path.trim().is_empty() {
+            return Vec::new();
+        }
+        Self::capture_dirs_in(&crate::backend::paths::silk_profiles_root(
+            std::path::Path::new(game_path),
+        ))
+    }
+
+    fn capture_dirs_in(root: &std::path::Path) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter(|entry| entry.file_type().map(|t| t.is_dir()).unwrap_or(false))
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
     fn diff(before: &Self, after: &Self) -> Vec<LocalWatchChange> {
-        let mut changes = Vec::with_capacity(2);
+        let mut changes = Vec::with_capacity(4);
         if before.hollow != after.hollow {
             changes.push(LocalWatchChange::Hollow);
         }
         if before.silk != after.silk {
             changes.push(LocalWatchChange::Silk);
+        }
+        let removed: Vec<String> = before
+            .profile_dirs
+            .iter()
+            .filter(|name| !after.profile_dirs.contains(name))
+            .cloned()
+            .collect();
+        if !removed.is_empty() {
+            changes.push(LocalWatchChange::ProfileDirsRemoved(removed));
+        }
+        let silk_removed: Vec<String> = before
+            .silk_profile_dirs
+            .iter()
+            .filter(|name| !after.silk_profile_dirs.contains(name))
+            .cloned()
+            .collect();
+        if !silk_removed.is_empty() {
+            changes.push(LocalWatchChange::SilkProfileDirsRemoved(silk_removed));
         }
         changes
     }
@@ -151,6 +238,21 @@ pub fn bind_ctrl_a(cx: &mut App, window: &WindowHandle<AppRoot>) {
             && root.read(cx).note_image_viewer.is_some()
         {
             let _ = root.update(cx, |this, cx| this.close_note_image_viewer(cx));
+            cx.stop_propagation();
+            return;
+        }
+
+        // 方案弹窗：Esc 先退出编辑卡，再关弹窗。
+        if stroke.key.eq_ignore_ascii_case("escape")
+            && root.read(cx).state.profile_modal_open
+        {
+            let _ = root.update(cx, |this, cx| {
+                if this.profile_editor.is_some() {
+                    this.cancel_profile_edit(cx);
+                } else {
+                    this.close_profile_modal(cx);
+                }
+            });
             cx.stop_propagation();
             return;
         }
@@ -244,6 +346,8 @@ enum OnlineSizeEvent {
 pub struct ProfileEditor {
     /// 正在编辑的原方案名；空字符串表示新建。
     pub original: String,
+    /// 这次编辑属于丝之歌（true）还是空洞骑士（false）。
+    pub silk: bool,
 }
 
 impl ProfileEditor {
@@ -264,13 +368,19 @@ pub struct AppRoot {
     pub silk_local_search: Entity<TextField>,
     /// 本地页「新增 / 编辑方案」的名称输入框
     pub profile_name_field: Entity<TextField>,
-    /// 本地页「新增 / 编辑方案」的描述输入框
-    pub profile_desc_field: Entity<TextField>,
-    /// 正在新增 / 编辑方案；None 表示收起
+    /// 本地页「新增 / 编辑方案」的说明输入框（多行大输入框）
+    pub profile_desc_field: Entity<TextArea>,
+    /// 正在新增 / 编辑方案；None 表示没有在编辑
     pub profile_editor: Option<ProfileEditor>,
-    /// 方案选择器在窗口里的实际位置：prepaint 时测量，下拉菜单固定锚在它正下方。
-    pub profile_select_bounds:
-        Arc<std::sync::Mutex<Option<gpui::Bounds<gpui::Pixels>>>>,
+    /// 方案弹窗里当前选中的卡片（单选）；只存在于本次弹窗，关闭即清空。
+    pub profile_selected: std::collections::BTreeSet<String>,
+    /// 鼠标悬停中的方案名；悬停时该卡临时展开全部说明，不挤压其他卡片。
+    pub profile_hovered: Option<String>,
+    /// 方案弹窗编辑卡里的就地错误提示（重名 / 超长），比再弹一层对话框顺手
+    pub profile_edit_error: Option<String>,
+    /// 方案弹窗卡片区的滚动位置
+    pub profile_scroll: ScrollHandle,
+    pub profile_scrollbar_drag: Arc<Mutex<Option<ScrollbarDrag>>>,
     /// 笔记编辑器：纯文字输入框（只放文字），图片集中放在输入框下方。
     pub note_text_field: Option<Entity<TextArea>>,
     /// 笔记编辑器集中展示的图片 data URL，按插入顺序排列。
@@ -283,6 +393,8 @@ pub struct AppRoot {
     pub note_image_sizes: HashMap<String, (u32, u32)>,
     /// 点击笔记图片后打开的原图查看器：(data URL, 原始宽高)。
     pub note_image_viewer: Option<(String, (u32, u32))>,
+    /// 笔记编辑弹窗图片单行横向滚动的位置。
+    pub note_image_scroll: ScrollHandle,
     /// 当前原图查看器展示的是开发者赞赏码：只显示图片本体，不显示尺寸小字/按钮。
     pub note_viewer_is_reward: bool,
     /// 老安装记录没有完整 README 时，按包键缓存补全的说明。
@@ -310,10 +422,6 @@ pub struct AppRoot {
     pub startup_update_checked: bool,
     /// 本窗口渲染时使用的主题。
     theme_silk: bool,
-    /// 游戏切换淡入淡出阶段。
-    switch_phase: SwitchPhase,
-    /// 切换序号：连续快速切换时让旧的延时回调失效，并作为动画 id 触发重播。
-    switch_seq: u64,
     /// 丝之歌三处滚动位置：在线列表 / 右侧详情 / 本地列表，选中后不跳位
     pub silk_scroll: ScrollHandle,
     pub silk_scroll_bounds: ScrollHandle,
@@ -413,8 +521,10 @@ impl AppRoot {
         })
         .detach();
 
-        let profile_name_field = cx.new(|cx| TextField::new("方案名称（例如：纯净通关档）", cx));
-        let profile_desc_field = cx.new(|cx| TextField::new("方案描述（可选，例如：只留帧数优化）", cx));
+        let profile_name_field = cx.new(|cx| TextField::new("请输入名称", cx));
+        let profile_desc_field = cx.new(|cx| TextArea::new("请输入说明（可选）", cx));
+        // 说明输入框内容变化时重绘编辑弹窗，实时更新「还能输入 xxx 字」。
+        cx.observe(&profile_desc_field, |_, _, cx| cx.notify()).detach();
         let silk_local_search = cx.new(|cx| {
             TextField::new("搜索已安装插件…", cx).with_right_padding(px(30.))
         });
@@ -449,13 +559,18 @@ impl AppRoot {
             profile_name_field,
             profile_desc_field,
             profile_editor: None,
-            profile_select_bounds: Arc::new(std::sync::Mutex::new(None)),
+            profile_selected: std::collections::BTreeSet::new(),
+            profile_hovered: None,
+            profile_edit_error: None,
+            profile_scroll: ScrollHandle::default(),
+            profile_scrollbar_drag: Arc::new(Mutex::new(None)),
             note_text_field: None,
             note_image_urls: Vec::new(),
             note_loaded_key: None,
             note_image_assets: HashMap::new(),
             note_image_sizes: HashMap::new(),
             note_image_viewer: None,
+            note_image_scroll: ScrollHandle::default(),
             note_viewer_is_reward: false,
             silk_local_readmes: HashMap::new(),
             silk_local_readme_loading: None,
@@ -472,8 +587,6 @@ impl AppRoot {
             launch_after_api: false,
             startup_update_checked: false,
             theme_silk,
-            switch_phase: SwitchPhase::Idle,
-            switch_seq: 0,
             silk_scroll: ScrollHandle::default(),
             silk_scroll_bounds: ScrollHandle::default(),
             silk_detail_scroll: ScrollHandle::default(),
@@ -513,6 +626,25 @@ impl AppRoot {
     /// 永远不会跑）。启动时并行：清残留浏览器配置、预热 Thunderstore 包索引、
     /// 拉在线目录、取 Steam 封面、校验夸克账号。
     pub fn boot(&mut self, cx: &mut Context<Self>) {
+        // 不再有普通模式：进入管理器就启用方案。没有方案记录时自动创建并应用
+        // 「默认方案」接管现有 Mods，之后按已应用方案校正联接指向（首次会做一次性迁移）。
+        if !self.state.game_path.trim().is_empty() {
+            let _watch = WatchPauseGuard::new();
+            if let Err(e) = self.state.ensure_hollow_profile_layout() {
+                self.state.log_error(format!("初始化方案目录失败：{e}"));
+            }
+            self.state.refresh_mods();
+        }
+
+        // 丝之歌同样：进入即启用方案，没有方案记录就自动补「默认方案」并接管 BepInEx。
+        if !self.state.silksong_game_path.trim().is_empty() {
+            let _watch = WatchPauseGuard::new();
+            if let Err(e) = self.state.ensure_silk_profile_layout() {
+                self.state.log_error(format!("初始化丝之歌方案目录失败：{e}"));
+            }
+            self.state.refresh_silk_installed();
+        }
+
         // 清掉上次异常退出留下的登录用浏览器配置（正常关闭会自己删）
         cx.background_executor()
             .spawn(async {
@@ -621,7 +753,19 @@ impl AppRoot {
             .name("km-local-watch".into())
             .spawn(move || loop {
                 std::thread::sleep(LOCAL_WATCH_INTERVAL);
-                let next = LocalWatchSnapshot::capture();
+                if LOCAL_WATCH_PAUSED.load(std::sync::atomic::Ordering::SeqCst) {
+                    continue;
+                }
+                // 和 WatchPauseGuard 互斥：扫描期间方案目录切换会等它扫完。
+                let next = {
+                    let _hold = LOCAL_WATCH_LOCK
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if LOCAL_WATCH_PAUSED.load(std::sync::atomic::Ordering::SeqCst) {
+                        continue;
+                    }
+                    LocalWatchSnapshot::capture()
+                };
                 for change in LocalWatchSnapshot::diff(&last, &next) {
                     let _ = tx.send(change);
                 }
@@ -635,11 +779,25 @@ impl AppRoot {
                 let _ = this.update(cx, |this, cx| {
                     let mut hollow = false;
                     let mut silk = false;
+                    let mut removed_profile_dirs: Vec<String> = Vec::new();
+                    let mut removed_silk_profile_dirs: Vec<String> = Vec::new();
                     for change in changes {
                         match change {
                             LocalWatchChange::Hollow => hollow = true,
                             LocalWatchChange::Silk => silk = true,
+                            LocalWatchChange::ProfileDirsRemoved(dirs) => {
+                                removed_profile_dirs.extend(dirs);
+                            }
+                            LocalWatchChange::SilkProfileDirsRemoved(dirs) => {
+                                removed_silk_profile_dirs.extend(dirs);
+                            }
                         }
+                    }
+                    if this.reconcile_removed_profile_dirs(&removed_profile_dirs) {
+                        hollow = true;
+                    }
+                    if this.reconcile_removed_silk_profile_dirs(&removed_silk_profile_dirs) {
+                        silk = true;
                     }
                     if hollow {
                         this.state.refresh_mods();
@@ -660,29 +818,33 @@ impl AppRoot {
     fn apply_game_switch(&mut self, next: Game, cx: &mut Context<Self>) {
         self.state.switch_game(next);
         let _ = config::set_last_game(next.config_key());
-        let target_silk = self.state.is_silksong();
-        self.theme_silk = target_silk;
-
-        if target_silk {
-            // 首次进入丝之歌时补齐筛选、在线列表和详情；已有缓存就不联网。
-            self.ensure_silk_filters(cx);
-            self.ensure_silk_list(cx);
-            if self.state.page == Page::Local {
-                if self.state.silk.installed_selected.is_none() {
-                    self.state.silk.installed_selected =
-                        self.state.silk.installed.first().map(|r| r.key.clone());
-                }
-                self.ensure_silk_local_readme(cx);
-            } else if self.state.page == Page::Online {
-                self.state.refresh_silk_installed();
-                self.ensure_silk_detail(cx);
-            }
-        }
+        self.theme_silk = self.state.is_silksong();
         cx.notify();
     }
 
-    /// 侧边栏封面图兼作切换按钮：空洞骑士 ↔ 丝之歌。单窗口淡入淡出。
-    /// 旧内容先淡出到透明，切到目标游戏后再淡入；页签不重置，下次启动也停在切过去的那款。
+    /// 丝之歌首次进入时的筛选/列表/详情准备。
+    /// 必须在淡入结束后做：这段准备会占用主线程，放进淡出与淡入之间会让切到丝之歌
+    /// 比切回空洞骑士明显更慢；移到淡入后，两个方向的切换动画速度就完全一致。
+    fn prepare_silk_after_switch(&mut self, cx: &mut Context<Self>) {
+        if !self.state.is_silksong() {
+            return;
+        }
+        self.ensure_silk_filters(cx);
+        self.ensure_silk_list(cx);
+        if self.state.page == Page::Local {
+            if self.state.silk.installed_selected.is_none() {
+                self.state.silk.installed_selected =
+                    self.state.silk.installed.first().map(|r| r.key.clone());
+            }
+            self.ensure_silk_local_readme(cx);
+        } else if self.state.page == Page::Online {
+            self.state.refresh_silk_installed();
+            self.ensure_silk_detail(cx);
+        }
+    }
+
+    /// 侧边栏封面图兼作切换按钮：空洞骑士 ↔ 丝之歌。直接切换，无过渡动画。
+    /// 页签不重置，下次启动也停在切过去的那款。
     pub fn switch_game(
         &mut self,
         _origin: Point<Pixels>,
@@ -696,44 +858,10 @@ impl AppRoot {
         };
         let target_silk = next == Game::Silksong;
 
-        // 递增序号：让动画 id 变化触发重播，也让连续快速切换时旧延时回调失效。
-        let seq = self.switch_seq.wrapping_add(1);
-        self.switch_seq = seq;
-        self.switch_phase = SwitchPhase::FadeOut;
+        self.apply_game_switch(next, cx);
+        set_silk_theme(target_silk);
+        self.prepare_silk_after_switch(cx);
         cx.notify();
-
-        cx.spawn(async move |this, cx| {
-            // 阶段一：旧内容淡出到透明（此刻界面仍是旧游戏，只是已不可见）。
-            cx.background_executor()
-                .timer(GAME_SWITCH_FADE_OUT)
-                .await;
-            let mut ok = false;
-            let _ = this.update(cx, |this, cx| {
-                if this.switch_seq != seq {
-                    return;
-                }
-                // 内容已透明，此刻切游戏与配色不会被看见。
-                this.apply_game_switch(next, cx);
-                set_silk_theme(target_silk);
-                this.switch_phase = SwitchPhase::FadeIn;
-                ok = true;
-            });
-            if !ok {
-                return;
-            }
-            // 阶段二：等淡入跑完，把 phase 收回 Idle。oneshot 动画本身停在 delta=1，
-            // 这里只是让下一次切换能干净地再次触发 FadeOut/FadeIn 两段动画。
-            cx.background_executor()
-                .timer(GAME_SWITCH_FADE_IN)
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.switch_seq == seq && this.switch_phase == SwitchPhase::FadeIn {
-                    this.switch_phase = SwitchPhase::Idle;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
     }
 
     /// 侧边栏两个启动按钮共用的入口：两个游戏、两种模式都走这里。
@@ -778,8 +906,7 @@ impl AppRoot {
             cx.notify();
             return;
         } else {
-            // 点「开始Mod版游戏」＝加载当前方案：先把方案同步到磁盘再启动。
-            self.sync_profile_before_launch(cx);
+            // 点「开始Mod版游戏」直接用当前已应用的方案。
             launch::launch(&path)
         };
 
@@ -792,21 +919,6 @@ impl AppRoot {
             }
         }
         cx.notify();
-    }
-
-    /// 启动 Mod 版前把「当前方案」同步到磁盘：只有它名下的 Mod 处于启用状态。
-    /// 已经应用过就什么都不做，避免每次启动都搬一遍目录。
-    fn sync_profile_before_launch(&mut self, cx: &mut Context<Self>) {
-        if self.state.game_path.trim().is_empty() {
-            return;
-        }
-        let current = self.state.hollow_current_profile.clone();
-        if current.is_empty() || self.state.hollow_applied_profile == current {
-            return;
-        }
-        self.apply_hollow_profile(&current, cx);
-        self.state
-            .log_success(format!("已按当前方案「{current}」同步 Mod 后启动"));
     }
 
     /// 缓存立即可用；启动时仍后台全量核对一次，避免旧缓存把待更新压成“最新”。
@@ -1329,6 +1441,20 @@ impl AppRoot {
         if let Err(e) = launch::open_path(&path) {
             self.state.log_error(e);
         }
+    }
+
+    /// 打开设置页里的文件路径：文件不存在时先补一份空的默认内容，
+    /// 避免“打开”直接报路径不存在；目录已存在则原样交给系统默认程序。
+    pub(crate) fn open_setting_file(&mut self, path: PathBuf, default_content: &str, what: &str) {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        if !path.exists() {
+            let _ = std::fs::write(&path, default_content);
+        }
+        self.open_in_shell(Some(path), what);
     }
 
     /// 打开开发者赞赏码：图片随程序内嵌，点顶部「赞赏支持」直接展示，
@@ -2238,9 +2364,15 @@ impl AppRoot {
         self.start_online_install(target, cx);
     }
 
-    /// 应用一个空洞骑士 Mod 方案：方案名下的 Mod 全部启用，其余全部停用。
-    /// 只改本地目录，不联网；方案里缺失的项记警告，其余照常应用。
+    /// 应用一个空洞骑士 Mod 方案：让游戏实际读取的 `Mods` 指向该方案的独立目录。
+    /// 各方案目录互不可见，切换只改联接指向，不搬运、不复制 Mod 文件；
+    /// 失败（多是游戏运行中占用目录）只报错，不动磁盘。
     pub fn apply_hollow_profile(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self.state.is_silksong() {
+            self.apply_silk_profile(name, cx);
+            return;
+        }
+        let _watch = WatchPauseGuard::new();
         let Some(profile) = self
             .state
             .hollow_profiles
@@ -2255,99 +2387,97 @@ impl AppRoot {
             cx.notify();
             return;
         }
-        let path = self.state.game_path.clone();
-        let local = self.state.local_mods.clone();
-        let wanted: std::collections::HashSet<String> = profile
-            .mods
-            .iter()
-            .map(|n| crate::state::name_key(n))
-            .collect();
-        let mut enabled_now = 0usize;
-        let mut disabled_now = 0usize;
-        let mut errors = Vec::new();
-        for item in &local {
-            let desired = wanted.contains(&crate::state::name_key(&item.name));
-            if item.enabled == desired {
-                continue;
-            }
-            match mods::set_enabled(&path, &item.name, desired) {
-                Ok(()) => {
-                    if desired {
-                        enabled_now += 1;
-                    } else {
-                        disabled_now += 1;
-                    }
+        match crate::backend::profile_store::switch_to(&self.state.game_path, &profile.name) {
+            Ok(()) => {
+                self.state.hollow_current_profile = profile.name.clone();
+                self.state.hollow_applied_profile = profile.name.clone();
+                if let Err(e) = self.state.save_profiles() {
+                    self.state.log_error(format!("记录已应用模组预设方案失败：{e}"));
                 }
-                Err(e) => errors.push(format!("{}：{e}", item.name)),
+                self.state.refresh_mods();
+                self.state.close_detail();
+                self.state.local_selected.clear();
+                self.state.local_anchor = None;
+                self.state.selected_local = None;
+                self.state
+                    .log_success(format!("已切换到模组预设方案「{}」", profile.name));
             }
-        }
-        let missing: Vec<String> = profile
-            .mods
-            .iter()
-            .filter(|n| {
-                let key = crate::state::name_key(n);
-                !local.iter().any(|m| crate::state::name_key(&m.name) == key)
-            })
-            .cloned()
-            .collect();
-
-        // 应用即「站到这个方案上」：之后新装的 Mod 也归它。
-        self.state.hollow_current_profile = profile.name.clone();
-        self.state.hollow_applied_profile = profile.name.clone();
-        if let Err(e) = self.state.save_profiles() {
-            self.state.log_error(format!("记录已应用方案失败：{e}"));
-        }
-        self.state.refresh_mods();
-        self.state.close_detail();
-        self.state.local_selected.clear();
-        self.state.local_anchor = None;
-        self.state.selected_local = None;
-        self.state.log_success(format!(
-            "已应用方案「{}」：启用 {enabled_now} 个，停用 {disabled_now} 个",
-            profile.name
-        ));
-        if !missing.is_empty() {
-            let preview = missing
-                .iter()
-                .take(3)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("、");
-            let suffix = if missing.len() > 3 { " 等" } else { "" };
-            self.state.log_warning(format!(
-                "方案「{}」有 {} 个 Mod 未安装：{preview}{suffix}（可从在线模组页安装后重新应用）",
-                profile.name,
-                missing.len()
-            ));
-        }
-        for error in errors {
-            self.state.log_error(error);
+            Err(e) => {
+                self.state.log_error(format!("切换模组预设方案失败：{e}"));
+            }
         }
         cx.notify();
     }
 
-    /// 切换「当前方案」：只换列表和安装归属，不改磁盘上的启用状态。
-    pub fn select_hollow_profile(&mut self, name: &str, cx: &mut Context<Self>) {
-        if !self.state.hollow_profiles.iter().any(|p| p.name == name) {
+    /// 应用一个丝之歌 Mod 方案：让游戏根目录的 BepInEx 联接指向该方案的完整 BepInEx。
+    pub fn apply_silk_profile(&mut self, name: &str, cx: &mut Context<Self>) {
+        let _watch = WatchPauseGuard::new();
+        let Some(profile) = self
+            .state
+            .silk_profiles
+            .iter()
+            .find(|p| p.name == name)
+            .cloned()
+        else {
+            return;
+        };
+        if self.state.silksong_game_path.trim().is_empty() {
+            self.state.show_error("未选择游戏路径", "请先在首页选择《空洞骑士：丝之歌》游戏目录。");
+            cx.notify();
             return;
         }
-        if self.state.hollow_current_profile == name {
+        match crate::backend::profile_store::switch_silk_to(
+            &self.state.silksong_game_path,
+            &profile.name,
+        ) {
+            Ok(()) => {
+                self.state.silk_current_profile = profile.name.clone();
+                self.state.silk_applied_profile = profile.name.clone();
+                if let Err(e) = self.state.save_profiles() {
+                    self.state.log_error(format!("记录已应用模组预设方案失败：{e}"));
+                }
+                self.state.refresh_silk_installed();
+                self.state.close_detail();
+                self.state.silk.local_selected.clear();
+                self.state.silk.local_anchor = None;
+                self.state.silk.installed_selected = None;
+                self.state
+                    .log_success(format!("已切换到模组预设方案「{}」", profile.name));
+            }
+            Err(e) => {
+                self.state.log_error(format!("切换模组预设方案失败：{e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// 点方案卡切换选中：单选，点另一张就换过去，再点同一张取消。
+    /// 只改界面选中集合，不碰磁盘；编辑 / 删除 / 应用都在底部固定操作栏里触发。
+    pub fn toggle_profile_selection(&mut self, name: &str, cx: &mut Context<Self>) {
+        let exists = if self.state.is_silksong() {
+            self.state.silk_profiles.iter().any(|p| p.name == name)
+        } else {
+            self.state.hollow_profiles.iter().any(|p| p.name == name)
+        };
+        if !exists {
             return;
         }
-        self.state.hollow_current_profile = name.to_string();
-        self.state.close_detail();
-        self.state.local_selected.clear();
-        self.state.local_anchor = None;
-        self.state.selected_local = None;
-        if let Err(e) = self.state.save_profiles() {
-            self.state.log_error(format!("切换方案失败：{e}"));
+        let was_only = self.profile_selected.len() == 1 && self.profile_selected.contains(name);
+        self.profile_selected.clear();
+        if !was_only {
+            self.profile_selected.insert(name.to_string());
         }
         cx.notify();
     }
 
     /// 打开「新增方案」编辑器：新建出来的方案不带任何 Mod。
     pub fn begin_profile_new(&mut self, cx: &mut Context<Self>) {
-        self.profile_editor = Some(ProfileEditor::default());
+        self.profile_editor = Some(ProfileEditor {
+            original: String::new(),
+            silk: self.state.is_silksong(),
+        });
+        self.profile_edit_error = None;
+        self.state.profile_modal_open = true;
         let _ = self.profile_name_field.update(cx, |field, cx| field.clear(cx));
         let _ = self.profile_desc_field.update(cx, |field, cx| field.clear(cx));
         cx.notify();
@@ -2355,29 +2485,41 @@ impl AppRoot {
 
     /// 打开「编辑方案」编辑器：点哪个方案的铅笔图标就编辑哪个，预填名字和描述。
     pub fn begin_profile_edit(&mut self, name: &str, cx: &mut Context<Self>) {
-        let Some(profile) = self
-            .state
-            .hollow_profiles
-            .iter()
-            .find(|p| p.name == name)
-            .cloned()
-        else {
+        let is_silk = self.state.is_silksong();
+        let found = if is_silk {
+            self.state
+                .silk_profiles
+                .iter()
+                .find(|p| p.name == name)
+                .cloned()
+        } else {
+            self.state
+                .hollow_profiles
+                .iter()
+                .find(|p| p.name == name)
+                .cloned()
+        };
+        let Some(profile) = found else {
             return;
         };
         self.profile_editor = Some(ProfileEditor {
             original: profile.name.clone(),
+            silk: is_silk,
         });
+        self.profile_edit_error = None;
+        self.state.profile_modal_open = true;
         let _ = self
             .profile_name_field
             .update(cx, |field, cx| field.set_content(profile.name, cx));
         let _ = self
             .profile_desc_field
-            .update(cx, |field, cx| field.set_content(profile.description, cx));
+            .update(cx, |field, cx| field.set_content(&profile.description, cx));
         cx.notify();
     }
 
     pub fn cancel_profile_edit(&mut self, cx: &mut Context<Self>) {
         self.profile_editor = None;
+        self.profile_edit_error = None;
         let _ = self.profile_name_field.update(cx, |field, cx| field.clear(cx));
         let _ = self.profile_desc_field.update(cx, |field, cx| field.clear(cx));
         cx.notify();
@@ -2388,6 +2530,11 @@ impl AppRoot {
         let Some(editor) = self.profile_editor.clone() else {
             return;
         };
+        if editor.silk {
+            self.commit_silk_profile_edit(editor, cx);
+            return;
+        }
+        let _watch = WatchPauseGuard::new();
         let name = self.profile_name_field.read(cx).content().trim().to_string();
         let description = self
             .profile_desc_field
@@ -2396,18 +2543,19 @@ impl AppRoot {
             .trim()
             .to_string();
         if name.is_empty() {
-            self.state
-                .show_error("方案名不能为空", "给方案起个名字，例如「纯净通关档」。");
+            self.profile_edit_error = Some("模组预设方案名不能为空，例如「纯净通关档」".to_string());
             cx.notify();
             return;
         }
         if name.chars().count() > 24 {
-            self.state.show_error("方案名太长", "请控制在 24 个字符以内。");
+            self.profile_edit_error = Some("模组预设方案名请控制在 24 个字符以内".to_string());
             cx.notify();
             return;
         }
-        if description.chars().count() > 60 {
-            self.state.show_error("方案描述太长", "请控制在 60 个字符以内。");
+        if description.chars().count() > PROFILE_DESC_MAX_CHARS {
+            self.profile_edit_error = Some(format!(
+                "模组预设方案说明请控制在 {PROFILE_DESC_MAX_CHARS} 个字符以内"
+            ));
             cx.notify();
             return;
         }
@@ -2417,13 +2565,11 @@ impl AppRoot {
             .iter()
             .any(|p| p.name == name && p.name != editor.original);
         if duplicated {
-            self.state.show_error(
-                "方案名重复",
-                format!("已经有叫「{name}」的方案了，换一个名字吧。"),
-            );
+            self.profile_edit_error = Some(format!("已经有叫「{name}」的模组预设方案了，换一个名字吧"));
             cx.notify();
             return;
         }
+        self.profile_edit_error = None;
 
         // 写盘失败时整体回滚，避免界面上出现重启后就消失的方案。
         let snapshot = (
@@ -2434,16 +2580,43 @@ impl AppRoot {
         let action;
         if editor.is_new() {
             action = "已新增";
+            let first_profile = self.state.hollow_profiles.is_empty();
+            // 正常进入时已有「默认方案」；兜底处理极端情况下列表为空时接管现有 Mods。
+            let dir_result = if first_profile {
+                crate::backend::profile_store::enter_profile_mode(&self.state.game_path, &name)
+            } else {
+                crate::backend::profile_store::create_profile_dir(&self.state.game_path, &name)
+            };
+            if let Err(e) = dir_result {
+                self.profile_edit_error = Some(format!("创建方案目录失败：{e}"));
+                cx.notify();
+                return;
+            }
             self.state.hollow_profiles.push(profiles::Profile {
                 name: name.clone(),
                 description,
                 mods: Vec::new(),
             });
-            // 新建后直接站到新方案上：之后装的 Mod 都归它。
-            self.state.hollow_current_profile = name.clone();
+            if first_profile {
+                // 极端兜底：列表为空时这套方案直接成为正在使用的方案。
+                self.state.hollow_applied_profile = name.clone();
+                self.state.hollow_current_profile = name.clone();
+                self.state.refresh_mods();
+            }
         } else {
             action = "已更新";
             let old_name = editor.original.clone();
+            if old_name != name {
+                if let Err(e) = crate::backend::profile_store::rename_profile_dir(
+                    &self.state.game_path,
+                    &old_name,
+                    &name,
+                ) {
+                    self.profile_edit_error = Some(format!("重命名方案目录失败：{e}"));
+                    cx.notify();
+                    return;
+                }
+            }
             if let Some(profile) = self
                 .state
                 .hollow_profiles
@@ -2453,11 +2626,14 @@ impl AppRoot {
                 profile.name = name.clone();
                 profile.description = description;
             }
-            if self.state.hollow_current_profile == old_name {
-                self.state.hollow_current_profile = name.clone();
-            }
+            // 已应用方案只在重命名自身时跟随，不因编辑其它方案而改变；
+            // current 始终跟着已应用方案，保证后续新装 Mod 的归属记录对得上磁盘。
             if self.state.hollow_applied_profile == old_name {
                 self.state.hollow_applied_profile = name.clone();
+            }
+            self.state.hollow_current_profile = self.state.hollow_applied_profile.clone();
+            if self.profile_selected.remove(&old_name) {
+                self.profile_selected.insert(name.clone());
             }
         }
 
@@ -2470,13 +2646,140 @@ impl AppRoot {
                 self.state.local_selected.clear();
                 self.state.local_anchor = None;
                 self.state.selected_local = None;
-                self.state.log_success(format!("{action}方案「{name}」"));
+                self.state.log_success(format!("{action}模组预设方案「{name}」"));
             }
             Err(e) => {
                 self.state.hollow_profiles = snapshot.0;
                 self.state.hollow_current_profile = snapshot.1;
                 self.state.hollow_applied_profile = snapshot.2;
-                self.state.show_error("保存方案失败", e);
+                self.state.show_error("保存模组预设方案失败", e);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 丝之歌版方案保存：第一个方案接管现有整套 `BepInEx`，之后只建空目录。
+    fn commit_silk_profile_edit(&mut self, editor: ProfileEditor, cx: &mut Context<Self>) {
+        let _watch = WatchPauseGuard::new();
+        let name = self.profile_name_field.read(cx).content().trim().to_string();
+        let description = self
+            .profile_desc_field
+            .read(cx)
+            .content()
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            self.profile_edit_error = Some("模组预设方案名不能为空，例如「纯净通关档」".to_string());
+            cx.notify();
+            return;
+        }
+        if name.chars().count() > 24 {
+            self.profile_edit_error = Some("模组预设方案名请控制在 24 个字符以内".to_string());
+            cx.notify();
+            return;
+        }
+        if description.chars().count() > PROFILE_DESC_MAX_CHARS {
+            self.profile_edit_error = Some(format!(
+                "模组预设方案说明请控制在 {PROFILE_DESC_MAX_CHARS} 个字符以内"
+            ));
+            cx.notify();
+            return;
+        }
+        let duplicated = self
+            .state
+            .silk_profiles
+            .iter()
+            .any(|p| p.name == name && p.name != editor.original);
+        if duplicated {
+            self.profile_edit_error = Some(format!("已经有叫「{name}」的模组预设方案了，换一个名字吧"));
+            cx.notify();
+            return;
+        }
+        self.profile_edit_error = None;
+
+        let snapshot = (
+            self.state.silk_profiles.clone(),
+            self.state.silk_current_profile.clone(),
+            self.state.silk_applied_profile.clone(),
+        );
+        let action;
+        if editor.is_new() {
+            action = "已新增";
+            let first_profile = self.state.silk_profiles.is_empty();
+            let dir_result = if first_profile {
+                crate::backend::profile_store::enter_silk_profile_mode(
+                    &self.state.silksong_game_path,
+                    &name,
+                )
+            } else {
+                crate::backend::profile_store::create_silk_profile_dir(
+                    &self.state.silksong_game_path,
+                    &name,
+                )
+            };
+            if let Err(e) = dir_result {
+                self.profile_edit_error = Some(format!("创建方案目录失败：{e}"));
+                cx.notify();
+                return;
+            }
+            self.state.silk_profiles.push(profiles::Profile {
+                name: name.clone(),
+                description,
+                mods: Vec::new(),
+            });
+            if first_profile {
+                self.state.silk_applied_profile = name.clone();
+                self.state.silk_current_profile = name.clone();
+                self.state.refresh_silk_installed();
+            }
+        } else {
+            action = "已更新";
+            let old_name = editor.original.clone();
+            if old_name != name {
+                if let Err(e) = crate::backend::profile_store::rename_silk_profile_dir(
+                    &self.state.silksong_game_path,
+                    &old_name,
+                    &name,
+                ) {
+                    self.profile_edit_error = Some(format!("重命名方案目录失败：{e}"));
+                    cx.notify();
+                    return;
+                }
+            }
+            if let Some(profile) = self
+                .state
+                .silk_profiles
+                .iter_mut()
+                .find(|p| p.name == old_name)
+            {
+                profile.name = name.clone();
+                profile.description = description;
+            }
+            if self.state.silk_applied_profile == old_name {
+                self.state.silk_applied_profile = name.clone();
+            }
+            self.state.silk_current_profile = self.state.silk_applied_profile.clone();
+            if self.profile_selected.remove(&old_name) {
+                self.profile_selected.insert(name.clone());
+            }
+        }
+
+        match self.state.save_profiles() {
+            Ok(()) => {
+                self.profile_editor = None;
+                let _ = self.profile_name_field.update(cx, |field, cx| field.clear(cx));
+                let _ = self.profile_desc_field.update(cx, |field, cx| field.clear(cx));
+                self.state.close_detail();
+                self.state.silk.local_selected.clear();
+                self.state.silk.local_anchor = None;
+                self.state.silk.installed_selected = None;
+                self.state.log_success(format!("{action}模组预设方案「{name}」"));
+            }
+            Err(e) => {
+                self.state.silk_profiles = snapshot.0;
+                self.state.silk_current_profile = snapshot.1;
+                self.state.silk_applied_profile = snapshot.2;
+                self.state.show_error("保存模组预设方案失败", e);
             }
         }
         cx.notify();
@@ -2498,53 +2801,414 @@ impl AppRoot {
         }
         if changed {
             if let Err(e) = self.state.save_profiles() {
-                self.state.log_error(format!("同步方案删除记录失败：{e}"));
+                self.state.log_error(format!("同步模组预设方案删除记录失败：{e}"));
             }
         }
     }
 
-    /// 删除方案：只删记录，Mod 本体留在游戏目录；最后一个方案不允许删。
-    pub fn delete_hollow_profile(&mut self, name: &str, cx: &mut Context<Self>) {
-        if self.state.hollow_profiles.len() <= 1 {
+    /// 用户从资源管理器把 `KMProfiles/<方案目录>` 整个删掉后，同步移除对应的方案记录。
+    /// 只处理目录确实已不存在的方案（自删 / 改名 / 换游戏路径都会被过滤掉）；
+    /// 删掉的是正在使用的方案时切到剩下的方案；全被删光就自动补回「默认方案」，不再回到普通模式。
+    /// 返回是否真的移除了方案记录（调用方负责随后刷新 Mod 列表）。
+    fn reconcile_removed_profile_dirs(&mut self, removed_dirs: &[String]) -> bool {
+        if removed_dirs.is_empty() || self.state.game_path.trim().is_empty() {
+            return false;
+        }
+        let game = self.state.game_path.clone();
+        let root = std::path::Path::new(&game);
+        let gone: Vec<String> = self
+            .state
+            .hollow_profiles
+            .iter()
+            .filter(|p| {
+                let dir_name = crate::backend::paths::profile_dir_name(&p.name);
+                removed_dirs.iter().any(|dir| dir == &dir_name)
+            })
+            .filter(|p| !crate::backend::paths::profile_dir(root, &p.name).exists())
+            .map(|p| p.name.clone())
+            .collect();
+        if gone.is_empty() {
+            return false;
+        }
+
+        let _watch = WatchPauseGuard::new();
+        self.state
+            .hollow_profiles
+            .retain(|p| !gone.iter().any(|name| name == &p.name));
+        let applied_alive = self
+            .state
+            .hollow_profiles
+            .iter()
+            .any(|p| p.name == self.state.hollow_applied_profile);
+        if !applied_alive {
+            // 全被外部删光时自动补回「默认方案」，管理器始终保持方案模式。
+            if self.state.hollow_profiles.is_empty() {
+                self.state
+                    .hollow_profiles
+                    .push(profiles::Profile::new(profiles::DEFAULT_PROFILE_NAME, ""));
+            }
+            let target = self.state.hollow_profiles[0].name.clone();
+            match crate::backend::profile_store::ensure_layout(&game, &target) {
+                Ok(()) => {
+                    self.state.hollow_applied_profile = target;
+                }
+                Err(e) => {
+                    self.state.log_error(format!(
+                        "方案目录已被删除，重建方案目录失败：{e}"
+                    ));
+                    self.state.hollow_applied_profile.clear();
+                }
+            }
+        }
+        self.state.hollow_current_profile = self.state.hollow_applied_profile.clone();
+        self.profile_selected
+            .retain(|name| !gone.iter().any(|g| g == name));
+        if self
+            .profile_hovered
+            .as_ref()
+            .is_some_and(|n| gone.iter().any(|g| g == n))
+        {
+            self.profile_hovered = None;
+        }
+        if let Err(e) = self.state.save_profiles() {
+            self.state.log_error(format!("同步模组预设方案删除记录失败：{e}"));
+        }
+        self.state.log_warning(format!(
+            "方案目录已被外部删除，已移除模组预设方案「{}」",
+            gone.join("、")
+        ));
+        self.state.close_detail();
+        self.state.local_selected.clear();
+        self.state.local_anchor = None;
+        self.state.selected_local = None;
+        true
+    }
+
+    /// 丝之歌版外部删除方案目录同步：把 `KMProfiles/<方案目录>` 消失的方案从记录里移除，
+    /// 删到正在使用的方案时切到剩下的方案；全被删光就自动补回「默认方案」，不再回到普通模式。
+    fn reconcile_removed_silk_profile_dirs(&mut self, removed_dirs: &[String]) -> bool {
+        if removed_dirs.is_empty() || self.state.silksong_game_path.trim().is_empty() {
+            return false;
+        }
+        let game = self.state.silksong_game_path.clone();
+        let root = std::path::Path::new(&game);
+        let gone: Vec<String> = self
+            .state
+            .silk_profiles
+            .iter()
+            .filter(|p| {
+                let dir_name = crate::backend::paths::profile_dir_name(&p.name);
+                removed_dirs.iter().any(|dir| dir == &dir_name)
+            })
+            .filter(|p| !crate::backend::paths::silk_profile_dir(root, &p.name).exists())
+            .map(|p| p.name.clone())
+            .collect();
+        if gone.is_empty() {
+            return false;
+        }
+
+        let _watch = WatchPauseGuard::new();
+        self.state
+            .silk_profiles
+            .retain(|p| !gone.iter().any(|name| name == &p.name));
+        let applied_alive = self
+            .state
+            .silk_profiles
+            .iter()
+            .any(|p| p.name == self.state.silk_applied_profile);
+        if !applied_alive {
+            if self.state.silk_profiles.is_empty() {
+                self.state
+                    .silk_profiles
+                    .push(profiles::Profile::new(profiles::DEFAULT_PROFILE_NAME, ""));
+            }
+            let target = self.state.silk_profiles[0].name.clone();
+            match crate::backend::profile_store::ensure_silk_layout(&game, &target) {
+                Ok(()) => {
+                    self.state.silk_applied_profile = target;
+                }
+                Err(e) => {
+                    self.state.log_error(format!(
+                        "方案目录已被删除，重建方案目录失败：{e}"
+                    ));
+                    self.state.silk_applied_profile.clear();
+                }
+            }
+        }
+        self.state.silk_current_profile = self.state.silk_applied_profile.clone();
+        self.profile_selected
+            .retain(|name| !gone.iter().any(|g| g == name));
+        if self
+            .profile_hovered
+            .as_ref()
+            .is_some_and(|n| gone.iter().any(|g| g == n))
+        {
+            self.profile_hovered = None;
+        }
+        if let Err(e) = self.state.save_profiles() {
+            self.state.log_error(format!("同步模组预设方案删除记录失败：{e}"));
+        }
+        self.state.log_warning(format!(
+            "方案目录已被外部删除，已移除模组预设方案「{}」",
+            gone.join("、")
+        ));
+        self.state.refresh_silk_installed();
+        self.state.close_detail();
+        self.state.silk.local_selected.clear();
+        self.state.silk.local_anchor = None;
+        self.state.silk.installed_selected = None;
+        true
+    }
+
+    /// 删除一组方案（操作栏「删除」触发，单个也是走这里）。
+    /// 每套方案连同自己的独立目录一起删掉，目录里的 Mod 也随之删除。
+    /// 至少保留一个方案：删掉最后一个会被拒绝，不再回到普通模式。
+    /// 正在使用的方案也在删除列表里时：先把联接切到剩下的第一个，再删目录。
+    pub fn delete_hollow_profiles(&mut self, names: &[String], cx: &mut Context<Self>) {
+        if self.state.is_silksong() {
+            self.delete_silk_profiles(names, cx);
+            return;
+        }
+        let _watch = WatchPauseGuard::new();
+        let targets: Vec<String> = self
+            .state
+            .hollow_profiles
+            .iter()
+            .filter(|p| names.iter().any(|n| n == &p.name))
+            .map(|p| p.name.clone())
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        if targets.len() >= self.state.hollow_profiles.len() {
             self.state.show_error(
                 "不能删除最后一个方案",
-                "至少保留一个方案。可以把它改名或清空，不影响已安装的 Mod。",
+                "至少需要保留一个模组预设方案，可以先新建一个方案再删除它。",
             );
             cx.notify();
             return;
         }
-        let snapshot = (
-            self.state.hollow_profiles.clone(),
-            self.state.hollow_current_profile.clone(),
-            self.state.hollow_applied_profile.clone(),
-        );
-        self.state.hollow_profiles.retain(|p| p.name != name);
-        if self.state.hollow_current_profile == name {
-            if let Some(first) = self.state.hollow_profiles.first() {
-                self.state.hollow_current_profile = first.name.clone();
+        let remain_first = self
+            .state
+            .hollow_profiles
+            .iter()
+            .find(|p| !targets.iter().any(|n| n == &p.name))
+            .map(|p| p.name.clone());
+        if targets
+            .iter()
+            .any(|n| n == &self.state.hollow_applied_profile)
+        {
+            let Some(target) = remain_first else {
+                return;
+            };
+            if let Err(e) =
+                crate::backend::profile_store::switch_to(&self.state.game_path, &target)
+            {
+                self.state.show_error(
+                    "切换方案失败，暂时无法删除",
+                    format!("{e}\n请先关闭游戏再试。"),
+                );
+                cx.notify();
+                return;
+            }
+            self.state.hollow_applied_profile = target;
+        }
+        for name in &targets {
+            if let Err(e) =
+                crate::backend::profile_store::remove_profile_dir(&self.state.game_path, name)
+            {
+                self.state.log_error(format!("删除方案目录失败：{e}"));
             }
         }
-        if self.state.hollow_applied_profile == name {
-            self.state.hollow_applied_profile.clear();
+        self.state
+            .hollow_profiles
+            .retain(|p| !targets.iter().any(|n| n == &p.name));
+        // current 始终等于已应用方案。
+        self.state.hollow_current_profile = self.state.hollow_applied_profile.clone();
+        self.profile_selected
+            .retain(|n| !targets.iter().any(|t| t == n));
+        if self
+            .profile_hovered
+            .as_ref()
+            .is_some_and(|n| targets.iter().any(|t| t == n))
+        {
+            self.profile_hovered = None;
         }
-        match self.state.save_profiles() {
-            Ok(()) => {
-                self.state.log_warning(format!(
-                    "已删除方案「{name}」；它名下的 Mod 仍留在游戏目录，会归到当前方案"
-                ));
-                self.state.refresh_mods();
-                self.state.close_detail();
-                self.state.local_selected.clear();
-                self.state.local_anchor = None;
-                self.state.selected_local = None;
+        if let Err(e) = self.state.save_profiles() {
+            self.state.log_error(format!("删除模组预设方案失败：{e}"));
+        }
+        let joined = targets.join("、");
+        self.state
+            .log_warning(format!("已删除模组预设方案「{joined}」及其方案目录里的 Mod"));
+        self.state.refresh_mods();
+        self.state.close_detail();
+        self.state.local_selected.clear();
+        self.state.local_anchor = None;
+        self.state.selected_local = None;
+        cx.notify();
+    }
+
+    /// 丝之歌版删除方案：每套连同整套独立 BepInEx 目录一起删除；至少保留一个方案，
+    /// 删到正在使用的方案时先切到剩余方案，删光会被拒绝，不再回到普通 `BepInEx`。
+    pub fn delete_silk_profiles(&mut self, names: &[String], cx: &mut Context<Self>) {
+        let _watch = WatchPauseGuard::new();
+        let targets: Vec<String> = self
+            .state
+            .silk_profiles
+            .iter()
+            .filter(|p| names.iter().any(|n| n == &p.name))
+            .map(|p| p.name.clone())
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        if targets.len() >= self.state.silk_profiles.len() {
+            self.state.show_error(
+                "不能删除最后一个方案",
+                "至少需要保留一个模组预设方案，可以先新建一个方案再删除它。",
+            );
+            cx.notify();
+            return;
+        }
+        let remain_first = self
+            .state
+            .silk_profiles
+            .iter()
+            .find(|p| !targets.iter().any(|n| n == &p.name))
+            .map(|p| p.name.clone());
+        if targets
+            .iter()
+            .any(|n| n == &self.state.silk_applied_profile)
+        {
+            let Some(target) = remain_first else {
+                return;
+            };
+            if let Err(e) = crate::backend::profile_store::switch_silk_to(
+                &self.state.silksong_game_path,
+                &target,
+            ) {
+                self.state.show_error(
+                    "切换方案失败，暂时无法删除",
+                    format!("{e}\n请先关闭游戏再试。"),
+                );
+                cx.notify();
+                return;
             }
-            Err(e) => {
-                self.state.hollow_profiles = snapshot.0;
-                self.state.hollow_current_profile = snapshot.1;
-                self.state.hollow_applied_profile = snapshot.2;
-                self.state.show_error("删除方案失败", e);
+            self.state.silk_applied_profile = target;
+        }
+        for name in &targets {
+            if let Err(e) = crate::backend::profile_store::remove_silk_profile_dir(
+                &self.state.silksong_game_path,
+                name,
+            ) {
+                self.state.log_error(format!("删除方案目录失败：{e}"));
             }
         }
+        self.state
+            .silk_profiles
+            .retain(|p| !targets.iter().any(|n| n == &p.name));
+        self.state.silk_current_profile = self.state.silk_applied_profile.clone();
+        self.profile_selected
+            .retain(|n| !targets.iter().any(|t| t == n));
+        if self
+            .profile_hovered
+            .as_ref()
+            .is_some_and(|n| targets.iter().any(|t| t == n))
+        {
+            self.profile_hovered = None;
+        }
+        if let Err(e) = self.state.save_profiles() {
+            self.state.log_error(format!("删除模组预设方案失败：{e}"));
+        }
+        let joined = targets.join("、");
+        self.state
+            .log_warning(format!("已删除模组预设方案「{joined}」及其方案目录里的 Mod"));
+        self.state.refresh_silk_installed();
+        self.state.close_detail();
+        self.state.silk.local_selected.clear();
+        self.state.silk.local_anchor = None;
+        self.state.silk.installed_selected = None;
+        cx.notify();
+    }
+
+    /// 操作栏「删除」：先弹确认框，确认后走 `delete_hollow_profiles`。
+    fn confirm_delete_profiles(&mut self, names: Vec<String>, cx: &mut Context<Self>) {
+        if names.is_empty() {
+            return;
+        }
+        let is_silk = self.state.is_silksong();
+        let (total, targets) = if is_silk {
+            let total = self.state.silk_profiles.len();
+            let targets = self
+                .state
+                .silk_profiles
+                .iter()
+                .filter(|p| names.iter().any(|n| n == &p.name))
+                .count();
+            (total, targets)
+        } else {
+            let total = self.state.hollow_profiles.len();
+            let targets = self
+                .state
+                .hollow_profiles
+                .iter()
+                .filter(|p| names.iter().any(|n| n == &p.name))
+                .count();
+            (total, targets)
+        };
+        if targets == 0 {
+            return;
+        }
+        if targets >= total {
+            self.state.show_error(
+                "不能删除最后一个方案",
+                "至少需要保留一个模组预设方案，可以先新建一个方案再删除它。",
+            );
+            cx.notify();
+            return;
+        }
+        let applied_deleted = if is_silk {
+            names
+                .iter()
+                .any(|n| n == &self.state.silk_applied_profile)
+        } else {
+            names
+                .iter()
+                .any(|n| n == &self.state.hollow_applied_profile)
+        };
+        let body = if names.len() == 1 {
+            let mut text = format!(
+                "确定删除模组预设方案「{}」吗？\n\n它自己目录里的 Mod 也会一起删除，其他方案不受影响。",
+                names[0]
+            );
+            if applied_deleted {
+                text.push_str("\n\n这是正在使用的方案，会先自动切换到别的方案。");
+            }
+            text
+        } else {
+            let mut text = format!(
+                "确定删除这 {} 个模组预设方案吗？\n\n{}\n\n它们各自目录里的 Mod 也会一起删除。",
+                names.len(),
+                names.join("、")
+            );
+            if applied_deleted {
+                text.push_str("\n\n正在使用的方案也在其中，会先自动切换到别的方案。");
+            }
+            text
+        };
+        self.state.dialog = Some(Dialog {
+            id: self.state.next_dialog_id(),
+            title: if names.len() == 1 {
+                "删除模组预设方案".to_string()
+            } else {
+                format!("删除 {} 个模组预设方案", names.len())
+            },
+            body,
+            danger: true,
+            confirm_label: Some("删除".to_string()),
+            action: DialogAction::DeleteProfiles(names),
+            choices: Vec::new(),
+        });
         cx.notify();
     }
 
@@ -3524,7 +4188,7 @@ impl AppRoot {
                 self.forget_profile_mods(&names);
                 self.state.refresh_mods();
             }
-            DialogAction::DeleteProfile(name) => self.delete_hollow_profile(&name, cx),
+            DialogAction::DeleteProfiles(names) => self.delete_hollow_profiles(&names, cx),
             DialogAction::UninstallSilkMods(keys) => {
                 let path = self.state.silksong_game_path.clone();
                 let mut ok = 0;
@@ -3564,10 +4228,6 @@ impl AppRoot {
     // ==================== 布局 ====================
 
     fn shell(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
-        // 淡入淡出：phase 与 seq 一起决定动画 id 与 opacity 走向，
-        // 每段（淡出/淡入）用不同的 id 触发 gpui oneshot 动画重播。
-        let fade_phase = self.switch_phase;
-        let fade_seq = self.switch_seq;
         // 抽屉参与布局、横向挤压列表；但页面宽度只按侧栏后的完整内容区算，
         // 这样打开抽屉不会切换 compact / padding，纵向位置保持不变。
         let drawer_open = self.state.detail_target.is_some();
@@ -3621,38 +4281,11 @@ impl AppRoot {
                                     .min_h(px(0.))
                                     .child(self.header(cx))
                                     .child(
-                                        // 游戏切换淡入淡出：侧边栏留在外层始终可见，
-                                        // 只让内容区（header 已在本层上方）随 phase 淡出/淡入。
                                         div()
                                             .flex_1()
                                             .min_h(px(0.))
                                             .overflow_hidden()
-                                            .child(body)
-                                            .with_animation(
-                                                (
-                                                    "game-switch-fade",
-                                                    (fade_seq as usize) * 4
-                                                        + match fade_phase {
-                                                            SwitchPhase::Idle => 0usize,
-                                                            SwitchPhase::FadeOut => 1,
-                                                            SwitchPhase::FadeIn => 2,
-                                                        },
-                                                ),
-                                                Animation::new(match fade_phase {
-                                                    SwitchPhase::Idle => GAME_SWITCH_FADE_IN,
-                                                    SwitchPhase::FadeOut => GAME_SWITCH_FADE_OUT,
-                                                    SwitchPhase::FadeIn => GAME_SWITCH_FADE_IN,
-                                                })
-                                                .with_easing(ease_in_out),
-                                                move |view, delta| {
-                                                    let opacity = match fade_phase {
-                                                        SwitchPhase::Idle => 1.0,
-                                                        SwitchPhase::FadeOut => 1.0 - delta,
-                                                        SwitchPhase::FadeIn => delta,
-                                                    };
-                                                    view.opacity(opacity)
-                                                },
-                                            ),
+                                            .child(body),
                                     ),
                             ),
                     )
@@ -3695,7 +4328,7 @@ impl AppRoot {
                     LogLevel::Error => "错误",
                     LogLevel::Info => "系统",
                 };
-                format!("{} [{}] {}", line.time, level, line.text)
+                format!("{} {} {}", line.time, level, line.text)
             })
             .collect::<Vec<_>>()
             .join("\n");
@@ -3705,18 +4338,19 @@ impl AppRoot {
             .log
             .iter()
             .map(|line| {
-                let (label, color) = match line.level {
-                    LogLevel::Success => ("成功", SUCCESS),
-                    LogLevel::Warning => ("警告", WARNING),
-                    LogLevel::Error => ("错误", DANGER),
-                    LogLevel::Info => ("系统", TEXT_MUTED),
+                let (label, color, tag_bg) = match line.level {
+                    LogLevel::Success => ("成功", SUCCESS, SUCCESS_SOFT),
+                    LogLevel::Warning => ("警告", WARNING, WARNING_SOFT),
+                    LogLevel::Error => ("错误", DANGER, DANGER_SOFT),
+                    LogLevel::Info => ("系统", TEXT_MUTED, RAISED),
                 };
                 LogLineData {
-                    display: format!("{} [{}] {}", line.time, label, line.text),
+                    display: format!("{} {} {}", line.time, label, line.text),
                     time_len: line.time.len(),
                     label_len: label.len(),
                     text_len: line.text.len(),
                     color,
+                    tag_bg,
                 }
             })
             .collect::<Vec<_>>();
@@ -3729,6 +4363,8 @@ impl AppRoot {
             .bg(rgb(BG_SOFT))
             .border_t_1()
             .border_color(rgb(BORDER))
+            .rounded_b(px(R_LG))
+            .overflow_hidden()
             .when(open, |d| d.h(px(152.)))
             .when(!open, |d| d.h(px(32.)))
             .child(
@@ -3758,21 +4394,25 @@ impl AppRoot {
                             .when_some(self.state.toast.clone(), |d, toast| {
                                 d.child(
                                     div()
+                                        .flex()
+                                        .items_center()
                                         .flex_shrink_0()
                                         .rounded(px(R_SM))
                                         .bg(rgb(SUCCESS_SOFT))
                                         .border_1()
                                         .border_color(rgb(SUCCESS))
-                                        .px(px(10.))
-                                        .py(px(4.))
-                                        .text_size(px(FS_SM))
+                                        .px(px(8.))
+                                        .py(px(2.))
+                                        .line_height(px(16.))
+                                        .text_size(px(FS_XS))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(SUCCESS))
+                                        .whitespace_nowrap()
                                         .child(toast),
                                 )
                             })
                             .child(
-                                btn_icon("一键复制", "copy", Btn::Ghost)
+                                btn_log("一键复制", "copy")
                                     .id("btn-copy-log")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(log_text.clone()));
@@ -3781,7 +4421,7 @@ impl AppRoot {
                             ),
                     )
                     .child(
-                        btn_icon("清空", "trash", Btn::Ghost)
+                        btn_log("清空", "trash")
                             .id("btn-clear-log")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.log.clear();
@@ -3789,10 +4429,9 @@ impl AppRoot {
                             })),
                     )
                     .child(
-                        btn_icon(
+                        btn_log(
                             if open { "收起" } else { "展开" },
                             if open { "chevron-down" } else { "chevron-up" },
-                            Btn::Ghost,
                         )
                             .id("btn-log-toggle")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -3842,20 +4481,22 @@ impl AppRoot {
         } else {
             format!("Modding API · {version_text}")
         };
+        // 与本地页「全部 / 已启用 …」用同一口径：只数当前方案名下的 Mod，
+        // 否则切到空方案后侧边栏还显示总数，和右侧列表对不上。
         let mods_count = if is_silk {
             self.state.silk.installed.len()
         } else {
-            self.state.local_mods.len()
+            self.state.profile_local_mods().len()
         };
         let online_count = if is_silk {
             self.state.silk.mods.len()
         } else {
             self.state.online.mods.len()
         };
-        // 封面图片切换动画：与内容区共用 phase/seq 保持同步，但用独立 key，
-        // 让图片本身也随「淡出 → 换图 → 淡入」过渡（侧边栏不参与内容区整体淡入淡出）。
-        let cover_fade_phase = self.switch_phase;
-        let cover_fade_seq = self.switch_seq;
+
+        // 方案是「当前上下文」（新装 Mod 归到哪个方案），和当前游戏同级：
+        // 常驻在侧边栏底部，任何页面都能看到并一键打开管理弹窗；两款游戏共用。
+        let profile_entry = Some(self.profile_entry(cx));
 
         let mut nav = col().gap(px(3.)).px(px(8.));
         for page in Page::all() {
@@ -3948,42 +4589,15 @@ impl AppRoot {
                                     },
                                 ))
                                 // 封面 + 下方通长条，作为整体由外层大圆角矩形包裹。
-                                .child(
-                                    cover(
-                                        if game == Game::Silksong {
-                                            art::SILKSONG_APPID
-                                        } else {
-                                            art::HOLLOW_APPID
-                                        },
-                                        88.,
-                                        true,
-                                    )
-                                    .with_animation(
-                                        (
-                                            "cover-switch-fade",
-                                            (cover_fade_seq as usize) * 4
-                                                + match cover_fade_phase {
-                                                    SwitchPhase::Idle => 0usize,
-                                                    SwitchPhase::FadeOut => 1,
-                                                    SwitchPhase::FadeIn => 2,
-                                                },
-                                        ),
-                                        Animation::new(match cover_fade_phase {
-                                            SwitchPhase::Idle => GAME_SWITCH_FADE_IN,
-                                            SwitchPhase::FadeOut => GAME_SWITCH_FADE_OUT,
-                                            SwitchPhase::FadeIn => GAME_SWITCH_FADE_IN,
-                                        })
-                                        .with_easing(ease_in_out),
-                                        move |view, delta| {
-                                            let opacity = match cover_fade_phase {
-                                                SwitchPhase::Idle => 1.0,
-                                                SwitchPhase::FadeOut => 1.0 - delta,
-                                                SwitchPhase::FadeIn => delta,
-                                            };
-                                            view.opacity(opacity)
-                                        },
-                                    ),
-                                )
+                                .child(cover(
+                                    if game == Game::Silksong {
+                                        art::SILKSONG_APPID
+                                    } else {
+                                        art::HOLLOW_APPID
+                                    },
+                                    88.,
+                                    true,
+                                ))
                                 .child(
                                     row()
                                         .w_full()
@@ -4045,15 +4659,11 @@ impl AppRoot {
                             } else {
                                 None
                             };
-                            // 两款游戏共用同一个按钮构造函数：文案、图标、尺寸、位置完全一致。
+                            // 两款游戏共用同一个按钮构造函数：鲜艳渐变大按钮，文案/图标/尺寸完全一致。
                             let launch_button = |label: &'static str,
                                                  vanilla: bool,
-                                                 id: &'static str,
-                                                 kind: Btn| {
-                                btn_icon(label, "play", kind)
-                                    .h(px(42.))
-                                    .w_full()
-                                    .rounded(px(R_LG))
+                                                 id: &'static str| {
+                                btn_vivid(label, "play", vanilla)
                                     .id(id)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.launch_game(vanilla, cx);
@@ -4066,7 +4676,6 @@ impl AppRoot {
                                     "开始Mod版游戏",
                                     false,
                                     "btn-launch",
-                                    Btn::Primary,
                                 )
                                 .into_any_element()
                             };
@@ -4077,13 +4686,158 @@ impl AppRoot {
                                     "开始原版游戏",
                                     true,
                                     "btn-launch-vanilla",
-                                    Btn::Subtle,
                                 ))
                         })
                 ),
             )
             .child(nav)
             .child(div().flex_1())
+            .when_some(profile_entry, |bar, entry| bar.child(entry))
+    }
+
+    /// 左下角方案入口的展示数据：(方案名, Mod 数, 是否已应用)。
+    ///
+    /// 不再有常规加载模式：有方案时始终展示「已应用」的那一套方案；
+    /// 进入管理器前的极短空窗期也按默认方案名展示。
+    fn profile_entry_summary(state: &AppState) -> (String, usize, bool) {
+        if let Some(profile) = state.applied_hollow_profile() {
+            // 已应用方案就是当前联接指向，数它自己的独立目录。
+            let count = state.profile_mod_count(&profile.name);
+            return (profile.name.clone(), count, true);
+        }
+        let profile = state
+            .current_hollow_profile()
+            .or_else(|| state.hollow_profiles.first());
+        let name = profile
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| profiles::DEFAULT_PROFILE_NAME.to_string());
+        let count = state.profile_mod_count(&name);
+        (name, count, false)
+    }
+
+    /// 左下角方案入口的丝之歌展示数据：(方案名, 插件数, 是否已应用)。
+    fn silk_profile_entry_summary(state: &AppState) -> (String, usize, bool) {
+        if let Some(profile) = state.applied_silk_profile() {
+            let count = state.silk_profile_mod_count(&profile.name);
+            return (profile.name.clone(), count, true);
+        }
+        let profile = state
+            .current_silk_profile()
+            .or_else(|| state.silk_profiles.first());
+        let name = profile
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| profiles::DEFAULT_PROFILE_NAME.to_string());
+        let count = state.silk_profile_mod_count(&name);
+        (name, count, false)
+    }
+
+    /// 侧边栏底部的「模组预设方案」入口：整块可点，标题在按钮内，
+    /// 下方一行小字显示已应用的方案名，右侧圆点表示是否已应用。
+    fn profile_entry(&mut self, cx: &mut Context<Self>) -> Div {
+        let (name, _mods, is_applied) = if self.state.is_silksong() {
+            Self::silk_profile_entry_summary(&self.state)
+        } else {
+            Self::profile_entry_summary(&self.state)
+        };
+        let open = self.state.profile_modal_open;
+
+        col()
+            .p(px(10.))
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .id("btn-profile-entry")
+                    .group("profile-entry")
+                    .w_full()
+                    .h(px(58.))
+                    .px(px(12.))
+                    .gap(px(10.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(10.))
+                    .cursor_pointer()
+                    .when(open, |d| {
+                        d.bg(rgb(ACCENT_SOFT))
+                            .border_1()
+                            .border_color(rgb(BORDER_STRONG))
+                    })
+                    .when(!open, |d| {
+                        d.bg(linear_gradient(
+                            180.,
+                            linear_color_stop(rgb(PANEL_HOVER), 0.),
+                            linear_color_stop(rgb(PANEL), 1.),
+                        ))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .hover(|s| {
+                            s.bg(rgb(PANEL_HOVER))
+                                .border_color(rgb(ACCENT))
+                                .shadow(vec![BoxShadow {
+                                    color: gpui::rgba(0x00000047).into(),
+                                    offset: gpui::point(px(0.), px(4.)),
+                                    blur_radius: px(14.),
+                                    spread_radius: px(0.),
+                                }])
+                        })
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.close_dropdowns();
+                        this.profile_selected.clear();
+                        this.profile_hovered = None;
+                        this.state.profile_modal_open = true;
+                        this.profile_edit_error = None;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .size(px(40.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(10.))
+                            .bg(linear_gradient(
+                                140.,
+                                linear_color_stop(rgb(ACCENT_SOFT), 0.),
+                                linear_color_stop(rgb(VIOLET_SOFT), 1.),
+                            ))
+                            .border_1()
+                            .border_color(rgb(BORDER_STRONG))
+                            .group_hover("profile-entry", |s| s.border_color(rgb(ACCENT)))
+                            .child(icon("layers", 22., ACCENT_HOVER)),
+                    )
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child("模组预设方案"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(if is_applied { TEXT_FAINT } else { WARNING }))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(name),
+                            ),
+                    )
+                    .child(dot(if is_applied { SUCCESS } else { WARNING }))
+                    .child(
+                        icon("chevron", 14., TEXT_FAINT)
+                            .group_hover("profile-entry", |s| s.text_color(rgb(ACCENT_HOVER))),
+                    ),
+            )
     }
 
     /// API 安装进度条，直接占「开始Mod版游戏」按钮的位置。
@@ -4155,22 +4909,14 @@ impl AppRoot {
                             .child(format!("{pct}%")),
                     )
                     .child(
-                        icon_button(if paused { "play" } else { "pause" }, 0xFFFFFF)
-                            .size(px(26.))
-                            .rounded_full()
-                            .bg(rgba(0xFFFFFF1F))
-                            .hover(|s| s.bg(rgba(0xFFFFFF38)))
+                        api_round_button(if paused { "play" } else { "pause" })
                             .id("api-pause")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_api_pause(cx);
                             })),
                     )
                     .child(
-                        icon_button("close", 0xFFFFFF)
-                            .size(px(26.))
-                            .rounded_full()
-                            .bg(rgba(0xFFFFFF1F))
-                            .hover(|s| s.bg(rgba(0xFFFFFF38)))
+                        api_round_button("close")
                             .id("api-cancel")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.cancel_api(cx);
@@ -4248,7 +4994,7 @@ impl AppRoot {
                     .flex_shrink_0()
                     .gap(px(10.))
                     .child(
-                        btn_icon("使用教程", "book", Btn::Ghost)
+                        btn_icon("使用教程", "book", Btn::GhostPlain)
                     .id("btn-guide")
                     .on_click(cx.listener(|this, _, _, cx| {
                         let key = if this.state.is_silksong() {
@@ -4261,7 +5007,7 @@ impl AppRoot {
                     })),
             )
             .child(
-                btn_icon("检查更新", "refresh", Btn::Ghost)
+                btn_icon("检查更新", "refresh", Btn::GhostPlain)
                     .id("btn-update")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.check_update(cx);
@@ -4269,7 +5015,7 @@ impl AppRoot {
                     })),
             )
             .child(
-                btn_icon("关于", "shield", Btn::Ghost)
+                btn_icon("关于", "shield", Btn::GhostPlain)
                     .id("btn-about")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.about(cx);
@@ -4277,7 +5023,7 @@ impl AppRoot {
                     })),
             )
             .child(
-                btn_icon("赞赏支持", "coin", Btn::Ghost)
+                btn_icon("赞赏支持", "coin", Btn::GhostPlain)
                     .id("btn-reward")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.show_reward_image(cx);
@@ -4369,7 +5115,7 @@ impl AppRoot {
                 )
                 .child(div().flex_1())
                 .child(
-                    btn("退出登录", Btn::Danger)
+                    btn_icon("退出登录", "power", Btn::Danger)
                         .id("btn-login-logout")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.logout_quark(cx);
@@ -4480,9 +5226,9 @@ impl AppRoot {
                             .child(if self.state.qr_running {
                                 row()
                                     .gap(px(8.))
-                                    .child(btn_disabled("等待扫码…").flex_1().id("btn-login-qr"))
+                                    .child(btn_disabled_icon("等待扫码…", "clock").flex_1().id("btn-login-qr"))
                                     .child(
-                                        btn("取消", Btn::Ghost)
+                                        btn_icon("取消", "close", Btn::Ghost)
                                             .id("btn-login-qr-cancel")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.cancel_qr(cx);
@@ -4547,7 +5293,7 @@ impl AppRoot {
                             )
                             .child(div().flex_1())
                             .child(
-                                btn("取消", Btn::Ghost).id("btn-login-cancel").on_click(
+                                btn_icon("取消", "close", Btn::Ghost).id("btn-login-cancel").on_click(
                                     cx.listener(|this, _, _, cx| {
                                         this.close_login(cx);
                                     }),
@@ -4984,21 +5730,32 @@ impl AppRoot {
             editor_body = editor_body.child(field.clone());
         }
 
-        // 下方：图片集中展示，每张右上角 X 删除
-        let mut image_grid = div().w_full().flex().flex_wrap().items_start().gap(px(8.));
+        // 下方：图片单行横向排列，每张右上角红色圆形 X 删除。
+        let mut image_grid = div()
+            .w_full()
+            .h(px(106.))
+            .flex()
+            .flex_row()
+            .flex_nowrap()
+            .items_center()
+            .gap(px(8.))
+            .px(px(2.))
+            .pb(px(8.))
+            .id("note-image-grid")
+            .track_scroll(&self.note_image_scroll)
+            .overflow_x_scroll();
         for (index, url) in self.note_image_urls.clone().into_iter().enumerate() {
             let Some(image) = self.note_image_asset(&url) else {
                 continue;
             };
-            let (display_width, display_height) =
-                self.note_image_display_size(&url, 180., 140.);
             let open_url = url.clone();
             image_grid = image_grid.child(
                 div()
                     .relative()
-                    .w(px(display_width))
-                    .h(px(display_height))
-                    .rounded(px(R_SM))
+                    .flex_shrink_0()
+                    .w(px(130.))
+                    .h(px(90.))
+                    .rounded(px(5.))
                     .overflow_hidden()
                     .border_1()
                     .border_color(rgb(BORDER))
@@ -5024,10 +5781,11 @@ impl AppRoot {
                             .items_center()
                             .justify_center()
                             .rounded_full()
-                            .bg(rgba(0x000000CC))
-                            .text_color(rgb(0xFFFFFF))
+                            .bg(rgb(DANGER))
+                            .border_1()
+                            .border_color(rgba(0xFFFFFF38))
                             .cursor(CursorStyle::PointingHand)
-                            .child("×")
+                            .child(icon("close", 11., 0xFFFFFF))
                             .id(("note-remove-image", index))
                             .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -5056,7 +5814,7 @@ impl AppRoot {
             .child(
                 col()
                     .w(px(680.))
-                    .h(px(560.))
+                    .h(px(440.))
                     .gap(px(12.))
                     .p(px(20.))
                     .rounded(px(R_XL))
@@ -5076,14 +5834,14 @@ impl AppRoot {
                                     })),
                             )
                             .child(
-                                btn("取消", Btn::Subtle)
+                                btn_icon("取消", "close", Btn::Subtle)
                                     .id("note-cancel")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.cancel_note_editor(cx);
                                     })),
                             )
                             .child(
-                                btn("保存", Btn::Primary)
+                                btn_icon("保存", "save", Btn::Primary)
                                     .id("note-save")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.save_note_editor(cx);
@@ -5142,7 +5900,7 @@ impl AppRoot {
                             )),
                     )
                     .child(
-                        btn("关闭", Btn::Subtle)
+                        btn_icon("关闭", "close", Btn::Subtle)
                             .id("note-image-viewer-close")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.close_note_image_viewer(cx);
@@ -5272,7 +6030,7 @@ impl AppRoot {
                             .child(div().flex_1())
                             .child(if translatable {
                                 if translating {
-                                    btn_disabled("翻译中…")
+                                    btn_disabled_icon("翻译中…", "sparkle")
                                         .id("doc-translate")
                                         .into_any_element()
                                 } else {
@@ -5291,7 +6049,7 @@ impl AppRoot {
                                 div().into_any_element()
                             })
                             .child(
-                                btn("关闭", Btn::Subtle)
+                                btn_icon("关闭", "close", Btn::Subtle)
                                     .id("doc-close")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.state.doc = None;
@@ -5315,146 +6073,7 @@ impl AppRoot {
     /// 下拉菜单作为最后绘制的浮层，避免被详情卡 / 虚拟列表盖住。
     fn dropdown_overlay(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let origin = self.state.dropdown_origin.clone()?;
-        let mut menu = if self.state.profile_menu_open {
-            // 方案下拉：锚定在选择器正下方，位置固定；每行「编辑 / 应用 / 删除」。
-            let profiles = self.state.hollow_profiles.clone();
-            let current = self.state.hollow_current_profile.clone();
-            let applied = self.state.hollow_applied_profile.clone();
-            let mut content = div()
-                .id("profile-menu-content")
-                .min_h(px(0.))
-                .flex_1()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .overflow_y_scroll()
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
-            for (index, profile) in profiles.iter().enumerate() {
-                let is_current = profile.name == current;
-                let is_applied = profile.name == applied;
-                let select_name = profile.name.clone();
-                let edit_name = profile.name.clone();
-                let apply_name = profile.name.clone();
-                let delete_name = profile.name.clone();
-                content = content.child(
-                    div()
-                        .id(("profile-menu-row", index))
-                        .w_full()
-                        .px(px(10.))
-                        .py(px(6.))
-                        .rounded(px(R_SM))
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .cursor_pointer()
-                        .when(is_current, |d| d.bg(rgb(ACCENT_SOFT)))
-                        .when(!is_current, |d| d.hover(|s| s.bg(rgb(PANEL_HOVER))))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_hollow_profile(&select_name, cx);
-                            this.state.close_dropdowns();
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .w(px(20.))
-                                .h(px(20.))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_full()
-                                .when(is_applied, |d| {
-                                    d.bg(rgb(ACCENT)).child(icon("check", 12., 0xFFFFFF))
-                                }),
-                        )
-                        .child(
-                            col()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .child(
-                                    div()
-                                        .text_size(px(FS_BASE))
-                                        .text_color(rgb(if is_current {
-                                            ACCENT_HOVER
-                                        } else {
-                                            TEXT
-                                        }))
-                                        .child(profile.name.clone()),
-                                )
-                                .when(!profile.description.trim().is_empty(), |d| {
-                                    d.child(
-                                        div()
-                                            .text_size(px(FS_SM))
-                                            .text_color(rgb(TEXT_FAINT))
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .child(profile.description.clone()),
-                                    )
-                                }),
-                        )
-                        .child(
-                            btn_icon("编辑", "edit", Btn::Subtle)
-                                .id(("profile-menu-edit", index))
-                                .h(px(28.))
-                                .px(px(10.))
-                                .flex_shrink_0()
-                                .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.state.close_dropdowns();
-                                    this.begin_profile_edit(&edit_name, cx);
-                                    let handle =
-                                        this.profile_name_field.read(cx).focus_handle().clone();
-                                    window.focus(&handle);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            btn_icon("应用", "play", Btn::Primary)
-                                .id(("profile-menu-apply", index))
-                                .h(px(28.))
-                                .px(px(10.))
-                                .flex_shrink_0()
-                                .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.state.close_dropdowns();
-                                    this.apply_hollow_profile(&apply_name, cx);
-                                })),
-                        )
-                        .child(
-                            btn_icon("删除", "trash", Btn::Danger)
-                                .id(("profile-menu-delete", index))
-                                .h(px(28.))
-                                .px(px(10.))
-                                .flex_shrink_0()
-                                .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.state.close_dropdowns();
-                                    this.state.dialog = Some(Dialog {
-                                        id: this.state.next_dialog_id(),
-                                        title: "删除方案".to_string(),
-                                        body: format!(
-                                            "确定删除方案「{delete_name}」吗？\n\n\
-                                             只删除这条方案记录，已安装的 Mod 不会被删除，\
-                                             它们会归到当前方案。"
-                                        ),
-                                        danger: true,
-                                        confirm_label: Some("删除".to_string()),
-                                        action: DialogAction::DeleteProfile(delete_name.clone()),
-                                        choices: Vec::new(),
-                                    });
-                                    cx.notify();
-                                })),
-                        ),
-                );
-            }
-            dropdown_panel()
-                .id("profile-menu")
-                .w(px(480.))
-                .max_h(px(420.))
-                .overflow_hidden()
-                .child(content)
-        } else if self.state.local_sort_open {
+        let mut menu = if self.state.local_sort_open {
             let mut menu = dropdown_panel()
                 .id("local-sort-menu")
                 .overflow_y_scroll();
@@ -5503,8 +6122,8 @@ impl AppRoot {
             let excluded = self.state.online_excluded_tags.clone();
             let mut menu = dropdown_panel()
                 .id("online-filter-menu")
-                .min_w(px(252.))
-                .max_h(px(385.))
+                .min_w(px(308.))
+                .max_h(px(460.))
                 .overflow_hidden();
             let mut content = div()
                 .id("online-filter-content")
@@ -5524,15 +6143,15 @@ impl AppRoot {
                 content = content.child(
                     div()
                         .w_full()
-                        .min_h(px(26.))
+                        .min_h(px(36.))
                         .px(px(10.))
-                        .py(px(4.))
-                        .rounded(px(R_SM))
+                        .py(px(6.))
+                        .rounded(px(R_MD))
                         .cursor_pointer()
                         .flex()
                         .items_center()
-                        .gap(px(8.))
-                        .text_size(px(FS_SM))
+                        .gap(px(10.))
+                        .text_size(px(FS_BASE))
                         .text_color(rgb(if excluded_now {
                             DANGER
                         } else if checked {
@@ -5551,14 +6170,14 @@ impl AppRoot {
                         .child(div().min_w(px(0.)).flex_1().child(tag.clone()))
                         .child(
                             div()
-                                .w(px(16.))
-                                .h(px(16.))
+                                .w(px(24.))
+                                .h(px(24.))
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .rounded(px(R_SM))
-                                .text_size(px(13.))
+                                .rounded(px(R_MD))
+                                .text_size(px(17.))
                                 .text_color(rgb(DANGER))
                                 .when(excluded_now, |d| d.bg(rgb(DANGER_SOFT)))
                                 .opacity(if excluded_now { 1.0 } else { 0.0 })
@@ -5593,15 +6212,17 @@ impl AppRoot {
                 .child(
                     div()
                         .w_full()
-                        .h(px(26.))
-                        .px(px(10.))
-                        .rounded(px(R_SM))
+                        .h(px(34.))
+                        .px(px(12.))
+                        .gap(px(6.))
+                        .rounded(px(R_MD))
                         .cursor_pointer()
                         .flex()
                         .items_center()
-                        .text_size(px(FS_SM))
+                        .text_size(px(12.5))
                         .text_color(rgb(TEXT_MUTED))
                         .hover(|s| s.bg(rgb(PANEL_HOVER)).text_color(rgb(TEXT)))
+                        .child(icon("trash", 14., TEXT_FAINT))
                         .id("online-filter-clear")
                         .on_click(cx.listener(|this, _, _, cx| this.clear_online_filters(cx)))
                         .child("清除全部筛选"),
@@ -5662,8 +6283,8 @@ impl AppRoot {
             let nsfw = self.state.silk.nsfw;
             let mut menu = dropdown_panel()
                 .id("silk-filter-menu")
-                .min_w(px(252.))
-                .max_h(px(385.))
+                .min_w(px(308.))
+                .max_h(px(460.))
                 .overflow_hidden();
             // 三组内容共享同一个滚动容器，鼠标停在任何一组上都能滚动整张菜单。
             let mut content = div()
@@ -5696,8 +6317,9 @@ impl AppRoot {
                     .when(!all_active, |d| d.hover(|s| s.bg(rgb(PANEL_HOVER))))
                     .child(
                         div()
-                            .w(px(14.))
+                            .w(px(16.))
                             .flex_shrink_0()
+                            .text_size(px(14.))
                             .text_color(rgb(if all_active { SUCCESS } else { TEXT_FAINT }))
                             .child("●"),
                     )
@@ -5713,22 +6335,23 @@ impl AppRoot {
                 content = content.child(
                     div()
                         .w_full()
-                        .min_h(px(26.))
+                        .min_h(px(36.))
                         .px(px(10.))
-                        .py(px(4.))
-                        .rounded(px(R_SM))
+                        .py(px(6.))
+                        .rounded(px(R_MD))
                         .cursor_pointer()
                         .flex()
                         .items_center()
-                        .gap(px(8.))
-                        .text_size(px(FS_SM))
+                        .gap(px(10.))
+                        .text_size(px(FS_BASE))
                         .text_color(rgb(if active { SUCCESS } else { TEXT_MUTED }))
                         .when(active, |d| d.bg(rgb(SUCCESS_SOFT)))
                         .when(!active, |d| d.hover(|s| s.bg(rgb(PANEL_HOVER))))
                         .child(
                             div()
-                                .w(px(14.))
+                                .w(px(16.))
                                 .flex_shrink_0()
+                                .text_size(px(14.))
                                 .text_color(rgb(if active { SUCCESS } else { TEXT_FAINT }))
                                 .child("●"),
                         )
@@ -5753,15 +6376,15 @@ impl AppRoot {
                 content = content.child(
                     div()
                         .w_full()
-                        .min_h(px(26.))
+                        .min_h(px(36.))
                         .px(px(10.))
-                        .py(px(4.))
-                        .rounded(px(R_SM))
+                        .py(px(6.))
+                        .rounded(px(R_MD))
                         .cursor_pointer()
                         .flex()
                         .items_center()
-                        .gap(px(8.))
-                        .text_size(px(FS_SM))
+                        .gap(px(10.))
+                        .text_size(px(FS_BASE))
                         .text_color(rgb(match mark {
                             SilkCategoryMark::Excluded => DANGER,
                             SilkCategoryMark::Included => TEXT,
@@ -5783,14 +6406,14 @@ impl AppRoot {
                         )
                         .child(
                             div()
-                                .w(px(16.))
-                                .h(px(16.))
+                                .w(px(24.))
+                                .h(px(24.))
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .rounded(px(R_SM))
-                                .text_size(px(13.))
+                                .rounded(px(R_MD))
+                                .text_size(px(17.))
                                 .text_color(rgb(DANGER))
                                 .when(excluded_now, |d| d.bg(rgb(DANGER_SOFT)))
                                 .opacity(if excluded_now { 1.0 } else { 0.0 })
@@ -5852,15 +6475,17 @@ impl AppRoot {
                 .child(
                     div()
                         .w_full()
-                        .h(px(26.))
-                        .px(px(10.))
-                        .rounded(px(R_SM))
+                        .h(px(34.))
+                        .px(px(12.))
+                        .gap(px(6.))
+                        .rounded(px(R_MD))
                         .cursor_pointer()
                         .flex()
                         .items_center()
-                        .text_size(px(FS_SM))
+                        .text_size(px(12.5))
                         .text_color(rgb(TEXT_MUTED))
                         .hover(|s| s.bg(rgb(PANEL_HOVER)).text_color(rgb(TEXT)))
+                        .child(icon("trash", 14., TEXT_FAINT))
                         .id("silk-filter-clear")
                         .on_click(cx.listener(|this, _, _, cx| this.clear_silk_filters(cx)))
                         .child("清除全部筛选"),
@@ -5933,8 +6558,596 @@ impl AppRoot {
         )
     }
 
-    fn dialog_overlay(&mut self, cx: &mut Context<Self>) -> Div {
-        let Some(dialog) = self.state.dialog.as_ref() else {
+    /// 方案管理弹窗：卡片网格三列单选高亮，编辑 / 删除 / 应用按钮直接显示在选中的卡片上。
+    fn profile_overlay(&mut self, cx: &mut Context<Self>) -> Div {
+        let is_silk = self.state.is_silksong();
+        let profiles = if is_silk {
+            self.state.silk_profiles.clone()
+        } else {
+            self.state.hollow_profiles.clone()
+        };
+        let applied = if is_silk {
+            self.state.silk_applied_profile.trim().to_string()
+        } else {
+            self.state.hollow_applied_profile.trim().to_string()
+        };
+        let scroll = self.profile_scroll.clone();
+        let drag = self.profile_scrollbar_drag.clone();
+        // 选中集合只保留还存在的方案（单选，最多一张）。
+        let selected: Vec<String> = self
+            .profile_selected
+            .iter()
+            .filter(|name| profiles.iter().any(|p| &p.name == *name))
+            .cloned()
+            .collect();
+        // 悬停展开只针对当前还在列表里的方案。
+        let hovered_name: Option<String> = self
+            .profile_hovered
+            .clone()
+            .filter(|name| profiles.iter().any(|p| &p.name == name));
+        let hovered_index = hovered_name
+            .as_ref()
+            .and_then(|name| profiles.iter().position(|p| &p.name == name));
+
+        // 三列网格按行排列：卡片固定 288×134，选中只改变卡内内容不改变行高，
+        // 后续行和其他卡片的位置保持不动；悬停展开的那张绝对定位放在最后绘制，
+        // 盖在其他卡片上方而不挤压布局。
+        let mut cards = Vec::with_capacity(profiles.len());
+        let can_delete = profiles.len() > 1;
+        for (index, profile) in profiles.into_iter().enumerate() {
+            let is_selected = selected.contains(&profile.name);
+            cards.push(
+                self.profile_card(profile, index, is_selected, &applied, can_delete, cx)
+                    .into_any_element(),
+            );
+        }
+        let card_count = cards.len();
+        let slot_count = card_count + 1; // 末尾一张「新建方案」虚位卡
+        let row_count = slot_count.div_ceil(PROFILE_CARD_COLS);
+        let row_tops: Vec<f32> = (0..row_count)
+            .map(|row| row as f32 * (PROFILE_CARD_HEIGHT + PROFILE_CARD_GAP))
+            .collect();
+
+        let new_card = self.profile_new_card(cx).into_any_element();
+        let mut cards_iter = cards.into_iter();
+        let mut new_card = Some(new_card);
+        let mut hovered_card: Option<AnyElement> = None;
+        let mut grid = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .gap(px(PROFILE_CARD_GAP))
+            .w_full();
+        for row_ix in 0..row_count {
+            let mut row_div = div()
+                .relative()
+                .w_full()
+                .flex()
+                .gap(px(PROFILE_CARD_GAP))
+                .items_start();
+            for col in 0..PROFILE_CARD_COLS {
+                let index = row_ix * PROFILE_CARD_COLS + col;
+                if index >= slot_count {
+                    break;
+                }
+                let element = if index == card_count {
+                    new_card
+                        .take()
+                        .unwrap_or_else(|| div().into_any_element())
+                } else {
+                    cards_iter
+                        .next()
+                        .unwrap_or_else(|| div().into_any_element())
+                };
+                row_div = row_div.child(
+                    div()
+                        .w(px(PROFILE_CARD_WIDTH))
+                        .h(px(PROFILE_CARD_HEIGHT))
+                        .flex_shrink_0(),
+                );
+                if Some(index) == hovered_index {
+                    hovered_card = Some(element);
+                } else {
+                    row_div = row_div.child(
+                        div()
+                            .absolute()
+                            .top(px(0.))
+                            .left(px(col as f32 * (PROFILE_CARD_WIDTH + PROFILE_CARD_GAP)))
+                            .child(element),
+                    );
+                }
+            }
+            grid = grid.child(row_div);
+        }
+        if let Some(card) = hovered_card {
+            let index = hovered_index.unwrap_or(0);
+            let row = index / PROFILE_CARD_COLS;
+            let col = index % PROFILE_CARD_COLS;
+            grid = grid.child(
+                div()
+                    .absolute()
+                    .top(px(row_tops.get(row).copied().unwrap_or(0.)))
+                    .left(px(col as f32 * (PROFILE_CARD_WIDTH + PROFILE_CARD_GAP)))
+                    .child(card),
+            );
+        }
+
+        // 自定义滚动条浮在右缘 10px 上（不占布局），内容必须自己留出 16px 的槽。
+        grid = grid.pr(px(SCROLL_GUTTER));
+
+        div()
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x000000AA))
+            .on_any_mouse_down(cx.listener(|this, _, _, cx| {
+                this.close_profile_modal(cx);
+            }))
+            .child(
+                col()
+                    .w(px(960.))
+                    .h(px(640.))
+                    .gap(px(12.))
+                    .p(px(18.))
+                    .rounded(px(R_XL))
+                    // 面板用页面底色，卡片用 card() 的 PANEL，和设置页「背景 + 卡片」的关系一致。
+                    .bg(rgb(BG))
+                    .border_1()
+                    .border_color(rgb(BORDER_STRONG))
+                    .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        row()
+                            .gap(px(9.))
+                            .child(icon("layers", 18., ACCENT))
+                            .child(
+                                div()
+                                    .text_size(px(FS_LG))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(TEXT))
+                                    .child("模组预设方案"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(FS_XS))
+                                    .text_color(rgb(TEXT_FAINT))
+                                    .child("点卡片选中 · 再点一次取消"),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                icon_button("close", TEXT_MUTED)
+                                    .id("btn-profile-close")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_profile_modal(cx);
+                                    })),
+                            ),
+                    )
+                    .child(divider())
+                    .child(
+                        row()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .id("profile-scroll")
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .h_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&scroll)
+                                    .child(grid),
+                            )
+                            .child(Scrollbar::new(scroll, drag)),
+                    ),
+            )
+    }
+
+    /// 一张方案卡上的 Mod 总数：直接数该方案自己的独立目录。
+    fn profile_mod_total(&self, profile_name: &str) -> usize {
+        if self.state.is_silksong() {
+            self.state.silk_profile_mod_count(profile_name)
+        } else {
+            self.state.profile_mod_count(profile_name)
+        }
+    }
+
+    /// 统计行：照参考网页 `.mods` 样式（12px 灰字 + 加粗亮色数字）。
+    fn profile_stat_row(mods_total: usize) -> Div {
+        let number = |value: String| {
+            div()
+                .text_size(px(12.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(PROFILE_CARD_TEXT))
+                .child(value)
+        };
+        let label = |text: &'static str| {
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(PROFILE_CARD_MUTED))
+                .child(text)
+        };
+        let emoji = |text: &'static str| div().text_size(px(13.)).child(text);
+        row()
+            .mt(px(4.))
+            .h(px(18.))
+            .flex_shrink_0()
+            .gap(px(5.))
+            .child(emoji("📦"))
+            .child(number(mods_total.to_string()))
+            .child(label("个 mod"))
+    }
+
+    /// 一张方案卡：紧凑三列布局（288×134），照参考网页 `.base` 样式
+    /// （#171a21 底、#2a2f3a 细边、16px 圆角、16px 内边距；丝之歌主题映射为
+    /// #211216 / #341b21 等莓果红棕令牌），标题放大到 18px。
+    /// 使用中 = 右上角渐变「使用中」斜带（按主题切换配色）；选中 = 基础 1px 描边转为主色，
+    /// 同时卡片底部显示与通用对话框同款的 编辑 / 删除 / 应用 按钮。
+    fn profile_card(
+        &mut self,
+        profile: profiles::Profile,
+        index: usize,
+        selected: bool,
+        applied: &str,
+        can_delete: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_applied = !applied.is_empty() && profile.name == applied;
+        let already_applied = is_applied;
+        let name = profile.name.clone();
+        let desc = profile.description.trim().to_string();
+        let mods_total = self.profile_mod_total(&profile.name);
+        let select_name = name.clone();
+        let hover_name = name.clone();
+        let edit_name = name.clone();
+        let apply_name = name.clone();
+        let delete_names = vec![name.clone()];
+        let expanded = self.profile_hovered.as_deref() == Some(profile.name.as_str());
+        // 卡片高度固定：选中只把说明/统计区换成操作按钮，不改变卡片与网格尺寸。
+        let card_height = PROFILE_CARD_HEIGHT;
+
+        // 选中卡片底部：上面两个按钮（编辑 / 删除），下面一个通栏按钮（应用）。
+        // 统一 34 高、圆角 9、12.5px / 500，颜色按资料卡操作区规范。
+        let bottom: AnyElement = if selected {
+            let edit_btn = btn_profile_action("编辑", "edit", Btn::Subtle)
+                .id("btn-profile-edit")
+                .flex_1()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.begin_profile_edit(&edit_name, cx);
+                    let handle = this.profile_name_field.read(cx).focus_handle().clone();
+                    window.focus(&handle);
+                }));
+            // 只剩一个方案时禁用删除：至少保留一套方案，不再回到普通模式。
+            let delete_btn: AnyElement = if can_delete {
+                btn_profile_action("删除", "trash", Btn::Danger)
+                    .id("btn-profile-delete")
+                    .flex_1()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.confirm_delete_profiles(delete_names.clone(), cx);
+                    }))
+                    .into_any_element()
+            } else {
+                btn_profile_disabled("删除", "trash")
+                    .id("btn-profile-delete")
+                    .flex_1()
+                    .cursor(CursorStyle::Arrow)
+                    .into_any_element()
+            };
+            let apply_btn: AnyElement = if already_applied {
+                btn_profile_disabled("已应用", "check")
+                    .id("btn-profile-apply")
+                    .w_full()
+                    .cursor(CursorStyle::Arrow)
+                    .into_any_element()
+            } else {
+                btn_profile_action("应用", "play", Btn::Primary)
+                    .id("btn-profile-apply")
+                    .w_full()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.apply_hollow_profile(&apply_name, cx);
+                    }))
+                    .into_any_element()
+            };
+            col()
+                // 未悬停展开时紧接标题占满剩余高度（100 = 28 + 32 + 8 + 32）；
+                // 悬停展开显示说明时才补 12px 间距。
+                .when(expanded, |d| d.mt(px(12.)))
+                .w_full()
+                .gap(px(8.))
+                .flex_shrink_0()
+                .child(row().w_full().gap(px(8.)).child(edit_btn).child(delete_btn))
+                .child(apply_btn)
+                .into_any_element()
+        } else {
+            Self::profile_stat_row(mods_total).into_any_element()
+        };
+
+        div()
+            .id(("profile-card", index))
+            .relative()
+            .flex()
+            .flex_col()
+            .w(px(PROFILE_CARD_WIDTH))
+            // 固定 134 高：选中时按钮替换说明区，不撑高本行；悬停展开可自然撑高（盖在上层不挤压布局）。
+            .when(expanded, |d| d.min_h(px(card_height)))
+            .when(!expanded, |d| d.h(px(card_height)))
+            .p(px(16.))
+            .rounded(px(16.))
+            .overflow_hidden()
+            .cursor_pointer()
+            .bg(rgb(PROFILE_CARD_BG))
+            .border_1()
+            // 选中 = 基础 1px 描边转为主色，不再加粗。
+            .border_color(rgb(if selected { ACCENT } else { PROFILE_CARD_BORDER }))
+            .when(!selected, |d| {
+                d.hover(|s| s.border_color(rgb(PROFILE_CARD_BORDER_HOVER)))
+            })
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered {
+                    if this.profile_hovered.as_deref() != Some(hover_name.as_str()) {
+                        this.profile_hovered = Some(hover_name.clone());
+                        cx.notify();
+                    }
+                } else if this.profile_hovered.as_deref() == Some(hover_name.as_str()) {
+                    this.profile_hovered = None;
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_profile_selection(&select_name, cx);
+            }))
+            .child(
+                row()
+                    .h(px(28.))
+                    .flex_shrink_0()
+                    .when(is_applied, |d| d.pr(px(76.)))
+                    .child(
+                        div()
+                            .id(("profile-name", index))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(18.))
+                            .line_height(px(28.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(PROFILE_CARD_TEXT))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(name),
+                    ),
+            )
+            .when(!selected || expanded, |d| {
+                d.child(
+                    div()
+                        .id(("profile-desc", index))
+                        .mt(px(4.))
+                        .w_full()
+                        .flex_shrink_0()
+                        // 说明行距放宽到 22px，两行文字更松快。
+                        .line_height(px(22.))
+                        .overflow_hidden()
+                        .text_size(px(13.))
+                        .text_color(rgb(if desc.is_empty() { TEXT_FAINT } else { PROFILE_CARD_MUTED }))
+                        // 固定高度下最多两行，超出用省略号；悬停展开后取消限行显示全文。
+                        .when(expanded, |d| d.min_h(px(44.)))
+                        .when(!expanded, |d| d.h(px(44.)).line_clamp(2).text_ellipsis())
+                        .child(if desc.is_empty() {
+                            "未填写说明".to_string()
+                        } else {
+                            desc
+                        }),
+                )
+            })
+            .child(bottom)
+            .when(is_applied, |d| {
+                d.child(
+                    img(if current_theme_is_silk() {
+                        "art/profile-ribbon-ss.png"
+                    } else {
+                        "art/profile-ribbon.png"
+                    })
+                    .absolute()
+                    .top(px(0.))
+                    .right(px(0.))
+                    .w(px(180.))
+                    .h(px(80.)),
+                )
+            })
+    }
+
+    /// 模组预设方案的编辑弹窗：点选中卡片上的「编辑」按钮后弹出，输入名称与说明。
+    /// 新建也复用这个弹窗（editor.is_new() 时标题改为「新建」）。
+    fn profile_edit_modal(&mut self, cx: &mut Context<Self>) -> Div {
+        let is_new = self
+            .profile_editor
+            .as_ref()
+            .map(|e| e.is_new())
+            .unwrap_or(false);
+        let heading = if is_new { "新建模组预设方案" } else { "编辑模组预设方案" };
+        let error = self.profile_edit_error.clone();
+        let name_field = self.profile_name_field.clone();
+        let desc_field = self.profile_desc_field.clone();
+        let desc_chars = desc_field.read(cx).content().chars().count();
+        let remaining = PROFILE_DESC_MAX_CHARS.saturating_sub(desc_chars);
+        let over_limit = desc_chars > PROFILE_DESC_MAX_CHARS;
+
+        div()
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x000000AA))
+            // 点遮罩取消编辑，回到卡片网格。
+            .on_any_mouse_down(cx.listener(|this, _, _, cx| {
+                this.cancel_profile_edit(cx);
+            }))
+            .child(
+                col()
+                    .w(px(440.))
+                    .gap(px(14.))
+                    .p(px(20.))
+                    .rounded(px(R_XL))
+                    .bg(rgb(BG))
+                    .border_1()
+                    .border_color(rgb(BORDER_STRONG))
+                    // 点弹窗内部不冒泡到遮罩，避免误关。
+                    .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        row()
+                            .gap(px(9.))
+                            .child(icon("layers", 18., ACCENT))
+                            .child(
+                                div()
+                                    .text_size(px(FS_LG))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(TEXT))
+                                    .child(heading),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                icon_button("close", TEXT_MUTED)
+                                    .id("btn-profile-edit-close")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_profile_edit(cx);
+                                    })),
+                            ),
+                    )
+                    .child(divider())
+                    .child(
+                        col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(FS_SM))
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child("名称"),
+                            )
+                            .child(div().flex().items_center().child(name_field)),
+                    )
+                    .child(
+                        col()
+                            .w_full()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(FS_SM))
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child(format!(
+                                        "说明（可选，{PROFILE_DESC_MAX_CHARS} 字以内）"
+                                    )),
+                            )
+                            // 多行大输入框：折行显示全部说明，不再只给单行输入。
+                            .child(div().w_full().h(px(200.)).child(desc_field))
+                            .child(
+                                row().w_full().justify_end().child(
+                                    div()
+                                        .text_size(px(FS_XS))
+                                        .text_color(rgb(if over_limit {
+                                            DANGER
+                                        } else {
+                                            TEXT_FAINT
+                                        }))
+                                        .child(format!("还能输入 {remaining} 字")),
+                                ),
+                            ),
+                    )
+                    .when_some(error, |modal, err| {
+                        modal.child(
+                            div()
+                                .text_size(px(FS_SM))
+                                .text_color(rgb(DANGER))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(err),
+                        )
+                    })
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .justify_end()
+                            .child(
+                                btn_icon("取消", "close", Btn::Subtle)
+                                    .id("btn-profile-cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_profile_edit(cx);
+                                    })),
+                            )
+                            .child(
+                                btn_icon("保存", "save", Btn::Primary)
+                                    .id("btn-profile-commit")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.commit_profile_edit(cx);
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    /// 网格里的「新建方案」虚位卡，点它等同于新建方案。
+    fn profile_new_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        card()
+            .id("profile-new-card")
+            .relative()
+            .w(px(288.))
+            .h(px(134.))
+            .rounded(px(16.))
+            .items_center()
+            .justify_center()
+            .gap(px(6.))
+            .cursor_pointer()
+            .hover(|s| s.border_color(rgb(BORDER_STRONG)))
+            .child(
+                div()
+                    .size(px(34.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(R_MD))
+                    .bg(rgb(ACCENT_SOFT))
+                    .border_1()
+                    .border_color(rgb(BORDER_STRONG))
+                    .child(icon("plus", 18., ACCENT)),
+            )
+            .child(
+                div()
+                    .text_size(px(FS_LG))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(TEXT))
+                    .child("新建模组预设方案"),
+            )
+            .child(
+                div()
+                    .text_size(px(FS_SM))
+                    .text_color(rgb(TEXT_MUTED))
+                    .child("新建后新装的 Mod 会归到它"),
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.begin_profile_new(cx);
+                let handle = this.profile_name_field.read(cx).focus_handle().clone();
+                window.focus(&handle);
+            }))
+    }
+
+    fn close_profile_modal(&mut self, cx: &mut Context<Self>) {
+        self.state.profile_modal_open = false;
+        self.profile_editor = None;
+        self.profile_edit_error = None;
+        self.profile_selected.clear();
+        self.profile_hovered = None;
+        cx.notify();
+    }
+
+    fn dialog_overlay(&mut self, cx: &mut Context<Self>) -> Div {        let Some(dialog) = self.state.dialog.as_ref() else {
             return div();
         };
         let title = dialog.title.clone();
@@ -5945,6 +7158,8 @@ impl AppRoot {
         let choices = dialog.choices.clone();
         let has_choices = !choices.is_empty();
         let loading = matches!(&dialog.action, DialogAction::CheckUpdate);
+        // 「发现新版本」通知框不设底部取消按钮，改为标题行右上角红色圆形 X。
+        let close_in_title = title == "发现新版本";
         // 更新弹窗的下载二维码与夸克登录无关：QUARK_LOGIN_UI_ENABLED 只隐藏登录入口，
         // 不能连带把「检查更新 / 发现新版本」的下载二维码一起藏掉。
         let qr_url = match &dialog.action {
@@ -5955,7 +7170,7 @@ impl AppRoot {
         let mut choice_list = col().gap(px(6.));
         for (index, (label, action)) in choices.into_iter().enumerate() {
             choice_list = choice_list.child(
-                btn(label, Btn::Subtle)
+                btn_icon(label, "chevron", Btn::Subtle)
                     .w_full()
                     .id(("dlg-choice", index))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -5969,11 +7184,16 @@ impl AppRoot {
 
         let mut buttons = row().gap(px(8.)).justify_end();
         buttons = buttons.child(
-            btn(
+            btn_icon(
                 if loading || has_confirm || has_choices {
                     "取消"
                 } else {
                     "知道了"
+                },
+                if loading || has_confirm || has_choices {
+                    "close"
+                } else {
+                    "check"
                 },
                 Btn::Subtle,
             )
@@ -5985,7 +7205,11 @@ impl AppRoot {
         );
         if let Some(label) = confirm_label {
             buttons = buttons.child(
-                btn(label, if danger { Btn::Danger } else { Btn::Primary })
+                btn_icon(
+                    label,
+                    if danger { "alert" } else { "check" },
+                    if danger { Btn::Danger } else { Btn::Primary },
+                )
                     .id("dlg-ok")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.apply_dialog(cx);
@@ -6016,7 +7240,17 @@ impl AppRoot {
                         row()
                             .gap(px(8.))
                             .child(title_row(&title, danger))
-                            .child(div().flex_1()),
+                            .child(div().flex_1())
+                            .when(close_in_title, |d| {
+                                d.child(
+                                    dialog_close_btn()
+                                        .id("dlg-close")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.state.dialog = None;
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -6039,7 +7273,7 @@ impl AppRoot {
                                 ),
                         )
                     })
-                    .child(buttons),
+                    .when(!close_in_title, |d| d.child(buttons)),
             )
     }
 }
@@ -6615,18 +7849,19 @@ fn silk_filter_group(label: impl Into<gpui::SharedString>) -> Div {
     row()
         .w_full()
         .px(px(10.))
-        .pt(px(6.))
-        .pb(px(2.))
+        .pt(px(10.))
+        .pb(px(4.))
         .gap(px(6.))
-        .text_size(px(FS_SM))
+        .text_size(px(FS_XS))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(TEXT))
+        .text_color(rgb(TEXT_FAINT))
         .child(label.into())
         .child(div().flex_1())
         .child(
             div()
                 .text_size(px(FS_XS))
-                .text_color(rgb(TEXT_MUTED))
+                .font_weight(FontWeight::NORMAL)
+                .text_color(rgb(TEXT_FAINT))
                 .child("▾"),
         )
 }
@@ -6815,6 +8050,13 @@ impl Render for AppRoot {
         if self.note_image_viewer.is_some() {
             root = root.child(self.note_image_viewer_overlay(cx));
         }
+        if self.state.profile_modal_open {
+            root = root.child(self.profile_overlay(cx));
+            // 编辑弹窗浮在卡片网格之上；取消 / 保存后自动消失。
+            if self.profile_editor.is_some() {
+                root = root.child(self.profile_edit_modal(cx));
+            }
+        }
         if self.state.dialog.is_some() {
             root = root.child(self.dialog_overlay(cx));
         }
@@ -6954,7 +8196,7 @@ mod tests {
     }
 
     #[test]
-    fn game_switch_fades_out_then_in_without_second_window() {
+    fn game_switch_switches_directly_without_animation() {
         let src = include_str!("app.rs");
         let code = src.split("#[cfg(test)]").next().unwrap_or(src);
         let main = include_str!("main.rs");
@@ -6966,7 +8208,7 @@ mod tests {
             code.contains("set_render_theme(self.theme_silk)"),
             "每份 AppRoot 必须按自己的主题渲染"
         );
-        // 单窗口淡入淡出：不再有第二窗口 / Windows region 裁剪。
+        // 单窗口直接切换：不再有第二窗口 / Windows region 裁剪。
         let code_no_comments = code
             .lines()
             .map(|line| line.split("//").next().unwrap_or(""))
@@ -6979,27 +8221,43 @@ mod tests {
                 && !code_no_comments.contains("open_window(options"),
             "游戏切换不得再开独立圆窗口或用 region 裁剪"
         );
-        // 两段动画：淡出旧内容 → 切游戏 → 淡入新内容。
+        // 切换动画已移除：不再有淡入淡出、SwitchPhase、opacity 过渡。
         assert!(
-            code.contains(".timer(GAME_SWITCH_FADE_OUT)")
-                && code.contains(".timer(GAME_SWITCH_FADE_IN)"),
-            "必须先淡出、再切换、再淡入，两段各有时长"
+            !code_no_comments.contains("GAME_SWITCH_FADE_OUT")
+                && !code_no_comments.contains("GAME_SWITCH_FADE_IN")
+                && !code_no_comments.contains("GAME_SWITCH_MIN_OPACITY")
+                && !code_no_comments.contains("SwitchPhase")
+                && !code_no_comments.contains("game-switch-fade")
+                && !code_no_comments.contains("cover-switch-fade"),
+            "游戏切换不应再有淡入淡出动画"
         );
         assert!(
-            code.contains("SwitchPhase::FadeOut") && code.contains("SwitchPhase::FadeIn"),
-            "需要 FadeOut/FadeIn 两段相位驱动 opacity"
+            !code_no_comments.contains(".with_animation("),
+            "切换相关动画必须全部移除"
         );
         assert!(
-            code.contains("1.0 - delta") && code.contains("view.opacity(opacity)"),
-            "淡出为 1→0、淡入为 0→1，作用在内容区 opacity"
-        );
-        assert!(
-            code.contains("this.apply_game_switch(next, cx)"),
-            "淡出到透明后才真正切游戏与配色"
+            code.contains("self.apply_game_switch(next, cx)"),
+            "切换时直接切游戏与配色"
         );
         assert!(
             code.contains("set_silk_theme(target_silk)"),
-            "淡出后才翻转主窗口色板"
+            "切换时直接翻转主窗口色板"
+        );
+        assert!(
+            code.contains("self.prepare_silk_after_switch(cx)"),
+            "切换后准备好丝之歌列表"
+        );
+        let apply_start = code
+            .find("fn apply_game_switch(")
+            .expect("应有游戏切换入口");
+        let apply_end = code[apply_start..]
+            .find("\n    }")
+            .map(|offset| apply_start + offset)
+            .expect("应能定位切换入口结尾");
+        let apply_block = &code[apply_start..apply_end];
+        assert!(
+            !apply_block.contains("ensure_silk_list"),
+            "切换入口内不得做丝之歌列表准备，交给 prepare_silk_after_switch"
         );
         // 根因回归：侧边栏切换按钮点击仍走 switch_game，但不再需要点击坐标开圆窗口。
         assert!(
@@ -7019,15 +8277,6 @@ mod tests {
         assert!(!code.contains("pointer_events_none()"), "描边层不得挡住点击");
         assert!(card.contains(".w_full()"),
             "封面 + 切换条须铺满宽度");
-        // 封面图片本身也要随切换淡出/换图/淡入：独立动画 key + 复用 SwitchPhase 与两段时长。
-        assert!(
-            card.contains("cover-switch-fade")
-                && card.contains(".with_animation(")
-                && card.contains("cover_fade_phase")
-                && card.contains("GAME_SWITCH_FADE_OUT")
-                && card.contains("GAME_SWITCH_FADE_IN"),
-            "封面图片须套一层与全局切换同步的淡入淡出动画"
-        );
         assert!(code.contains("rounded_t(px(R_LG))") && code.contains("rounded_b(px(R_LG))"),
             "封面顶角与切换条底角须各自成圆角，拼成完整圆角矩形");
         assert!(code.contains(".h(px(height + 1.))"),
@@ -7099,8 +8348,8 @@ mod tests {
             .split("\n    fn ")
             .next()
             .unwrap_or("");
-        assert!(dock.contains("btn_icon(\"一键复制\", \"copy\", Btn::Ghost)"));
-        assert!(dock.contains("btn_icon(\"清空\", \"trash\", Btn::Ghost)"));
+        assert!(dock.contains("btn_log(\"一键复制\", \"copy\")"));
+        assert!(dock.contains("btn_log(\"清空\", \"trash\")"));
         assert!(dock.contains("if open { \"收起\" } else { \"展开\" }"));
         assert!(dock.contains("if open { \"chevron-down\" } else { \"chevron-up\" }"));
         for id in ["btn-copy-log", "btn-clear-log", "btn-log-toggle"] {
@@ -7253,8 +8502,8 @@ mod tests {
     }
 
     #[test]
-    fn app_version_is_2_1_8() {
-        assert_eq!(APP_VERSION, "2.1.8");
+    fn app_version_is_2_2_0() {
+        assert_eq!(APP_VERSION, "2.2.0");
     }
 
     #[test]
@@ -7322,17 +8571,30 @@ mod tests {
         let code = app.split("#[cfg(test)]").next().unwrap_or(app);
         for needle in [
             "pub fn apply_hollow_profile(",
-            "pub fn select_hollow_profile(",
+            "pub fn toggle_profile_selection(",
             "pub fn begin_profile_new(",
             "pub fn begin_profile_edit(",
             "pub fn commit_profile_edit(",
-            "pub fn delete_hollow_profile(",
-            "fn sync_profile_before_launch(",
-            "DialogAction::DeleteProfile(name)",
+            "pub fn delete_hollow_profiles(",
+            "DialogAction::DeleteProfiles(names)",
+            "fn confirm_delete_profiles(",
             "self.state.save_profiles()",
         ] {
             assert!(code.contains(needle), "方案功能缺少入口: {needle}");
         }
+        // 进入管理器即启用默认方案，不再走普通模式。
+        let profiles_src = include_str!("backend/profiles.rs");
+        let profiles_code = profiles_src.split("#[cfg(test)]").next().unwrap_or(profiles_src);
+        assert!(
+            profiles_code.contains("DEFAULT_PROFILE_NAME"),
+            "应定义进入时自动创建并启用的默认方案名"
+        );
+        assert!(
+            code.contains("profile_store::enter_profile_mode(")
+                && code.contains("self.state.ensure_hollow_profile_layout()")
+                && !code.contains("profile_store::restore_plain_mods("),
+            "方案模式接管 Mods 目录，启动时自动补默认方案，不再恢复普通 Mods"
+        );
         assert!(
             !code.contains("fn save_hollow_profile(") && !code.contains("profile_naming_open"),
             "「保存当前」快照逻辑应彻底移除"
@@ -7342,13 +8604,13 @@ mod tests {
             .find("pub fn apply_hollow_profile(")
             .expect("应有应用方案入口");
         let end = code[start..]
-            .find("pub fn select_hollow_profile(")
+            .find("pub fn toggle_profile_selection(")
             .map(|offset| start + offset)
             .unwrap_or(code.len());
         let apply = &code[start..end];
         assert!(
-            apply.contains("mods::set_enabled(") && apply.contains("refresh_mods()"),
-            "应用方案必须真正按方案启停本地 Mod 并刷新列表"
+            apply.contains("profile_store::switch_to(") && apply.contains("refresh_mods()"),
+            "应用方案应把 Mods 目录联接切到该方案并刷新列表"
         );
         assert!(
             apply.contains("self.state.hollow_applied_profile = profile.name.clone()"),
@@ -7367,112 +8629,567 @@ mod tests {
             .map(|offset| launch + offset)
             .unwrap_or(code.len());
         assert!(
-            code[launch..launch_end].contains("self.sync_profile_before_launch(cx)"),
-            "点「开始Mod版游戏」前必须把当前方案同步到磁盘"
+            !code[launch..launch_end].contains("apply_hollow_profile(")
+                && !code[launch..launch_end].contains("switch_to("),
+            "启动时不得偷偷切换方案，直接用已应用的那套方案"
         );
 
+        // 入口：侧边栏底部常驻的单按钮，按钮内用大字标题 + 已应用方案名。
+        for needle in [
+            "fn profile_entry(",
+            "id(\"btn-profile-entry\")",
+            "fn profile_overlay(",
+            "if self.state.profile_modal_open",
+            "font_weight(FontWeight::SEMIBOLD)",
+            "Self::profile_entry_summary(&self.state)",
+        ] {
+            assert!(code.contains(needle), "侧边栏方案入口缺少: {needle}");
+        }
+        assert!(
+            code.contains(".when_some(profile_entry, |bar, entry| bar.child(entry))"),
+            "方案入口必须挂在侧边栏底部"
+        );
+        // 左下角那一块要带「模组预设方案」标题，让用户一眼知道它是什么。
+        let entry_start = code
+            .find("fn profile_entry(")
+            .expect("应有左下角方案入口");
+        let entry_end = code[entry_start..]
+            .find("/// API 安装进度条")
+            .map(|offset| entry_start + offset)
+            .unwrap_or(code.len());
+        let entry_view = &code[entry_start..entry_end];
+        assert!(
+            entry_view.contains(".child(\"模组预设方案\")")
+                && entry_view.contains(".text_size(px(14.))")
+                && entry_view.contains(".child(name)"),
+            "左下角按钮内应有大字「模组预设方案」标题 + 已应用方案名"
+        );
+        assert!(
+            !entry_view.contains("个 Mod ·"),
+            "左下角不应再显示「X 个 Mod · 已应用」那行小字"
+        );
+        // 左下角展示已应用方案，而不是弹窗里当前选中的方案。
+        let summary_start = code
+            .find("fn profile_entry_summary(")
+            .expect("应有左下角展示数据的汇总函数");
+        let summary_end = code[summary_start..]
+            .find("/// 侧边栏底部的「模组预设方案」入口")
+            .map(|offset| summary_start + offset)
+            .unwrap_or(code.len());
+        let summary = &code[summary_start..summary_end];
+        assert!(
+            summary.contains("state.applied_hollow_profile()")
+                && summary.contains("profile_mod_count(")
+                && !summary.contains("hollow_current_profile.trim()"),
+            "左下角必须展示已应用方案的名字与它目录里的 Mod 数"
+        );
+        // 侧边栏「本地模组」徽章必须和本地页一样只数当前方案名下的 Mod，
+        // 否则切到空方案后会出现「左边 3、右边 0」。
+        assert!(
+            code.contains("self.state.profile_local_mods().len()"),
+            "侧边栏本地模组计数必须按当前方案统计"
+        );
+
+        // 弹窗：卡片网格 + 底部状态；编辑统一走独立弹窗。
+        for needle in [
+            "fn profile_card(",
+            "fn profile_new_card(",
+            "fn profile_edit_modal(",
+            "id(\"profile-new-card\")",
+            "id(\"btn-profile-close\")",
+            "id(\"btn-profile-edit-close\")",
+            "id(\"btn-profile-commit\")",
+            "id(\"btn-profile-cancel\")",
+            "track_scroll(&scroll)",
+            "Scrollbar::new(scroll, drag)",
+            "this.toggle_profile_selection(&select_name, cx)",
+            "this.apply_hollow_profile(&apply_name, cx)",
+            "DialogAction::DeleteProfiles(",
+            "id(\"btn-profile-edit\")",
+            "id(\"btn-profile-delete\")",
+            "id(\"btn-profile-apply\")",
+        ] {
+            assert!(code.contains(needle), "方案弹窗缺少接线: {needle}");
+        }
+        // 顶部蓝色「新建方案」按钮已移除，新建入口只保留网格末尾的虚位卡。
+        assert!(
+            !code.contains("id(\"btn-profile-new\")"),
+            "顶部蓝色新建按钮应移除，改由网格里的「新建方案」卡片承担"
+        );
+        // 卡片网格恒定渲染；新建/编辑都走独立弹窗，不再有原地草稿卡。
+        assert!(
+            code.contains("let new_card = self.profile_new_card(cx).into_any_element()")
+                && !code.contains("self.profile_draft_card(cx)")
+                && !code.contains("if editing_new {"),
+            "卡片网格应恒定，新建草稿改走独立编辑弹窗"
+        );
+        assert!(
+            code.contains("root = root.child(self.profile_edit_modal(cx))")
+                && code.contains("if self.profile_editor.is_some() {"),
+            "编辑弹窗必须浮在卡片网格之上"
+        );
+        // 已应用按钮应为灰色不可点样式，并带图标。
+        assert!(
+            code.contains("btn_profile_disabled(\"已应用\", \"check\")")
+                && !code.contains("btn(\"已应用\", Btn::Success)"),
+            "「已应用」按钮应为灰色带图标按钮而不是绿色"
+        );
+        // 新方案按创建顺序追加到末尾，不插队。
+        assert!(
+            code.contains(".hollow_profiles.push(profiles::Profile {")
+                && !code.contains(".hollow_profiles.insert(0, profiles::Profile {"),
+            "新建方案应追加到末尾以保持创建顺序"
+        );
+        assert!(
+            code.contains("fn close_profile_modal(") && code.contains("this.close_profile_modal(cx)"),
+            "方案弹窗必须能关：按钮与 Esc 共用同一个入口"
+        );
+        assert!(
+            code.contains("if this.profile_editor.is_some() {"),
+            "Esc 应先退出编辑弹窗，再关弹窗"
+        );
+
+        // 卡片只展示与选中高亮；操作按钮只在选中的卡片上以带图标按钮显示，不再有底部操作栏。
+        let card_start = code.find("fn profile_card(").expect("应有方案卡");
+        let card_end = code.find("fn profile_edit_modal(").unwrap_or(code.len());
+        let card = &code[card_start..card_end];
+        assert!(
+            card.contains("(\"profile-name\", index)") && card.contains("(\"profile-desc\", index)"),
+            "方案卡应展示名称 / 说明"
+        );
+        assert!(
+            card.contains("btn_profile_action(\"编辑\", \"edit\", Btn::Subtle)")
+                && card.contains("btn_profile_action(\"删除\", \"trash\", Btn::Danger)")
+                && card.contains("btn_profile_action(\"应用\", \"play\", Btn::Primary)")
+                && card.contains("btn_profile_disabled(\"已应用\", \"check\")")
+                && !card.contains("btn(\"应用\"")
+                && !card.contains("btn(\"编辑\"")
+                && !card.contains("btn(\"删除\""),
+            "选中卡片上的编辑 / 删除 / 应用应为带图标、有颜色的按钮"
+        );
+        assert!(
+            card.contains("row().w_full().gap(px(8.)).child(edit_btn).child(delete_btn)")
+                && card.contains(".child(apply_btn)"),
+            "上面并排编辑 / 删除两个按钮，下面一个通栏应用按钮"
+        );
+        assert!(
+            !code.contains("fn profile_action_bar(")
+                && !code.contains("when_some(action_bar"),
+            "弹窗底部固定操作栏应已移除"
+        );
+        assert!(
+            !card.contains("let editing_this")
+                && !card.contains(".child(name_field)")
+                && !card.contains(".child(desc_field)")
+                && !card.contains("id(\"btn-profile-commit\")")
+                && !card.contains("id(\"btn-profile-cancel\")"),
+            "方案卡内不应再有原地编辑的输入框与保存/取消"
+        );
+        assert!(
+            card.contains("toggle_profile_selection") && card.contains("on_click("),
+            "点卡片应切换选中状态"
+        );
+        // 卡片紧凑三列：未选中 288×134，选中时加高放下两排按钮；16px 圆角 / 内边距，标题 18px。
+        assert!(
+            card.contains(".w(px(PROFILE_CARD_WIDTH))")
+                && card.contains(".h(px(card_height))")
+                && card.contains(".rounded(px(16.))")
+                && card.contains(".p(px(16.))"),
+            "方案卡应为三列尺寸，保留 16px 圆角"
+        );
+        assert!(
+            code.contains("const PROFILE_CARD_WIDTH: f32 = 288.;")
+                && code.contains("const PROFILE_CARD_HEIGHT: f32 = 134.;")
+                && !code.contains("PROFILE_SELECTED_CARD_HEIGHT"),
+            "三列网格尺寸常量应齐全，选中卡不得再单独加高"
+        );
+        assert!(
+            card.contains(".text_size(px(18.))")
+                && card.contains(".line_height(px(22.))")
+                && card.contains(".h(px(44.))")
+                && !card.contains(".h(px(54.))"),
+            "标题应放大到 18px，说明行距加宽到 22px、2 行"
+        );
+        // 选中卡片的操作按钮：单选后编辑 / 删除 / 应用都作用于选中的这张卡；顺序 编辑 → 删除 → 应用。
+        for needle in [
+            "id(\"btn-profile-edit\")",
+            "id(\"btn-profile-delete\")",
+            "id(\"btn-profile-apply\")",
+            "this.begin_profile_edit(&edit_name, cx)",
+            "this.apply_hollow_profile(&apply_name, cx)",
+            "this.confirm_delete_profiles(delete_names.clone(), cx)",
+            "btn_profile_disabled(\"已应用\", \"check\")",
+        ] {
+            assert!(card.contains(needle), "选中卡片操作按钮缺少: {needle}");
+        }
+        let card_edit_at = card.find("id(\"btn-profile-edit\")").unwrap_or(usize::MAX);
+        let card_delete_at = card.find("id(\"btn-profile-delete\")").unwrap_or(0);
+        let card_apply_at = card.find("id(\"btn-profile-apply\")").unwrap_or(usize::MAX);
+        assert!(
+            card_edit_at < card_delete_at && card_delete_at < card_apply_at,
+            "卡片按钮顺序应为：编辑 → 删除 → 应用"
+        );
+        // 按钮只在选中的卡片上出现（不再有底部操作栏）。
+        let overlay_start = code
+            .find("fn profile_overlay(")
+            .expect("应有方案弹窗");
+        let overlay_end = code
+            .find("fn profile_mod_total(")
+            .map(|offset| offset)
+            .unwrap_or(code.len());
+        let overlay = &code[overlay_start..overlay_end];
+        assert!(
+            !overlay.contains("profile_action_bar") && !overlay.contains("action_bar"),
+            "方案弹窗不应再有底部固定操作栏"
+        );
+        assert!(
+            !overlay.contains("row_heights")
+                && !overlay.contains("PROFILE_SELECTED_CARD_HEIGHT")
+                && overlay.contains("row_tops"),
+            "选中卡不得撑高所在行，其他卡片位置应保持不变"
+        );
+        // 点卡片只单选：再点同一张取消，点另一张换过去；只动界面状态，不碰磁盘。
+        let toggle_start = code
+            .find("pub fn toggle_profile_selection(")
+            .expect("应有选中切换入口");
+        let toggle_end = code[toggle_start..]
+            .find("pub fn begin_profile_new(")
+            .map(|offset| toggle_start + offset)
+            .unwrap_or(code.len());
+        let toggle = &code[toggle_start..toggle_end];
+        assert!(
+            !toggle.contains("apply_hollow_profile(") && !toggle.contains("switch_to("),
+            "选中方案只做界面标记，不能顺手切换 Mods 目录"
+        );
+        assert!(
+            toggle.contains("self.profile_selected.clear()")
+                && toggle.contains("self.profile_selected.insert(name.to_string())")
+                && toggle.contains("let was_only"),
+            "点卡片应单选 / 再点取消选中"
+        );
+        // 多选功能彻底移除：不再有「多选」按钮和切换入口。
+        assert!(
+            !code.contains("profile_multi_select")
+                && !code.contains("toggle_profile_multi_select")
+                && !overlay.contains("btn-profile-multi"),
+            "卡片选择只保留单选，不再提供多选模式"
+        );
+        // 编辑弹窗里必须有名称 / 说明两个输入框与保存/取消。
+        let modal_start = code.find("fn profile_edit_modal(").expect("应有编辑弹窗");
+        let modal_end = code[modal_start..]
+            .find("/// 网格里的「新建方案」虚位卡")
+            .map(|offset| modal_start + offset)
+            .unwrap_or(code.len());
+        let modal = &code[modal_start..modal_end];
+        for needle in [
+            ".child(name_field)",
+            ".child(desc_field)",
+            "id(\"btn-profile-commit\")",
+            "id(\"btn-profile-cancel\")",
+            "this.commit_profile_edit(cx)",
+            "this.cancel_profile_edit(cx)",
+            ".h(px(200.)).child(desc_field)",
+            "还能输入 {remaining} 字",
+            "PROFILE_DESC_MAX_CHARS",
+            "说明（可选，{PROFILE_DESC_MAX_CHARS} 字以内）",
+        ] {
+            assert!(modal.contains(needle), "编辑弹窗缺少: {needle}");
+        }
+        assert!(
+            code.contains("profile_desc_field: Entity<TextArea>")
+                && code.contains("const PROFILE_DESC_MAX_CHARS: usize = 233;"),
+            "方案说明应为多行 TextArea 大输入框，上限 233 字"
+        );
+        assert!(
+            code.contains("description.chars().count() > PROFILE_DESC_MAX_CHARS")
+                && !code.contains("description.chars().count() > 100"),
+            "保存校验应按 233 字上限"
+        );
+        // 删除支持批量：删到正在用的方案时先切换，最后一个方案不允许删除。
+        let delete_start = code
+            .find("pub fn delete_hollow_profiles(")
+            .expect("应有删除方案入口");
+        let delete_end = code[delete_start..]
+            .find("pub fn update_local_mod(")
+            .map(|offset| delete_start + offset)
+            .unwrap_or(code.len());
+        let delete = &code[delete_start..delete_end];
+        assert!(
+            delete.contains("profile_store::switch_to(")
+                && delete.contains("profile_store::remove_profile_dir(")
+                && delete.contains("不能删除最后一个方案")
+                && !delete.contains("restore_plain_mods("),
+            "删除正在使用的方案前应先切换；最后一个方案不允许删除"
+        );
+        // 单选后选中的卡高亮，同一时间最多一张；选中描边为 1px 主色。
+        assert!(
+            !card.contains("border_2()")
+                && card.contains(".border_color(rgb(if selected { ACCENT } else { PROFILE_CARD_BORDER }))")
+                && !card.contains("let selected = is_current;"),
+            "选中状态来自单选集合，同一时间高亮一张卡（1px 描边）"
+        );
+        // 外观照参考网页：基础卡 #171a21 底 / #2a2f3a 细边 / 16px 圆角；
+        // 使用中 = 右上角渐变「使用中」斜带（内嵌 PNG，按主题切换）；选中 = 1px 主色描边。
+        for needle in [
+            "const PROFILE_CARD_BG: u32 = 0x171A21;",
+            "const PROFILE_CARD_BORDER: u32 = 0x2A2F3A;",
+            "const PROFILE_CARD_TEXT: u32 = 0xE6E8EC;",
+            "const PROFILE_CARD_MUTED: u32 = 0x9AA3B2;",
+        ] {
+            assert!(code.contains(needle), "方案卡配色应与网页一致: {needle}");
+        }
+        assert!(
+            !code.contains("fn profile_badge(")
+                && !card.contains("profile_badge(")
+                && !card.contains("SUCCESS_SOFT"),
+            "不再用胶囊标签表示状态：使用中靠斜带、选中靠描边"
+        );
+        for needle in [
+            "PROFILE_CARD_BG",
+            "PROFILE_CARD_BORDER",
+            "PROFILE_CARD_TEXT",
+            "PROFILE_CARD_MUTED",
+        ] {
+            assert!(
+                card.contains(needle),
+                "卡片底色 / 边框 / 标题 / 说明文字必须使用网页同款配色: {needle}"
+            );
+        }
+        assert!(
+            card.contains(".when(is_applied, |d| {")
+                && card.contains("art/profile-ribbon.png")
+                && card.contains("art/profile-ribbon-ss.png")
+                && !card.contains("profile-ribbon.svg"),
+            "使用中方案应显示按主题切换的渐变「使用中」斜带"
+        );
+        assert!(
+            !card.contains("border_2()")
+                && card.contains(".border_1()")
+                && card.contains(".border_color(rgb(if selected { ACCENT } else { PROFILE_CARD_BORDER }))"),
+            "选中方案改为 1px 主色描边"
+        );
+        let assets_src = include_str!("assets.rs");
+        assert!(
+            assets_src.contains("\"profile-ribbon.png\"")
+                && assets_src.contains("\"profile-ribbon-ss.png\""),
+            "两套主题的斜带图片资源必须注册进 AssetSource"
+        );
+        assert!(
+            !assets_src.contains("\"profile-ribbon\""),
+            "旧的单色斜带 SVG 图标必须移除"
+        );
+        // 编辑任意方案后必须选中刚编辑的那张卡：提交时把 current 无条件设为编辑结果，
+        // 不能只在新名字恰好等于旧 current 时才更新，否则会停留在原当前方案。
+        let commit_start = code
+            .find("pub fn commit_profile_edit(")
+            .expect("应有编辑保存入口");
+        let commit_end = code[commit_start..]
+            .find("/// Mod 被删除后")
+            .map(|offset| commit_start + offset)
+            .unwrap_or(code.len());
+        let commit = &code[commit_start..commit_end];
+        let edit_at = commit
+            .find("action = \"已更新\";")
+            .expect("应有编辑现有方案分支");
+        let edit_end = commit[edit_at..]
+            .find("match self.state.save_profiles()")
+            .map(|offset| edit_at + offset)
+            .unwrap_or(commit.len());
+        let edit_branch = &commit[edit_at..edit_end];
+        assert!(
+            edit_branch.contains(
+                "self.state.hollow_current_profile = self.state.hollow_applied_profile.clone();"
+            ) && !edit_branch.contains("if self.state.hollow_current_profile == old_name {"),
+            "编辑后 current 跟着已应用方案走，不能编辑哪套就切到哪套"
+        );
+        assert!(
+            edit_branch.contains("if self.state.hollow_applied_profile == old_name {"),
+            "已应用方案只在重命名自身时跟随，不应因编辑其它方案而改变"
+        );
+        assert!(
+            card.contains("div()") && code.contains(".bg(rgb(BG))"),
+            "方案卡底色用网页配色，弹窗面板用页面底色 BG 以拉开层次"
+        );
+        let stat_row = code
+            .split("fn profile_stat_row")
+            .nth(1)
+            .and_then(|rest| rest.split("fn profile_card").next())
+            .unwrap_or("");
+        assert!(
+            stat_row.contains("emoji(\"📦\")")
+                && !stat_row.contains("emoji(\"⚡\")")
+                && !stat_row.contains("个启用"),
+            "统计行只保留 📦 与「个 mod」，不再显示启用数"
+        );
+
+        // 本地页不该再出现任何方案条残留。
         let local = include_str!("pages/local.rs");
         let local = local.split("#[cfg(test)]").next().unwrap_or(local);
-        for needle in [
-            "fn hollow_profile_row(",
-            "id(\"profile-select\")",
-            "this.begin_profile_new(cx)",
-            "this.commit_profile_edit(cx)",
-            ".child(self.hollow_profile_row(cx))",
+        for banned in [
+            "hollow_profile_row",
+            "profile-select",
+            "profile_menu_open",
+            "当前应用的方案：",
+            "profile_select_bounds",
         ] {
-            assert!(local.contains(needle), "本地页方案条缺少接线: {needle}");
+            assert!(!local.contains(banned), "本地页方案条已移到弹窗，不该残留: {banned}");
+        }
+        assert!(!code.contains("profile_menu_open"), "旧下拉开关必须彻底移除");
+        assert!(
+            !code.contains("profile_select_bounds"),
+            "旧下拉的 bounds 测量必须彻底移除"
+        );
+    }
+
+    #[test]
+    fn silk_profiles_are_wired_like_hollow_profiles() {
+        let app = include_str!("app.rs");
+        let code = app.split("#[cfg(test)]").next().unwrap_or(app);
+        for needle in [
+            "pub fn apply_silk_profile(",
+            "fn commit_silk_profile_edit(",
+            "pub fn delete_silk_profiles(",
+            "fn reconcile_removed_silk_profile_dirs(",
+            "fn silk_profile_entry_summary(",
+            "profile_store::enter_silk_profile_mode(",
+            "profile_store::ensure_silk_layout(",
+            "profile_store::switch_silk_to(",
+            "profile_store::remove_silk_profile_dir(",
+            "不能删除最后一个方案",
+            "Self::capture_silk_profile_dirs(",
+            "LocalWatchChange::SilkProfileDirsRemoved(",
+        ] {
+            assert!(code.contains(needle), "丝之歌方案功能缺少: {needle}");
         }
         assert!(
-            !local.contains("保存当前"),
-            "本地页不应再出现「保存当前」按钮"
+            !code.contains("profile_store::restore_silk_plain_mods("),
+            "丝之歌也不再有恢复普通 BepInEx 的路径"
         );
         assert!(
-            local.contains("已应用：") || local.contains("当前应用的方案："),
-            "方案条必须有显示当前应用方案的状态栏"
-        );
-        // 新增方案是「图标 + 文字」按钮；应用方案已经移进下拉的每一行。
-        assert!(
-            local.contains("btn_icon(\"新增方案\", \"plus\", Btn::Primary)"),
-            "「新增方案」应是加号图标 + 文字按钮"
+            code.contains("let profile_entry = Some(self.profile_entry(cx));")
+                && !code.contains("(!is_silk).then(|| self.profile_entry(cx))"),
+            "两款游戏的侧边栏都应常驻方案入口"
         );
         assert!(
-            local.contains("icon(\"layers\", 18., ACCENT)")
-                && local.contains("FontWeight::BOLD")
-                && local.contains("text_size(px(FS_LG))"),
-            "「方案」标题要放大加粗并配图标"
+            code.contains("self.state.silk_profiles.clone()")
+                && code.contains("self.state.silk_applied_profile.trim().to_string()")
+                && code.contains("self.state.silk_profile_mod_count("),
+            "方案弹窗与卡片统计必须按当前游戏读取丝之歌方案"
         );
         assert!(
-            local.contains("profile_menu_open = !was_open")
-                && local.contains("this.state.close_dropdowns();"),
-            "点选择器再点一下要能收起：开合走同一个纯布尔开关"
+            code.contains("this.reconcile_removed_silk_profile_dirs(&removed_silk_profile_dirs)"),
+            "本地轮询应同步外部删除的丝之歌方案目录"
         );
-        assert!(
-            local.contains("on_children_prepainted") && local.contains("profile_select_bounds"),
-            "下拉必须锚定在选择器正下方（prepaint 测量 bounds），不随点击点漂移"
-        );
-        let plus_at = local
-            .find("btn_icon(\"新增方案\"")
-            .unwrap_or(usize::MAX);
-        let select_at = local.find(".id(\"profile-select\")").unwrap_or(0);
-        assert!(
-            plus_at < select_at,
-            "「新增方案」按钮要放在方案下拉菜单的左边"
-        );
-        assert!(
-            local.contains("当前应用的方案：") && local.contains("applied_label("),
-            "行尾状态胶囊只写「当前应用的方案：XXX」"
-        );
-        assert!(
-            !local.contains("btn-profile-apply") && !local.contains("应用方案"),
-            "方案栏不再单独放「应用方案」按钮"
-        );
-        assert!(
-            !local.contains("profile-chip") && !local.contains("profile-delete"),
-            "方案列表应收进下拉菜单，不再在页面上无限排胶囊"
-        );
-        assert!(
-            !local.contains("count} 个 Mod"),
-            "方案选择器不应再显示 Mod 数量文字"
-        );
-        let menu_start = code
-            .find("if self.state.profile_menu_open")
-            .expect("应有方案下拉分支");
-        let menu_end = code
-            .find("} else if self.state.local_sort_open {")
+        let boot_start = code.find("pub fn boot(").expect("应有启动入口");
+        let boot_end = code[boot_start..]
+            .find("fn search_field_with_clear(")
+            .map(|offset| boot_start + offset)
             .unwrap_or(code.len());
-        let menu = &code[menu_start..menu_end];
-        for needle in [
-            "btn_icon(\"编辑\", \"edit\", Btn::Subtle)",
-            "btn_icon(\"应用\", \"play\", Btn::Primary)",
-            "btn_icon(\"删除\", \"trash\", Btn::Danger)",
-            "this.apply_hollow_profile(&apply_name, cx)",
-            "(\"profile-menu-edit\", index)",
-            "(\"profile-menu-apply\", index)",
-            "(\"profile-menu-delete\", index)",
-        ] {
-            assert!(menu.contains(needle), "方案下拉行内按钮缺少: {needle}");
+        let boot = &code[boot_start..boot_end];
+        assert!(
+            boot.contains("self.state.ensure_silk_profile_layout()")
+                && boot.contains("self.state.ensure_hollow_profile_layout()"),
+            "启动时应自动补默认方案并按已应用方案校正两款游戏的联接"
+        );
+    }
+
+    #[test]
+    fn silk_profile_state_helpers_track_applied_and_count() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "km-silk-profile-state-{}-{nanos}",
+            std::process::id()
+        ));
+        let a = root.join("KMProfiles/A/BepInEx/plugins/Alpha");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::write(a.join("Alpha.dll"), b"dll").unwrap();
+        let b = root.join("KMProfiles/B/BepInEx/plugins/Beta");
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(b.join("Beta.dll"), b"dll").unwrap();
+        std::fs::write(root.join("KMProfiles/B/BepInEx/plugins/Loose.dll"), b"dll").unwrap();
+
+        let mut state = AppState::load();
+        state.silksong_game_path = root.to_string_lossy().into_owned();
+        state.silk_profiles = vec![
+            profiles::Profile::new("A", ""),
+            profiles::Profile::new("B", ""),
+        ];
+        state.silk_current_profile = "B".into();
+        state.silk_applied_profile = "B".into();
+        assert_eq!(
+            state.applied_silk_profile().map(|p| p.name.as_str()),
+            Some("B")
+        );
+        assert_eq!(state.silk_profile_mod_count("A"), 1);
+        assert_eq!(state.silk_profile_mod_count("B"), 2);
+
+        state.silk_applied_profile.clear();
+        state.silk_current_profile = "A".into();
+        assert!(state.applied_silk_profile().is_none());
+        assert_eq!(
+            state.current_silk_profile().map(|p| p.name.as_str()),
+            Some("A")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bottom_left_entry_shows_applied_profile_and_counts_its_dir() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "km-profile-entry-{}-{nanos}",
+            std::process::id()
+        ));
+        // A 目录 1 个 Mod，B 目录 2 个 Mod。
+        for (profile, mods) in [("A", &["Alpha"][..]), ("B", &["Alpha", "Beta"][..])] {
+            let dir = root
+                .join("hollow_knight_Data/Managed/KMProfiles")
+                .join(profile);
+            for name in mods {
+                let mod_dir = dir.join(name);
+                std::fs::create_dir_all(&mod_dir).unwrap();
+                std::fs::write(mod_dir.join(format!("{name}.dll")), b"dll").unwrap();
+            }
         }
-        assert!(
-            !menu.contains("个 Mod"),
-            "方案下拉不应写「X 个 Mod」之类的数量文字"
+
+        let mut state = AppState::load();
+        state.game_path = root.to_string_lossy().into_owned();
+        state.hollow_profiles = vec![
+            profiles::Profile {
+                name: "A".into(),
+                description: String::new(),
+                mods: Vec::new(),
+            },
+            profiles::Profile {
+                name: "B".into(),
+                description: String::new(),
+                mods: Vec::new(),
+            },
+        ];
+        state.hollow_current_profile = "B".into();
+        state.hollow_applied_profile = "B".into();
+
+        // 显示已应用方案 B，并数它自己目录里的 2 个 Mod。
+        assert_eq!(
+            AppRoot::profile_entry_summary(&state),
+            ("B".to_string(), 2, true)
         );
-        let edit_at = menu.find("(\"profile-menu-edit\"").unwrap_or(usize::MAX);
-        let apply_at = menu.find("(\"profile-menu-apply\"").unwrap_or(0);
-        let delete_at = menu.find("(\"profile-menu-delete\"").unwrap_or(0);
-        assert!(
-            edit_at < apply_at && apply_at < delete_at,
-            "下拉行内按钮顺序应为：编辑 → 应用 → 删除"
+
+        // 尚未应用过任何方案时退回当前方案，并显示「未应用」。
+        state.hollow_applied_profile.clear();
+        state.hollow_current_profile = "A".into();
+        assert_eq!(
+            AppRoot::profile_entry_summary(&state),
+            ("A".to_string(), 1, false)
         );
-        // 遮罩按下即收起并拦截事件：这是「再点一下收起」能生效的关键。
-        let catcher_at = code
-            .find(".on_any_mouse_down(cx.listener(|this, _, _, cx| {")
-            .expect("应有下拉遮罩");
-        // 窗口要足够大：遮罩闭包里含中文注释（UTF-8 每字 3 字节），300 字节会截断。
-        let catcher = &code[catcher_at..catcher_at + 500];
-        assert!(
-            catcher.contains("close_dropdowns") && catcher.contains("cx.stop_propagation();"),
-            "下拉遮罩必须在收起后拦截事件，防止底下的按钮又被点一次"
-        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -7933,15 +9650,15 @@ mod tests {
 
         let current = APP_VERSION;
         let fake = UpdateInfo {
-            version: "2.1.9".into(),
+            version: "2.2.1".into(),
             changelog: "修好了下载，界面也更好用了。".into(),
             link: "https://example.com/KnightModder.exe".into(),
             release_page: String::new(),
         };
         let (body, url) = AppRoot::startup_update_payload(&fake, current)
             .expect("发现新版本时应生成弹窗内容");
-        assert!(body.contains("v2.1.9"));
-        assert!(body.contains("v2.1.8"));
+        assert!(body.contains("v2.2.1"));
+        assert!(body.contains("v2.2.0"));
         assert!(body.contains("修好了下载"));
         assert!(url.as_ref().unwrap().contains("example.com"));
 
@@ -7950,7 +9667,7 @@ mod tests {
         state.show_update_available(body, url);
         let dialog = state.dialog.as_ref().expect("新版本应自动弹出更新窗口");
         assert_eq!(dialog.title, "发现新版本");
-        assert!(dialog.body.contains("v2.1.8"));
+        assert!(dialog.body.contains("v2.2.0"));
         assert!(matches!(
             dialog.action,
             crate::state::DialogAction::ShowQr(_)
@@ -8048,11 +9765,8 @@ mod tests {
 
         window
             .update(cx, |root, _, _| {
-                root.state.hollow_profiles = vec![profiles::Profile::new(
-                    profiles::DEFAULT_PROFILE_NAME,
-                    "",
-                )];
-                root.state.hollow_current_profile = profiles::DEFAULT_PROFILE_NAME.into();
+                root.state.hollow_profiles = vec![profiles::Profile::new("默认方案", "")];
+                root.state.hollow_current_profile = "默认方案".into();
                 root.state.hollow_profiles[0].mods = vec!["Alpha".into(), "Beta".into()];
                 root.state.local_mods = vec![
                     LocalMod {
@@ -8176,6 +9890,8 @@ mod tests {
                 mods::ModSource::Manual,
             )],
             silk: vec![("team-Alpha".into(), "Alpha".into(), "1.0".into(), true)],
+            profile_dirs: Vec::new(),
+            silk_profile_dirs: Vec::new(),
         };
         assert!(LocalWatchSnapshot::diff(&base, &base).is_empty());
 
@@ -8200,6 +9916,103 @@ mod tests {
             LocalWatchSnapshot::diff(&base, &both),
             vec![LocalWatchChange::Hollow, LocalWatchChange::Silk]
         );
+
+        // 新增方案目录不算变化；已有方案目录消失要报告出来。
+        let mut with_profiles = base.clone();
+        with_profiles.profile_dirs = vec!["A".into(), "B".into()];
+        assert!(LocalWatchSnapshot::diff(&base, &with_profiles).is_empty());
+        let mut removed = with_profiles.clone();
+        removed.profile_dirs = vec!["B".into()];
+        assert_eq!(
+            LocalWatchSnapshot::diff(&with_profiles, &removed),
+            vec![LocalWatchChange::ProfileDirsRemoved(vec!["A".into()])]
+        );
+    }
+
+    #[test]
+    fn local_watch_detects_externally_deleted_profile_folder() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "km-watch-profiles-{}-{nanos}",
+            std::process::id()
+        ));
+        let managed = root.join("hollow_knight_Data/Managed");
+        let profiles_root = managed.join("KMProfiles");
+        std::fs::create_dir_all(profiles_root.join("方案A")).unwrap();
+        std::fs::create_dir_all(profiles_root.join("方案B")).unwrap();
+        std::fs::write(profiles_root.join("note.txt"), b"x").unwrap();
+        let game = root.to_string_lossy().to_string();
+
+        let before = LocalWatchSnapshot {
+            hollow: Vec::new(),
+            silk: Vec::new(),
+            profile_dirs: LocalWatchSnapshot::capture_profile_dirs(&game),
+            silk_profile_dirs: Vec::new(),
+        };
+        assert_eq!(before.profile_dirs, vec!["方案A", "方案B"]);
+
+        std::fs::remove_dir_all(profiles_root.join("方案A")).unwrap();
+        let after = LocalWatchSnapshot {
+            hollow: Vec::new(),
+            silk: Vec::new(),
+            profile_dirs: LocalWatchSnapshot::capture_profile_dirs(&game),
+            silk_profile_dirs: Vec::new(),
+        };
+        assert_eq!(
+            LocalWatchSnapshot::diff(&before, &after),
+            vec![LocalWatchChange::ProfileDirsRemoved(vec!["方案A".into()])]
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_watcher_reconciles_externally_deleted_profile_dirs() {
+        let src = include_str!("app.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            code.contains("Self::capture_profile_dirs(&game_path)")
+                && code.contains("LocalWatchChange::ProfileDirsRemoved("),
+            "本地轮询必须同时快照 KMProfiles 下的方案目录"
+        );
+        let start = code
+            .find("fn start_local_watcher(")
+            .expect("应有本地轮询");
+        let end = code[start..]
+            .find("/// 真正把主窗口切到目标游戏")
+            .map(|offset| start + offset)
+            .unwrap_or(code.len());
+        let watcher = &code[start..end];
+        assert!(
+            watcher.contains("this.reconcile_removed_profile_dirs(&removed_profile_dirs)"),
+            "轮询发现方案目录消失后应调用方案记录同步"
+        );
+        let reconcile_start = code
+            .find("fn reconcile_removed_profile_dirs(")
+            .expect("应有外部删除方案目录时的同步入口");
+        let reconcile_end = code[reconcile_start..]
+            .find("pub fn delete_hollow_profiles(")
+            .map(|offset| reconcile_start + offset)
+            .unwrap_or(code.len());
+        let reconcile = &code[reconcile_start..reconcile_end];
+        for needle in [
+            "crate::backend::paths::profile_dir(root, &p.name).exists()",
+            ".hollow_profiles",
+            ".retain(|p| !gone.iter().any(|name| name == &p.name))",
+            "profile_store::ensure_layout(",
+            "profiles::DEFAULT_PROFILE_NAME",
+            "self.state.hollow_current_profile = self.state.hollow_applied_profile.clone()",
+            "self.state.save_profiles()",
+        ] {
+            assert!(reconcile.contains(needle), "方案目录外部删除同步缺少: {needle}");
+        }
+        assert!(
+            !reconcile.contains("restore_plain_mods("),
+            "方案目录外部删除后不应回到普通模式，应补回默认方案"
+        );
     }
 
     #[test]
@@ -8215,13 +10028,13 @@ mod tests {
     fn auto_detect_buttons_are_game_specific() {
         let hollow_page = include_str!("pages/home.rs");
         let hollow_code = hollow_page.split("#[cfg(test)]").next().unwrap_or(hollow_page);
-        assert!(hollow_code.contains("btn(\"自动检测\""), "空洞骑士首页应有自动检测按钮");
+        assert!(hollow_code.contains("btn_icon(\"自动检测\", \"refresh\", Btn::Subtle)"), "空洞骑士首页应有自动检测按钮");
         assert!(hollow_code.contains("auto_detect_hollow_dirs(cx)"));
         assert!(!hollow_code.contains("auto_detect_silksong_dirs(cx)"));
 
         let silk_page = include_str!("pages/silksong.rs");
         let silk_code = silk_page.split("#[cfg(test)]").next().unwrap_or(silk_page);
-        assert!(silk_code.contains("btn(\"自动检测\""), "丝之歌首页应有自动检测按钮");
+        assert!(silk_code.contains("btn_icon(\"自动检测\", \"refresh\", Btn::Subtle)"), "丝之歌首页应有自动检测按钮");
         assert!(silk_code.contains("auto_detect_silksong_dirs(cx)"));
         assert!(!silk_code.contains("auto_detect_hollow_dirs(cx)"));
 
@@ -8488,7 +10301,7 @@ mod tests {
         let widgets = include_str!("widgets.rs");
         let widgets_code = widgets.split("#[cfg(test)]").next().unwrap_or(widgets);
         assert!(widgets_code.contains("pub fn installed_dot("));
-        assert!(widgets_code.contains("icon(\"check\", 10., 0xFFFFFF)"));
+        assert!(widgets_code.contains("icon(\"check\", 10., INSTALLED_FG)"));
     }
 
     #[test]
@@ -8546,7 +10359,7 @@ mod tests {
         assert!(app_code.contains("fn fit_image_size("));
         assert!(app_code.contains("fn note_image_size_from_bytes("));
         assert!(app_code.contains("pub(crate) fn note_image_display_size("));
-        assert!(app_code.contains("note_image_display_size(&url, 180., 140.)"));
+        assert!(app_code.contains(".w(px(130.))") && app_code.contains(".h(px(90.))"));
 
         let add_at = app_code.find("fn add_note_image_url(").unwrap();
         let add_end = app_code[add_at..]
@@ -8581,7 +10394,10 @@ mod tests {
         assert!(overlay.contains("note_text_field"), "必须是单一纯文字输入框");
         assert!(overlay.contains("note_image_urls"), "图片集中放在输入框下方");
         assert!(overlay.contains("note-remove-image"), "图片右上角 X 删除按钮必须存在");
-        assert!(overlay.contains(".flex_wrap()"), "图片集中区用网格流式排列");
+        assert!(
+            overlay.contains(".flex_nowrap()") && overlay.contains(".overflow_x_scroll()"),
+            "图片集中区单行横向滚动"
+        );
         assert!(!overlay.contains("toggle_note_image_selection"), "图片不再支持选中态");
 
         let text_area = include_str!("text_area.rs");
@@ -8778,6 +10594,15 @@ mod tests {
             assert!(!hero.contains("badge("), "{page} HERO 不该再显示徽标");
             assert!(!hero.contains("hero_metric("), "{page} HERO 不该再显示统计块");
             assert!(!hero.contains("linear_gradient"), "{page} HERO 不能再用大面积渐变");
+            let bar_color = if page == "home" { "rgb(ACCENT)" } else { "rgb(VIOLET)" };
+            assert!(
+                hero.contains(".border_l_4()") && hero.contains(&format!(".border_color({bar_color})")),
+                "{page} HERO 左侧色条应画在卡片左边框上（4px，HK ACCENT / 丝之歌 VIOLET）"
+            );
+            assert!(
+                !hero.contains(".w(px(4.))"),
+                "{page} HERO 色条不能再做绝对定位内缩色块，否则会被卡片边框裁短"
+            );
             assert!(code.contains("path_setting_row("), "{page} 必须复用统一路径行");
             assert!(!code.contains("paths::notes_file("), "{page} 必须显示覆盖后的实际路径");
             // 笔记/图片/缓存路径只留“打开”，不再有更改与恢复默认（按按钮 id 精确断言）。
@@ -8802,10 +10627,19 @@ mod tests {
             assert!(silk.contains(id), "丝之歌 HERO 缺少 {id}");
         }
 
-        // 只保留“打开”按钮；更改/恢复默认按钮必须彻底消失。
-        for id in ["btn-hk-note-file-open", "btn-note-images-open", "btn-dl-open"] {
+        // 只保留“打开”按钮；更改/恢复默认按钮必须彻底消失。每个路径都有打开按钮。
+        for id in [
+            "btn-hk-game-dir-open", "btn-hk-profiles-open", "btn-hk-profiles-file-open",
+            "btn-hk-favorites-open", "btn-hk-note-file-open", "btn-note-images-open",
+            "btn-dl-open",
+        ] {
             assert!(home.contains(id), "首页缺少 {id}");
         }
+        assert_eq!(
+            home.matches("btn_icon(\"打开\", \"file\"").count(),
+            3,
+            "首页方案数据/收藏夹/笔记的打开按钮必须用文件图标"
+        );
         for id in [
             "btn-hk-note-file-change", "btn-hk-note-file-reset",
             "btn-note-images-change", "btn-note-images-reset", "btn-dl-change",
@@ -8813,10 +10647,17 @@ mod tests {
             assert!(!home.contains(id), "首页不应再有 {id}");
         }
         for id in [
-            "silk-btn-note-file-open", "silk-btn-note-images-open", "silk-btn-dl-open",
+            "silk-btn-game-dir-open", "silk-btn-plugins-open", "silk-btn-profiles-open",
+            "silk-btn-profiles-file-open", "silk-btn-favorites-open", "silk-btn-note-file-open",
+            "silk-btn-note-images-open", "silk-btn-dl-open",
         ] {
             assert!(silk.contains(id), "丝之歌首页缺少 {id}");
         }
+        assert_eq!(
+            silk.matches("btn_icon(\"打开\", \"file\"").count(),
+            3,
+            "丝之歌方案数据/收藏夹/笔记的打开按钮必须用文件图标"
+        );
         for id in [
             "silk-btn-note-file-change", "silk-btn-note-file-reset",
             "silk-btn-note-images-change", "silk-btn-note-images-reset", "silk-btn-dl-change",

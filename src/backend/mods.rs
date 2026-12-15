@@ -1004,6 +1004,7 @@ mod tests {
         std::fs::write(mods.join("Online").join("online.dll"), b"dll").unwrap();
         std::fs::create_dir_all(mods.join("Manual")).unwrap();
         std::fs::write(mods.join("Manual").join("manual.dll"), b"dll").unwrap();
+        std::fs::create_dir_all(metadata_file(&root).parent().unwrap()).unwrap();
         std::fs::write(
             metadata_file(&root),
             r#"{"Online":{"version":"2.0.0","package_sha256":"ABC"}}"#,
@@ -1046,6 +1047,7 @@ mod tests {
         let dir = mods_dir(&root).join("Beta");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("main.dll"), b"dll").unwrap();
+        std::fs::create_dir_all(metadata_file(&root).parent().unwrap()).unwrap();
         std::fs::write(
             metadata_file(&root),
             r#"{"Beta":{"version":"1.0","package_sha256":"ABC"}}"#,
@@ -1191,8 +1193,7 @@ mod tests {
     #[test]
     fn old_string_notes_are_still_readable() {
         let root = temp_root("notes-legacy");
-        let mods = mods_dir(&root);
-        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::create_dir_all(notes_file(&root).parent().unwrap()).unwrap();
         std::fs::write(
             notes_file(&root),
             r#"{"Alpha":"旧版纯文本笔记"}"#,

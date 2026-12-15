@@ -10,7 +10,7 @@ pub const UI_FONT: &str = "Microsoft YaHei UI";
 /// 等宽字体，用于路径、版本号与日志。
 pub const MONO_FONT: &str = "Cascadia Mono";
 
-// 表面
+// 表面：保持空洞骑士原有冷蓝黑配色，不随 SpaceKnife 改色。
 pub const BG: u32 = 0x0A0C12;
 pub const BG_SOFT: u32 = 0x0D1018;
 pub const SIDEBAR: u32 = 0x0C0F17;
@@ -19,30 +19,50 @@ pub const PANEL_HOVER: u32 = 0x18202E;
 pub const RAISED: u32 = 0x1B2333;
 pub const BORDER: u32 = 0x1F2836;
 pub const BORDER_STRONG: u32 = 0x2E3A4E;
+/// 输入框底：沿用空洞骑士原始深色。
+pub const FIELD: u32 = 0x0A0C12;
+/// 菜单、提示卡与对话框的浮层底。
+pub const OVERLAY: u32 = 0x121722;
+/// 禁用实心按钮底。
+pub const ACTIVE: u32 = 0x0D1018;
 
-// 文字
+// 文字：保持空洞骑士原始冷白 / 冷灰层级。
 pub const TEXT: u32 = 0xE9EEF8;
 pub const TEXT_MUTED: u32 = 0x9AA7BF;
 pub const TEXT_FAINT: u32 = 0x5F6C84;
+pub const TEXT_DISABLED: u32 = 0x5F6C84;
+pub const ON_ACCENT: u32 = 0xFFFFFF;
 
-// 强调
+// 强调：空洞骑士冷蓝原值。
 pub const ACCENT: u32 = 0x5B8CFF;
 pub const ACCENT_HOVER: u32 = 0x7CA2FF;
 pub const ACCENT_DEEP: u32 = 0x3C67DE;
 pub const ACCENT_SOFT: u32 = 0x17243C;
+pub const ACCENT_SOFT_HOVER: u32 = 0x2B4376;
 pub const VIOLET: u32 = 0x9C7BFF;
 pub const VIOLET_SOFT: u32 = 0x241C3D;
 pub const CYAN: u32 = 0x43D3E8;
 pub const CYAN_SOFT: u32 = 0x102B33;
 
-// 语义
+// 语义色：空洞骑士原值。
 pub const SUCCESS: u32 = 0x45C98C;
 pub const SUCCESS_SOFT: u32 = 0x12291F;
+pub const SUCCESS_SOFT_HOVER: u32 = 0x215940;
+/// 在线页「已安装」状态：绿色实心 + 深色字，避免深绿底看不清。
+pub const INSTALLED_BG: u32 = SUCCESS;
+pub const INSTALLED_FG: u32 = 0x08120D;
 pub const WARNING: u32 = 0xE9B04C;
 pub const WARNING_SOFT: u32 = 0x2B2314;
+pub const WARNING_SOFT_HOVER: u32 = 0x644D25;
+/// 实色按钮：安装（亮蓝）/ 更新（橙），两套主题共用，不参与丝之歌映射。
+pub const INSTALL_BG: u32 = 0x2E7DFF;
+pub const INSTALL_BG_HOVER: u32 = 0x4A91FF;
+pub const WARNING_BTN_BG: u32 = 0xE07B1F;
+pub const WARNING_BTN_BG_HOVER: u32 = 0xF08E2E;
 pub const DANGER: u32 = 0xF0616A;
 pub const DANGER_DEEP: u32 = 0xCF414B;
 pub const DANGER_SOFT: u32 = 0x2E181C;
+pub const DANGER_SOFT_HOVER: u32 = 0x682E33;
 pub const PINK: u32 = 0xF07FB4;
 pub const PINK_SOFT: u32 = 0x2C1624;
 pub const ORANGE: u32 = 0xF2995A;
@@ -52,11 +72,20 @@ pub const ORANGE_SOFT: u32 = 0x2C1E12;
 pub const TEAL: u32 = 0x3FD3C4;
 pub const TEAL_SOFT: u32 = 0x0F2A29;
 
-// 圆角
-pub const R_SM: f32 = 6.0;
-pub const R_MD: f32 = 8.0;
-pub const R_LG: f32 = 12.0;
-pub const R_XL: f32 = 16.0;
+/// 滚动条滑块：保持原冷蓝半透明观感所需的底色。
+pub const SCROLL_THUMB: u32 = 0x9AB4FF;
+pub const SCROLL_THUMB_HOVER: u32 = 0xB8C8FF;
+
+/// 给主题感知色附加 alpha，低 8 位保持透明度。
+pub const fn with_alpha(hex: u32, alpha: u8) -> u32 {
+    (hex << 8) | alpha as u32
+}
+
+// 圆角：2 / 4 / 6 / 8，与 SpaceKnife radius.xs..lg 一致。
+pub const R_SM: f32 = 4.0;
+pub const R_MD: f32 = 6.0;
+pub const R_LG: f32 = 8.0;
+pub const R_XL: f32 = 8.0;
 
 // 字号
 pub const FS_XS: f32 = 11.0;
@@ -138,14 +167,19 @@ pub fn is_silk_theme() -> bool {
     SILK_THEME.load(Ordering::Relaxed)
 }
 
+/// 当前帧渲染使用的主题（圆形揭示过渡期间以线程局部覆盖为准）。
+pub fn current_theme_is_silk() -> bool {
+    active_is_silk()
+}
+
 /// 冷蓝 → 深红配色映射（精确值 → 精确值）。未列出的颜色原样返回。
 fn silk_color(hex: u32) -> u32 {
     match hex {
-        // 表面：冷蓝黑 → 暗红黑
-        BG => 0x120B0E,
-        BG_SOFT => 0x170D11,
+        // 表面：冷蓝黑 → 暗红黑（恢复空洞骑士原值后再映射）
+        BG | FIELD => 0x120B0E,
+        BG_SOFT | ACTIVE => 0x170D11,
         SIDEBAR => 0x140B0F,
-        PANEL => 0x1D1014,
+        PANEL | OVERLAY => 0x1D1014,
         PANEL_HOVER => 0x27151A,
         RAISED => 0x2A171C,
         BORDER => 0x341B21,
@@ -153,19 +187,35 @@ fn silk_color(hex: u32) -> u32 {
         // 文字：冷白 → 暖白（带一点红）
         TEXT => 0xF7EDF0,
         TEXT_MUTED => 0xBCA4AB,
-        TEXT_FAINT => 0x866E76,
+        TEXT_FAINT | TEXT_DISABLED => 0x866E76,
         // 强调：冷蓝 → 亮红；hover/深/软 配套
         ACCENT => 0xF2544E,
         ACCENT_HOVER => 0xFF746E,
         ACCENT_DEEP => 0xC93A3A,
         ACCENT_SOFT => 0x3A181D,
-        // 副强调：紫 → 橙红
+        ACCENT_SOFT_HOVER => 0x712A2C,
+        // 副强调：紫 → 橙红，青 → 天蓝
         VIOLET => 0xFF8A5B,
         VIOLET_SOFT => 0x3A1F17,
-        // 青 → 琥珀（否则在深红底上突兀）
-        CYAN => 0xF0B95B,
-        CYAN_SOFT => 0x33260F,
-        // 历史硬编码的冷蓝色值：一并转红，避免输入框光标、滚动条和筛选 hover 残留蓝色。
+        CYAN => 0x72C6F2,
+        CYAN_SOFT => 0x132836,
+        // 语义色：空洞骑士绿/金保持不变语义；丝之歌改用莓果粉 / 柔橙，去掉绿金紫。
+        SUCCESS => 0xEC6F8E,
+        SUCCESS_SOFT => 0x31171F,
+        SUCCESS_SOFT_HOVER => 0x562834,
+        INSTALLED_FG => 0x280C14,
+        WARNING => 0xFF9A6B,
+        WARNING_SOFT => 0x38201A,
+        WARNING_SOFT_HOVER => 0x5E372A,
+        // 滚动条亮蓝 → 暗红亮色
+        SCROLL_THUMB_HOVER => 0xFFC0B8,
+        // 方案卡主题令牌：HK 蓝灰 → SS 莓果红棕（与组件库 --profile-* 一致）
+        0x171A21 => 0x211216,
+        0x2A2F3A => 0x341B21,
+        0x3A4150 => 0x4A2830,
+        0xE6E8EC => 0xF7EDF0,
+        0x9AA3B2 => 0xBCA4AB,
+        // 历史硬编码的冷蓝色值：一并转红，避免旧输入框光标等残留蓝色。
         0x4C8DFF => 0xF2544E,
         0x9AB4FF => 0xF7A8A0,
         0x20345A => 0x5A1F24,
@@ -208,11 +258,19 @@ mod theme_tests {
     fn silk_mapping_only_touches_palette() {
         assert_ne!(silk_color(BG), BG);
         assert_ne!(silk_color(ACCENT), ACCENT);
-        // 语义色不变
-        assert_eq!(silk_color(SUCCESS), SUCCESS);
+        // 语义色：丝之歌换成莓果粉 / 柔橙，危险红保持不变
+        assert_eq!(silk_color(SUCCESS), 0xEC6F8E);
+        assert_eq!(silk_color(WARNING), 0xFF9A6B);
         assert_eq!(silk_color(DANGER), DANGER);
+        assert_eq!(silk_color(CYAN), 0x72C6F2);
         // 未知色不变
         assert_eq!(silk_color(0x123456), 0x123456);
+        // 方案卡令牌：SS 莓果红棕配色
+        assert_eq!(silk_color(0x171A21), 0x211216);
+        assert_eq!(silk_color(0x2A2F3A), 0x341B21);
+        assert_eq!(silk_color(0x3A4150), 0x4A2830);
+        assert_eq!(silk_color(0xE6E8EC), 0xF7EDF0);
+        assert_eq!(silk_color(0x9AA3B2), 0xBCA4AB);
     }
 
     #[test]

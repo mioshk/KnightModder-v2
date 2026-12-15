@@ -98,9 +98,7 @@ impl AppRoot {
                                 let star_name = name.clone();
                                 let make_star = move |cx: &mut Context<Self>| -> AnyElement {
                                     let clicked_key = star_name.clone();
-                                    btn(if is_fav { "★" } else { "☆" }, Btn::Subtle)
-                                        .w(px(30.))
-                                        .text_color(if is_fav { rgb(ACCENT) } else { rgb(TEXT_MUTED) })
+                                    btn_row_star(is_fav)
                                         .id(("online-star", index))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let key = crate::state::AppState::hk_favorite_key(&clicked_key);
@@ -111,14 +109,13 @@ impl AppRoot {
                                             }
                                             cx.notify();
                                         }))
+                                        .flex_shrink_0()
                                         .into_any_element()
                                 };
                                 let has_task = task.is_some();
-                                let outer_star: AnyElement = if has_task {
-                                    div().w(px(0.)).into_any_element()
-                                } else {
-                                    make_star(cx)
-                                };
+                                // 非下载态才在行尾放收藏星标；下载态星标收进操作区，
+                                // 不占额外间距，给进度和安装按钮留出宽度。
+                                let outer_star: AnyElement = make_star(cx);
                                 // 行内动作：装 / 更新 / 自己的进度和暂停取消按钮。
                                 // 按钮与「选中区」是兄弟节点（父子都挂 click 时
                                 // gpui 的嵌套行为不可靠，实测常只有一层能收到事件）。
@@ -128,25 +125,33 @@ impl AppRoot {
                                     let cancel_key = name.clone();
                                     row()
                                         .gap(px(6.))
-                                        .flex_shrink_0()
+                                        // 抽屉打开后列表变窄：整组操作区可收缩，
+                                        // 进度条让出宽度，保证最右「安装中」按钮始终完整可见。
+                                        .flex_initial()
+                                        .min_w(px(0.))
                                         .items_center()
                                         .child(
                                             div()
                                                 .w(px(140.))
-                                                .flex_shrink_0()
+                                                .min_w(px(0.))
+                                                .flex_shrink()
                                                 .child(task_progress(&task)),
                                         )
                                         .child(
-                                            btn(if task.paused { "继续" } else { "暂停" }, Btn::Subtle)
-                                                .w(px(48.))
-                                                .id(("online-pause", index))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.toggle_online_pause(pause_key.clone(), cx);
-                                                })),
+                                            btn_row_icon(
+                                                if task.paused { "继续" } else { "暂停" },
+                                                if task.paused { "play" } else { "pause" },
+                                                Btn::Control,
+                                            )
+                                            .flex_shrink_0()
+                                            .id(("online-pause", index))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_online_pause(pause_key.clone(), cx);
+                                            })),
                                         )
                                         .child(
-                                            btn("取消", Btn::Subtle)
-                                                .w(px(48.))
+                                            btn_row_icon("取消", "close", Btn::Control)
+                                                .flex_shrink_0()
                                                 .id(("online-cancel", index))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.cancel_online(cancel_key.clone(), cx);
@@ -154,15 +159,13 @@ impl AppRoot {
                                         )
                                         .child(make_star(cx))
                                         .child(
-                                            btn_disabled("安装中")
-                                                .w(px(64.))
-                                                .text_color(rgb(ACCENT))
+                                            btn_row_disabled("安装中", "download", true)
+                                                .flex_shrink_0()
                                                 .id(action_id),
                                         )
                                         .into_any_element()
                                 } else if update_to.is_some() {
-                                    btn("更新", Btn::Warning)
-                                        .w(px(64.))
+                                    btn_row_icon("更新", "refresh", Btn::Warning)
                                         .id(action_id)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.install_online(index, cx);
@@ -170,14 +173,11 @@ impl AppRoot {
                                         }))
                                         .into_any_element()
                                 } else if installed.is_some() {
-                                    btn_disabled("已安装")
-                                        .w(px(64.))
-                                        .text_color(rgb(SUCCESS))
+                                    btn_row_icon("已安装", "check", Btn::Success)
                                         .id(action_id)
                                         .into_any_element()
                                 } else {
-                                    btn("安装", Btn::Primary)
-                                        .w(px(64.))
+                                    btn_row_icon("安装", "download", Btn::Install)
                                         .id(action_id)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.install_online(index, cx);
@@ -192,6 +192,7 @@ impl AppRoot {
                                         .w_full()
                                         .h(px(54.))
                                         .px(px(10.))
+                                        .gap(px(10.))
                                         .rounded(px(R_MD))
                                         .when(selected, |d| {
                                             d.bg(rgb(ACCENT_SOFT))
@@ -203,8 +204,10 @@ impl AppRoot {
                                             row()
                                                 .id(("online-row-pick", index))
                                                 .flex_1()
+                                                .min_w(px(0.))
                                                 .h_full()
                                                 .gap(px(10.))
+                                                .overflow_hidden()
                                                 .cursor_pointer()
                                                 .child(
                                                     col()
@@ -272,10 +275,7 @@ impl AppRoot {
                                                     cx.notify();
                                                 })),
                                         )
-                                        .child(div().w(px(4.)).flex_shrink_0())
-                                        .child(outer_star)
-                                        // 收藏星标与安装按钮之间留出间距，避免紧贴（与丝之歌在线页一致）。
-                                        .child(div().w(px(8.)).flex_shrink_0())
+                                        .when(!has_task, |d| d.child(outer_star))
                                         .child(action)
                                         .into_any_element(),
                                 );
@@ -331,10 +331,9 @@ impl AppRoot {
                                     .gap(px(8.))
                                     .items_center()
                                     .child(
-                                        btn_icon(
+                                        btn_toolbar_icon(
                                             format!("排序：{}  ▾", self.state.online_sort.label()),
                                             "sliders",
-                                            Btn::Subtle,
                                         )
                                         .id("btn-online-sort")
                                         .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
@@ -350,14 +349,13 @@ impl AppRoot {
                                         })),
                                     )
                                     .child(
-                                        btn_icon(
+                                        btn_toolbar_icon(
                                             if active_filters == 0 {
                                                 "筛选  ▾".to_string()
                                             } else {
                                                 format!("筛选 {}  ▾", active_filters)
                                             },
                                             "box",
-                                            Btn::Subtle,
                                         )
                                         .id("btn-online-filter")
                                         .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
@@ -373,15 +371,10 @@ impl AppRoot {
                                         })),
                                     )
                                     .child(
-                                        btn(
-                                            if self.state.favorites_only { "★ 收藏夹" } else { "☆ 收藏夹" },
-                                            Btn::Subtle,
+                                        btn_favorite(
+                                            self.state.favorites_only,
+                                            self.state.favorite_count(false),
                                         )
-                                        .text_color(if self.state.favorites_only {
-                                            rgb(ACCENT)
-                                        } else {
-                                            rgb(0xFFFFFF)
-                                        })
                                         .id("btn-online-favorites")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.state.favorites_only = !this.state.favorites_only;
@@ -389,10 +382,9 @@ impl AppRoot {
                                         })),
                                     )
                                     .child(
-                                        btn_icon(
+                                        btn_toolbar_icon(
                                             if loading { "拉取中…" } else { "刷新数据" },
                                             "refresh",
-                                            Btn::Subtle,
                                         )
                                         .id("btn-online-refresh")
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -694,7 +686,7 @@ impl AppRoot {
                                 ACCENT_SOFT,
                             ))
                             .when(installed.is_some(), |d| {
-                                d.child(badge("已安装", SUCCESS, SUCCESS_SOFT))
+                                d.child(badge("已安装", INSTALLED_FG, INSTALLED_BG))
                             })
                             .when(update_to.is_some(), |d| {
                                 let update = update_to.clone().unwrap_or_default();
@@ -756,16 +748,24 @@ impl AppRoot {
                             .items_center()
                             .child(div().flex_1())
                             .child(
-                                btn(if paused { "继续" } else { "暂停" }, Btn::Subtle)
-                                    .w(px(72.))
-                                    .id("online-detail-pause")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_online_pause(pause_key.clone(), cx);
-                                    })),
+                                btn_icon(
+                                    if paused { "继续" } else { "暂停" },
+                                    if paused { "play" } else { "pause" },
+                                    Btn::Control,
+                                )
+                                .flex_1()
+                                .h(px(34.))
+                                .rounded(px(7.))
+                                .id("online-detail-pause")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_online_pause(pause_key.clone(), cx);
+                                })),
                             )
                             .child(
-                                btn("取消", Btn::Subtle)
-                                    .w(px(72.))
+                                btn_icon("取消", "close", Btn::Control)
+                                    .flex_1()
+                                    .h(px(34.))
+                                    .rounded(px(7.))
                                     .id("online-detail-cancel")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.cancel_online(cancel_key.clone(), cx);
@@ -776,6 +776,8 @@ impl AppRoot {
             } else if let Some(update) = update_to.clone() {
                 if can_install {
                     btn_icon(format!("更新到 v{update}"), "download", Btn::Warning)
+                        .h(px(34.))
+                        .rounded(px(7.))
                         .w_full()
                         .id("online-detail-install")
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -785,19 +787,24 @@ impl AppRoot {
                         .into_any_element()
                 } else {
                     btn_disabled_icon(install_disabled_hint, "download")
+                        .h(px(34.))
+                        .rounded(px(7.))
                         .w_full()
                         .id("online-detail-install")
                         .into_any_element()
                 }
             } else if installed.is_some() {
-                btn_disabled("已安装")
+                btn_icon("已安装", "check", Btn::Success)
+                    .h(px(34.))
+                    .rounded(px(7.))
                     .w_full()
-                    .text_color(rgb(SUCCESS))
                     .id("online-detail-install")
                     .into_any_element()
             } else if can_install {
                 let install_index = selected_index;
-                btn_icon("安装", "download", Btn::Primary)
+                btn_icon("安装", "download", Btn::Install)
+                    .h(px(34.))
+                    .rounded(px(7.))
                     .w_full()
                     .id("online-detail-install")
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -807,6 +814,8 @@ impl AppRoot {
                     .into_any_element()
             } else {
                 btn_disabled_icon(install_disabled_hint, "download")
+                    .h(px(34.))
+                    .rounded(px(7.))
                     .w_full()
                     .id("online-detail-install")
                     .into_any_element()
@@ -815,6 +824,8 @@ impl AppRoot {
                 let repo = repository.clone();
                 actions.child(
                     btn_icon("在 GitHub 打开", "external", Btn::Subtle)
+                        .h(px(34.))
+                        .rounded(px(7.))
                         .w_full()
                         .id("online-detail-open")
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -837,6 +848,8 @@ impl AppRoot {
                     "sparkle",
                     Btn::Subtle,
                 )
+                .h(px(34.))
+                .rounded(px(7.))
                 .w_full()
                 .id("hollow-detail-translate")
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -871,12 +884,14 @@ mod tests {
         let block = &code[start..end];
         let progress = block.find("task_progress").expect("下载态应有进度");
         let pause = block.find("if task.paused").expect("下载态应有暂停按钮");
-        let cancel = block.find("btn(\"取消\"").expect("下载态应有取消按钮");
+        let cancel = block
+            .find("btn_row_icon(\"取消\", \"close\", Btn::Control)")
+            .expect("下载态应有取消按钮");
         let star = block
             .find("make_star(cx)")
             .expect("下载态收藏星标应在操作区内");
         let installing = block
-            .find("btn_disabled(\"安装中\")")
+            .find("btn_row_disabled(\"安装中\", \"download\", true)")
             .expect("最右按钮应改为安装中");
         assert!(
             progress < pause && pause < cancel && cancel < star && star < installing,
@@ -892,15 +907,22 @@ mod tests {
     fn online_favorite_star_keeps_gap_from_install_button() {
         let code = include_str!("online.rs");
         let code = code.split("#[cfg(test)]").next().unwrap_or(code);
+        let row_start = code
+            .find(".id((\"online-row\", index))")
+            .expect("列表行应有外壳");
+        let row_shell = &code[row_start..code.find(".child(outer_star)").unwrap_or(code.len())];
+        assert!(
+            row_shell.contains(".gap(px(10.))"),
+            "行外壳统一 gap 10，收藏星标与安装按钮不再额外塞占位 div"
+        );
         let star_at = code
             .find(".child(outer_star)")
             .expect("列表行应有收藏星标");
         let after = &code[star_at..];
         let install_at = after.find(".child(action)").expect("星标后应紧跟安装按钮");
-        let between = &after[..install_at];
         assert!(
-            between.contains("div().w(px(8.))"),
-            "收藏星标与安装按钮之间须留间距，不能紧贴"
+            !after[..install_at].contains("div().w(px("),
+            "间距由行外壳 gap 统一提供，不能再夹占位 div"
         );
     }
 
@@ -1068,9 +1090,9 @@ mod tests {
         );
         for needle in [
             ".w_full()",
-            "btn_icon(\"安装\", \"download\", Btn::Primary)",
+            "btn_icon(\"安装\", \"download\", Btn::Install)",
             "btn_icon(format!(\"更新到 v{update}\"), \"download\", Btn::Warning)",
-            "btn_disabled(\"已安装\")",
+            "btn_icon(\"已安装\", \"check\", Btn::Success)",
             ".id(\"online-detail-install\")",
             "btn_icon(\"在 GitHub 打开\", \"external\", Btn::Subtle)",
             ".id(\"online-detail-open\")",

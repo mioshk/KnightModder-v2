@@ -63,9 +63,16 @@ pub struct TextField {
     marked_range: Option<Range<usize>>,
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
+    /// 文本超出输入框宽度时的横向滚动偏移，让光标始终留在可视范围内。
+    last_scroll: Pixels,
     is_selecting: bool,
     /// 右侧留给搜索框清除按钮的空间，普通输入框为 0。
     right_padding: Pixels,
+    /// 输入框高度、左侧内边距、字号和字重；方案卡内联编辑时会调成更紧凑的尺寸。
+    height: Pixels,
+    left_padding: Pixels,
+    text_size: f32,
+    font_weight: FontWeight,
 }
 
 impl TextField {
@@ -79,9 +86,29 @@ impl TextField {
             marked_range: None,
             last_layout: None,
             last_bounds: None,
+            last_scroll: px(0.),
             is_selecting: false,
             right_padding: px(0.),
+            height: px(32.),
+            left_padding: px(10.),
+            text_size: FS_BASE,
+            font_weight: FontWeight::NORMAL,
         }
+    }
+
+    /// 方案卡内联编辑用的紧凑尺寸：高度、字号、左侧内边距和字重都可单独指定。
+    pub fn with_dense(
+        mut self,
+        height: Pixels,
+        text_size: f32,
+        left_padding: Pixels,
+        font_weight: FontWeight,
+    ) -> Self {
+        self.height = height;
+        self.text_size = text_size;
+        self.left_padding = left_padding;
+        self.font_weight = font_weight;
+        self
     }
 
     /// 为搜索框末尾的清除按钮留出空间，文字不会被圆形按钮盖住。
@@ -244,7 +271,7 @@ impl TextField {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left())
+        line.closest_index_for_x(position.x - bounds.left() + self.last_scroll)
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -410,11 +437,11 @@ impl EntityInputHandler for TextField {
         let range = self.range_from_utf16(&range_utf16);
         Some(Bounds::from_corners(
             point(
-                bounds.left() + last_layout.x_for_index(range.start),
+                bounds.left() + last_layout.x_for_index(range.start) - self.last_scroll,
                 bounds.top(),
             ),
             point(
-                bounds.left() + last_layout.x_for_index(range.end),
+                bounds.left() + last_layout.x_for_index(range.end) - self.last_scroll,
                 bounds.bottom(),
             ),
         ))
@@ -428,7 +455,7 @@ impl EntityInputHandler for TextField {
     ) -> Option<usize> {
         let line_point = self.last_bounds?.localize(&point)?;
         let last_layout = self.last_layout.as_ref()?;
-        let utf8_index = last_layout.index_for_x(point.x - line_point.x)?;
+        let utf8_index = last_layout.index_for_x(point.x - line_point.x + self.last_scroll)?;
         Some(self.offset_to_utf16(utf8_index))
     }
 }
@@ -441,6 +468,8 @@ struct PrepaintState {
     line: Option<ShapedLine>,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
+    /// 文本超宽时整体左移的距离，光标/选区/文字共用。
+    scroll_x: Pixels,
 }
 
 impl IntoElement for TextElement {
@@ -531,13 +560,20 @@ impl Element for TextElement {
             .text_system()
             .shape_line(display_text, font_size, &runs, None);
 
-        let cursor_pos = line.x_for_index(cursor);
+        // 文本超过输入框可视宽度时横向滚动，避免文字冲出边框；
+        // 偏移固定让光标保持在右缘内，光标靠前时自动回到左侧。
+        let view_width = f32::from(bounds.size.width).max(0.);
+        let caret_x = f32::from(line.x_for_index(cursor));
+        let max_scroll = (f32::from(line.width) - view_width).max(0.);
+        let scroll_x = px((caret_x + 2. - view_width).clamp(0., max_scroll));
+
+        let cursor_x = line.x_for_index(cursor) - scroll_x;
         let (selection, cursor) = if selected_range.is_empty() {
             (
                 None,
                 Some(fill(
                     Bounds::new(
-                        point(bounds.left() + cursor_pos, bounds.top()),
+                        point(bounds.left() + cursor_x, bounds.top()),
                         size(px(1.5), bounds.bottom() - bounds.top()),
                     ),
                     rgb(ACCENT),
@@ -548,11 +584,11 @@ impl Element for TextElement {
                 Some(fill(
                     Bounds::from_corners(
                         point(
-                            bounds.left() + line.x_for_index(selected_range.start),
+                            bounds.left() + line.x_for_index(selected_range.start) - scroll_x,
                             bounds.top(),
                         ),
                         point(
-                            bounds.left() + line.x_for_index(selected_range.end),
+                            bounds.left() + line.x_for_index(selected_range.end) - scroll_x,
                             bounds.bottom(),
                         ),
                     ),
@@ -562,7 +598,12 @@ impl Element for TextElement {
             )
         };
 
-        PrepaintState { line: Some(line), cursor, selection }
+        PrepaintState {
+            line: Some(line),
+            cursor,
+            selection,
+            scroll_x,
+        }
     }
 
     fn paint(
@@ -584,9 +625,15 @@ impl Element for TextElement {
         if let Some(selection) = prepaint.selection.take() {
             window.paint_quad(selection);
         }
+        let scroll_x = prepaint.scroll_x;
         let line = prepaint.line.take().expect("text line missing");
-        line.paint(bounds.origin, window.line_height(), window, cx)
-            .ok();
+        line.paint(
+            point(bounds.left() - scroll_x, bounds.top()),
+            window.line_height(),
+            window,
+            cx,
+        )
+        .ok();
 
         let focused = focus_handle.is_focused(window);
         if focused {
@@ -598,6 +645,7 @@ impl Element for TextElement {
         self.input.update(cx, |input, _cx| {
             input.last_layout = Some(line);
             input.last_bounds = Some(bounds);
+            input.last_scroll = scroll_x;
         });
     }
 }
@@ -610,19 +658,20 @@ impl Render for TextField {
             .key_context("TextField")
             .track_focus(&self.focus_handle)
             .cursor(CursorStyle::IBeam)
-            .h(px(30.))
+            .h(self.height)
             .w_full()
-            .pl(px(10.))
+            .pl(self.left_padding)
             .pr(self.right_padding)
             .items_center()
+            .overflow_hidden()
             .rounded(px(R_MD))
             .bg(rgb(BG))
             .border_1()
             .border_color(rgb(if focused { ACCENT } else { BORDER }))
-            .text_size(px(FS_SM))
-            .line_height(px(18.))
+            .text_size(px(self.text_size))
+            .line_height(px(self.text_size + 5.))
             .text_color(rgb(TEXT))
-            .font_weight(FontWeight::NORMAL)
+            .font_weight(self.font_weight)
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::left))

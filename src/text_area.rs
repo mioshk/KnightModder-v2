@@ -10,8 +10,8 @@ use gpui::{
     ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, FontWeight, GlobalElementId, InspectorElementId,
     KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
-    Pixels, Point, Render, ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle,
-    Window,
+    Pixels, Point, Render, SharedString, Style, TextAlign, TextRun, UTF16Selection,
+    UnderlineStyle, Window, WrappedLine,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -113,6 +113,28 @@ fn line_index_for_offset(lines: &[Range<usize>], offset: usize) -> usize {
         .unwrap_or_else(|| lines.len().saturating_sub(1))
 }
 
+/// 一个逻辑行折行后每一视觉行的起始字节（相对逻辑行起点），末尾附逻辑行长度。
+fn row_breaks(line: &WrappedLine) -> Vec<usize> {
+    let mut breaks = Vec::with_capacity(line.wrap_boundaries().len() + 2);
+    breaks.push(0);
+    let runs = line.runs();
+    let line_len = line.len();
+    for boundary in line.wrap_boundaries() {
+        let Some(index) = runs
+            .get(boundary.run_ix)
+            .and_then(|run| run.glyphs.get(boundary.glyph_ix))
+            .map(|glyph| glyph.index.min(line_len))
+        else {
+            continue;
+        };
+        if index > *breaks.last().unwrap_or(&0) && index < line_len {
+            breaks.push(index);
+        }
+    }
+    breaks.push(line_len);
+    breaks
+}
+
 fn offset_for_column(text: &str, line: &Range<usize>, column: usize) -> usize {
     text[line.clone()]
         .char_indices()
@@ -133,8 +155,10 @@ pub struct TextArea {
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
-    last_lines: Vec<ShapedLine>,
+    last_lines: Vec<WrappedLine>,
     line_ranges: Vec<Range<usize>>,
+    /// 每个逻辑行在视觉行里的起始行号，末尾多一个总视觉行数哨兵。
+    last_row_offsets: Vec<usize>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
     /// 分排模式下文字输入框不自己画边框（由弹层统一画）。
@@ -152,10 +176,16 @@ impl TextArea {
             marked_range: None,
             last_lines: Vec::new(),
             line_ranges: Vec::new(),
+            last_row_offsets: Vec::new(),
             last_bounds: None,
             is_selecting: false,
             framed: true,
         }
+    }
+
+    /// 清空内容，新建 / 取消方案编辑时复用同一个输入框。
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.set_content("", cx);
     }
 
     /// 给全局 Ctrl+A 判断焦点用，避免抢走列表的全选。
@@ -238,6 +268,17 @@ impl TextArea {
     }
 
     fn move_vertical(&mut self, delta: isize, selecting: bool, cx: &mut Context<Self>) {
+        // 已渲染过就按折行后的视觉行上下移动，长说明换行后也能逐行走。
+        if self.layout_is_current() {
+            if let Some(target) = self.vertical_target(delta) {
+                if selecting {
+                    self.select_to(target, cx);
+                } else {
+                    self.move_to(target, cx);
+                }
+            }
+            return;
+        }
         let lines = logical_lines(&self.content);
         let offset = self.cursor_offset();
         let current = line_index_for_offset(&lines, offset);
@@ -253,6 +294,62 @@ impl TextArea {
         } else {
             self.move_to(target, cx);
         }
+    }
+
+    fn layout_is_current(&self) -> bool {
+        if self.last_lines.is_empty()
+            || self.line_ranges.is_empty()
+            || self.last_lines.len() != self.line_ranges.len()
+            || self.last_row_offsets.len() != self.line_ranges.len() + 1
+        {
+            return false;
+        }
+        self.line_ranges == logical_lines(&self.content)
+    }
+
+    /// 光标在折行后布局里的全局视觉行号与行内 x 偏移。
+    fn visual_caret(&self, offset: usize) -> Option<(usize, Pixels)> {
+        if self.last_lines.is_empty()
+            || self.line_ranges.is_empty()
+            || self.last_lines.len() != self.line_ranges.len()
+            || self.last_row_offsets.len() != self.line_ranges.len() + 1
+        {
+            return None;
+        }
+        let line_ix = line_index_for_offset(&self.line_ranges, offset)
+            .min(self.last_lines.len().saturating_sub(1));
+        let line_range = &self.line_ranges[line_ix];
+        let shaped = self.last_lines.get(line_ix)?;
+        let rel = offset.clamp(line_range.start, line_range.end) - line_range.start;
+        let rel = rel.min(shaped.len());
+        let pos = shaped.position_for_index(rel, line_height())?;
+        let rows = row_breaks(shaped).len().saturating_sub(1).max(1);
+        let row_in_line = ((pos.y / line_height()).round().max(0.) as usize).min(rows - 1);
+        let row = self.last_row_offsets.get(line_ix).copied()? + row_in_line;
+        Some((row, pos.x))
+    }
+
+    fn vertical_target(&self, delta: isize) -> Option<usize> {
+        let offset = self.cursor_offset();
+        let (row, x) = self.visual_caret(offset)?;
+        let total_rows = *self.last_row_offsets.last()?;
+        let target_row = row as isize + delta;
+        if target_row < 0 || target_row >= total_rows as isize {
+            return None;
+        }
+        let target_row = target_row as usize;
+        let target_line = (0..self.line_ranges.len()).find(|&i| {
+            target_row >= self.last_row_offsets[i] && target_row < self.last_row_offsets[i + 1]
+        })?;
+        let shaped = self.last_lines.get(target_line)?;
+        let rel_row = target_row - self.last_row_offsets[target_line];
+        let y = line_height() * (rel_row as f32 + 0.5);
+        let index = match shaped.index_for_position(point(x, y), line_height()) {
+            Ok(ix) | Err(ix) => ix,
+        };
+        let line_range = &self.line_ranges[target_line];
+        let index = index.min(shaped.len()).min(line_range.len());
+        Some(line_range.start + index)
     }
 
     fn select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
@@ -377,20 +474,41 @@ impl TextArea {
     }
 
     fn index_for_mouse_position(&self, position: Point<Pixels>) -> usize {
-        if self.last_lines.is_empty() || self.line_ranges.is_empty() {
+        if self.last_lines.is_empty()
+            || self.line_ranges.is_empty()
+            || self.last_lines.len() != self.line_ranges.len()
+            || self.last_row_offsets.len() != self.line_ranges.len() + 1
+        {
             return 0;
         }
         let Some(bounds) = self.last_bounds.as_ref() else {
             return 0;
         };
-        let row = ((position.y - bounds.top()) / line_height())
-            .floor()
-            .max(0.) as usize;
-        let row = row.min(self.last_lines.len() - 1);
-        let line_range = &self.line_ranges[row];
+        let total_rows = self.last_row_offsets.last().copied().unwrap_or(0);
+        if total_rows == 0 {
+            return 0;
+        }
+        let y = (position.y - bounds.top()).max(px(0.));
+        let row = ((y / line_height()).floor().max(0.) as usize).min(total_rows - 1);
+        let line_ix = (0..self.line_ranges.len())
+            .find(|&i| row >= self.last_row_offsets[i] && row < self.last_row_offsets[i + 1])
+            .unwrap_or(self.line_ranges.len() - 1)
+            .min(self.last_lines.len() - 1);
+        let line_range = &self.line_ranges[line_ix];
+        let content_len = self.content.len();
+        let line_start = line_range.start.min(content_len);
+        let line_end = line_range.end.min(content_len).max(line_start);
+        let Some(shaped) = self.last_lines.get(line_ix) else {
+            return line_start;
+        };
+        let rel_row = row.saturating_sub(self.last_row_offsets[line_ix]);
         let x = (position.x - bounds.left()).max(px(0.));
-        let index = self.last_lines[row].closest_index_for_x(x).min(line_range.len());
-        (line_range.start + index).min(line_range.end)
+        let y_in_line = line_height() * (rel_row as f32 + 0.5);
+        let index = match shaped.index_for_position(point(x, y_in_line), line_height()) {
+            Ok(ix) | Err(ix) => ix,
+        };
+        let index = index.min(shaped.len()).min(line_end - line_start);
+        line_start + index
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -562,22 +680,71 @@ impl EntityInputHandler for TextArea {
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let range = self.range_from_utf16(&range_utf16);
-        if self.last_lines.is_empty() || self.line_ranges.is_empty() {
+        if self.last_lines.is_empty()
+            || self.line_ranges.is_empty()
+            || self.last_lines.len() != self.line_ranges.len()
+            || self.last_row_offsets.len() != self.line_ranges.len() + 1
+        {
             return None;
         }
-        let row = line_index_for_offset(&self.line_ranges, range.start);
-        let line_range = &self.line_ranges[row];
-        let shaped = &self.last_lines[row];
-        let x1 = shaped.x_for_index(range.start.saturating_sub(line_range.start));
-        let raw_x2 = if range.end <= line_range.end {
-            shaped.x_for_index(range.end - line_range.start)
-        } else {
-            bounds.size.width
-        };
-        let x2 = raw_x2.max(x1).min(bounds.size.width);
+        let start = range.start.min(self.content.len());
+        let line_ix = line_index_for_offset(&self.line_ranges, start)
+            .min(self.last_lines.len().saturating_sub(1));
+        let line_range = &self.line_ranges[line_ix];
+        let shaped = self.last_lines.get(line_ix)?;
+        let line_len = shaped.len();
+        let s = (start.clamp(line_range.start, line_range.end) - line_range.start).min(line_len);
+        let e = (range
+            .end
+            .clamp(range.start, line_range.end)
+            .saturating_sub(line_range.start))
+        .min(line_len);
+        let breaks = row_breaks(shaped);
+        let row_base = self.last_row_offsets.get(line_ix).copied()?;
+        if s >= e {
+            // 空选区只返回光标位置的零宽矩形。
+            let pos = shaped.position_for_index(s, line_height())?;
+            let rows = breaks.len().saturating_sub(1).max(1);
+            let row_in_line = ((pos.y / line_height()).round().max(0.) as usize).min(rows - 1);
+            let top = bounds.top() + line_height() * (row_base + row_in_line) as f32;
+            return Some(Bounds::from_corners(
+                point(bounds.left() + pos.x, top),
+                point(bounds.left() + pos.x, top + line_height()),
+            ));
+        }
+        let mut top_row: Option<usize> = None;
+        let mut bottom_row = 0usize;
+        let mut min_x = px(0.);
+        let mut max_x = px(0.);
+        for row_ix in 0..breaks.len().saturating_sub(1) {
+            let row_start = breaks[row_ix];
+            let row_end = breaks[row_ix + 1];
+            let a = s.max(row_start).min(row_end);
+            let b = e.max(row_start).min(row_end);
+            if a >= b {
+                continue;
+            }
+            let origin_x = shaped.unwrapped_layout.x_for_index(row_start);
+            let x1 = shaped.unwrapped_layout.x_for_index(a) - origin_x;
+            let x2 = shaped.unwrapped_layout.x_for_index(b) - origin_x;
+            let row = row_base + row_ix;
+            if top_row.is_none() {
+                top_row = Some(row);
+                min_x = x1;
+                max_x = x2;
+            } else {
+                max_x = max_x.max(x2);
+            }
+            bottom_row = row;
+        }
+        let top_row = top_row?;
+        let max_x = max_x.min(bounds.size.width);
         Some(Bounds::from_corners(
-            point(bounds.left() + x1, bounds.top() + line_height() * row),
-            point(bounds.left() + x2, bounds.top() + line_height() * (row + 1)),
+            point(bounds.left() + min_x, bounds.top() + line_height() * top_row as f32),
+            point(
+                bounds.left() + max_x,
+                bounds.top() + line_height() * (bottom_row + 1) as f32,
+            ),
         ))
     }
 
@@ -596,8 +763,9 @@ struct TextAreaElement {
 }
 
 struct PrepaintState {
-    lines: Vec<ShapedLine>,
+    lines: Vec<WrappedLine>,
     line_ranges: Vec<Range<usize>>,
+    row_offsets: Vec<usize>,
     cursor: Option<PaintQuad>,
     selections: Vec<PaintQuad>,
 }
@@ -694,56 +862,96 @@ impl Element for TextAreaElement {
             if runs.is_empty() {
                 runs.push(base);
             }
-            lines.push(window.text_system().shape_line(
-                line_text.into(),
-                font_size,
-                &runs,
-                None,
-            ));
+            let wrap_width = bounds.size.width.max(px(1.));
+            let wrapped = window
+                .text_system()
+                .shape_text(line_text.into(), font_size, &runs, Some(wrap_width), None)
+                .ok()
+                .and_then(|mut shaped| shaped.drain(..).next())
+                .unwrap_or_default();
+            lines.push(wrapped);
+        }
+
+        let mut row_offsets = Vec::with_capacity(lines.len() + 1);
+        row_offsets.push(0usize);
+        for line in &lines {
+            let rows = row_breaks(line).len().saturating_sub(1).max(1);
+            let prev = row_offsets.last().copied().unwrap_or(0);
+            row_offsets.push(prev + rows);
         }
 
         let mut selections = Vec::new();
         if !selected_range.is_empty() {
-            for (row, line_range) in line_ranges.iter().enumerate() {
+            for (line_ix, line_range) in line_ranges.iter().enumerate() {
                 let start = selected_range.start.max(line_range.start);
                 let end = selected_range.end.min(line_range.end);
-                if start >= end || row >= lines.len() {
+                if start >= end {
                     continue;
                 }
-                let shaped = &lines[row];
-                let x1 = shaped.x_for_index(start - line_range.start);
-                let x2 = shaped.x_for_index(end - line_range.start);
-                selections.push(fill(
-                    Bounds::from_corners(
-                        point(bounds.left() + x1, bounds.top() + line_height() * row),
-                        point(bounds.left() + x2, bounds.top() + line_height() * (row + 1)),
-                    ),
-                    rgba(0x4C8DFF40),
-                ));
+                let Some(shaped) = lines.get(line_ix) else {
+                    continue;
+                };
+                let line_len = shaped.len();
+                let s = (start - line_range.start).min(line_len);
+                let e = (end - line_range.start).min(line_len);
+                if s >= e {
+                    continue;
+                }
+                let breaks = row_breaks(shaped);
+                let row_base = row_offsets[line_ix];
+                for row_ix in 0..breaks.len().saturating_sub(1) {
+                    let row_start = breaks[row_ix];
+                    let row_end = breaks[row_ix + 1];
+                    let a = s.max(row_start).min(row_end);
+                    let b = e.max(row_start).min(row_end);
+                    if a >= b {
+                        continue;
+                    }
+                    let origin_x = shaped.unwrapped_layout.x_for_index(row_start);
+                    let x1 = shaped.unwrapped_layout.x_for_index(a) - origin_x;
+                    let x2 = shaped.unwrapped_layout.x_for_index(b) - origin_x;
+                    let top = bounds.top() + line_height() * (row_base + row_ix) as f32;
+                    selections.push(fill(
+                        Bounds::from_corners(
+                            point(bounds.left() + x1, top),
+                            point(bounds.left() + x2, top + line_height()),
+                        ),
+                        rgba(0x4C8DFF40),
+                    ));
+                }
             }
         }
 
         let cursor = if selected_range.is_empty() && !show_placeholder {
-            let row = line_index_for_offset(&line_ranges, selected_range.start);
-            if row < lines.len() {
-                let x = lines[row].x_for_index(
-                    selected_range.start.saturating_sub(line_ranges[row].start),
-                );
-                Some(fill(
-                    Bounds::new(
-                        point(bounds.left() + x, bounds.top() + line_height() * row),
-                        size(px(1.5), line_height()),
-                    ),
-                    rgb(ACCENT),
-                ))
-            } else {
-                None
-            }
+            let offset_in_display = selected_range.start.min(display_text.len());
+            let line_ix = line_index_for_offset(&line_ranges, offset_in_display);
+            lines.get(line_ix).and_then(|shaped| {
+                let line_range = &line_ranges[line_ix];
+                let rel =
+                    offset_in_display.clamp(line_range.start, line_range.end) - line_range.start;
+                let rel = rel.min(shaped.len());
+                shaped.position_for_index(rel, line_height()).map(|pos| {
+                    let rows = row_breaks(shaped).len().saturating_sub(1).max(1);
+                    let row_in_line =
+                        ((pos.y / line_height()).round().max(0.) as usize).min(rows - 1);
+                    let row = row_offsets.get(line_ix).copied().unwrap_or(0) + row_in_line;
+                    fill(
+                        Bounds::new(
+                            point(
+                                bounds.left() + pos.x,
+                                bounds.top() + line_height() * row as f32,
+                            ),
+                            size(px(1.5), line_height()),
+                        ),
+                        rgb(ACCENT),
+                    )
+                })
+            })
         } else {
             None
         };
 
-        PrepaintState { lines, line_ranges, cursor, selections }
+        PrepaintState { lines, line_ranges, row_offsets, cursor, selections }
     }
 
     fn paint(
@@ -766,10 +974,14 @@ impl Element for TextAreaElement {
         for selection in prepaint.selections.drain(..) {
             window.paint_quad(selection);
         }
-        for (row, line) in prepaint.lines.iter().enumerate() {
+        for (line_ix, line) in prepaint.lines.iter().enumerate() {
+            let row_base = prepaint.row_offsets.get(line_ix).copied().unwrap_or(0);
+            let origin = point(bounds.left(), bounds.top() + line_height() * row_base as f32);
             line.paint(
-                point(bounds.left(), bounds.top() + line_height() * row),
+                origin,
                 line_height(),
+                TextAlign::Left,
+                Some(bounds),
                 window,
                 cx,
             )
@@ -784,6 +996,7 @@ impl Element for TextAreaElement {
         self.input.update(cx, |input, _cx| {
             input.last_lines = std::mem::take(&mut prepaint.lines);
             input.line_ranges = std::mem::take(&mut prepaint.line_ranges);
+            input.last_row_offsets = std::mem::take(&mut prepaint.row_offsets);
             input.last_bounds = Some(bounds);
         });
     }
@@ -810,7 +1023,7 @@ impl Render for TextArea {
                     .border_1()
                     .border_color(rgb(if focused { ACCENT } else { BORDER }))
             })
-            .text_size(px(FS_SM))
+            .text_size(px(FS_BASE))
             .line_height(line_height())
             .text_color(rgb(TEXT))
             .font_weight(FontWeight::NORMAL)

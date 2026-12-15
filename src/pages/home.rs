@@ -3,7 +3,7 @@ use std::path::Path;
 use gpui::{div, img, prelude::*, px, Context, FontWeight, IntoElement, ObjectFit};
 
 use crate::app::AppRoot;
-use crate::backend::{art, config, mods};
+use crate::backend::{art, config, mods, profiles};
 use crate::theme::*;
 use crate::widgets::*;
 
@@ -44,31 +44,45 @@ impl AppRoot {
             "未选择游戏路径".to_string()
         };
         let image_dir = config::note_images_dir().to_string_lossy().to_string();
+        // 除 config.json 外的配置文件统一放在游戏目录 KMData 下。
+        let data_dir = if has_path {
+            crate::backend::paths::km_data_dir(Path::new(&self.state.game_path))
+                .to_string_lossy()
+                .to_string()
+        } else {
+            "未选择游戏路径".to_string()
+        };
+        // 方案元数据随游戏目录存放，不同位置的 KnightModder 共用同一份方案。
+        let profiles_path = if has_path {
+            profiles::hollow_profiles_path(&self.state.game_path)
+                .to_string_lossy()
+                .to_string()
+        } else {
+            "未选择游戏路径".to_string()
+        };
+        let favorites_path = if has_path {
+            crate::backend::paths::favorites_file(Path::new(&self.state.game_path))
+                .to_string_lossy()
+                .to_string()
+        } else {
+            "未选择游戏路径".to_string()
+        };
 
         // ---------- HERO：游戏图标 + 标题 + 快捷操作 ----------
-        let hero = card()
+        // 左侧 4px 满高色条直接画在卡片左边框上（border-left 4px 等价实现），
+        // 外缘与卡片 8px 圆角一起弯曲，内缘自然收进 4px 边框，HK 用 ACCENT。
+        let hero = div()
             .relative()
             .w_full()
-            .p(px(18.))
-            .gap(px(16.))
+            .rounded(px(R_LG))
             .overflow_hidden()
             .child(
-                div()
-                    .absolute()
-                    .left(px(0.))
-                    .top(px(12.))
-                    .bottom(px(12.))
-                    .w(px(3.))
-                    .rounded_full()
-                    .bg(rgb(if !has_path {
-                        TEXT_FAINT
-                    } else if version_ok {
-                        ACCENT
-                    } else {
-                        DANGER
-                    })),
-            )
-            .child(
+                card()
+                    .w_full()
+                    .p(px(18.))
+                    .pl(px(21.))
+                    .gap(px(16.))
+                    .child(
                 row()
                     .gap(px(16.))
                     .flex_wrap()
@@ -138,6 +152,15 @@ impl AppRoot {
                                     })),
                             ),
                     ),
+            )
+            )
+            .child(
+                div()
+                    .absolute()
+                    .inset(px(0.))
+                    .rounded(px(R_LG))
+                    .border_l_4()
+                    .border_color(rgb(ACCENT)),
             );
 
         div()
@@ -165,7 +188,7 @@ impl AppRoot {
                                     .gap(px(8.))
                                     .child(path_box(path))
                                     .child(
-                                        btn("浏览", Btn::Subtle)
+                                        btn_icon("浏览", "folder", Btn::Subtle)
                                             .id("btn-browse")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.pick_game_dir(cx);
@@ -173,10 +196,27 @@ impl AppRoot {
                                             })),
                                     )
                                     .child(
-                                        btn("自动检测", Btn::Subtle)
+                                        btn_icon("自动检测", "refresh", Btn::Subtle)
                                             .id("btn-auto-detect")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.auto_detect_hollow_dirs(cx);
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        btn_icon("打开", "folder", Btn::Ghost)
+                                            .id("btn-hk-game-dir-open")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if this.state.game_path.trim().is_empty() {
+                                                    this.open_in_shell(None, "游戏目录");
+                                                } else {
+                                                    this.open_in_shell(
+                                                        Some(std::path::PathBuf::from(
+                                                            &this.state.game_path,
+                                                        )),
+                                                        "游戏目录",
+                                                    );
+                                                }
                                                 cx.notify();
                                             })),
                                     ),
@@ -198,6 +238,68 @@ impl AppRoot {
                                     ),
                             ),
                     )
+                    // ---------------- 数据文件 ----------------
+                    .child(
+                        card()
+                            .p(px(16.))
+                            .gap(px(10.))
+                            .child(section_head("layers", "数据文件"))
+                            .child(path_setting_row(
+                                "数据目录",
+                                "folder",
+                                ACCENT,
+                                data_dir,
+                                vec![btn_icon("打开", "folder", Btn::Ghost)
+                                    .id("btn-hk-profiles-open")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.state.game_path.trim().is_empty() {
+                                            return;
+                                        }
+                                        let dir = crate::backend::paths::km_data_dir(Path::new(
+                                            &this.state.game_path,
+                                        ));
+                                        let _ = std::fs::create_dir_all(&dir);
+                                        this.open_in_shell(Some(dir), "数据目录");
+                                        cx.notify();
+                                    }))],
+                            ))
+                            .child(path_setting_row(
+                                "方案数据",
+                                "layers",
+                                ACCENT,
+                                profiles_path,
+                                vec![btn_icon("打开", "file", Btn::Ghost)
+                                    .id("btn-hk-profiles-file-open")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.state.game_path.trim().is_empty() {
+                                            return;
+                                        }
+                                        let file = profiles::hollow_profiles_path(
+                                            &this.state.game_path,
+                                        );
+                                        this.open_setting_file(file, "{}", "方案数据文件");
+                                        cx.notify();
+                                    }))],
+                            ))
+                            .child(path_setting_row(
+                                "收藏夹",
+                                "star",
+                                ACCENT,
+                                favorites_path,
+                                vec![btn_icon("打开", "file", Btn::Ghost)
+                                    .id("btn-hk-favorites-open")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.state.game_path.trim().is_empty() {
+                                            return;
+                                        }
+                                        let file = crate::backend::paths::favorites_file(Path::new(
+                                            &this.state.game_path,
+                                        ));
+                                        this.open_setting_file(file, "[]", "收藏夹文件");
+                                        cx.notify();
+                                    }))],
+                            ))
+                    )
                     // ---------------- 笔记与图片路径 ----------------
                     .child(
                         card()
@@ -209,18 +311,19 @@ impl AppRoot {
                                 "book",
                                 ACCENT_HOVER,
                                 note_path,
-                                vec![btn("打开", Btn::Ghost)
+                                vec![btn_icon("打开", "file", Btn::Ghost)
                                     .id("btn-hk-note-file-open")
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.state.game_path.trim().is_empty()
+                                            && config::notes_file_override("hk").is_empty()
+                                        {
+                                            return;
+                                        }
                                         let file = mods::notes_file_for_key(
                                             "hk",
                                             Path::new(&this.state.game_path),
                                         );
-                                        let parent = file
-                                            .parent()
-                                            .filter(|p| !p.as_os_str().is_empty())
-                                            .map(|p| p.to_path_buf());
-                                        this.open_in_shell(parent, "笔记目录");
+                                        this.open_setting_file(file, "{}", "笔记文件");
                                         cx.notify();
                                     }))],
                             ))
@@ -229,7 +332,7 @@ impl AppRoot {
                                 "image",
                                 SUCCESS,
                                 image_dir,
-                                vec![btn("打开", Btn::Ghost)
+                                vec![btn_icon("打开", "folder", Btn::Ghost)
                                     .id("btn-note-images-open")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let dir = config::note_images_dir();
@@ -250,7 +353,7 @@ impl AppRoot {
                                     .gap(px(8.))
                                     .child(path_box(downloads))
                                     .child(
-                                        btn("打开", Btn::Ghost)
+                                        btn_icon("打开", "folder", Btn::Ghost)
                                             .id("btn-dl-open")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 let dir = config::download_dir();

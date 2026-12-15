@@ -16,7 +16,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::backend::net::DownloadControl;
-use crate::backend::{config, fsutil, net, Msg};
+use crate::backend::{config, fsutil, net, paths, profile_store, Msg};
 
 /// 多个 Mod 并发安装时，`.km-thunderstore.json` 的读-改-写必须串行。
 static RECORD_LOCK: Mutex<()> = Mutex::new(());
@@ -622,12 +622,21 @@ fn thunder_mod_from_index(
         entry.namespace.eq_ignore_ascii_case(namespace)
             && entry.name.eq_ignore_ascii_case(name)
     })?;
+    // versions 已按 created 由新到旧排序，`find(active)` 即当前最新可用版本。
+    // 依赖串里的版本只是「发布时快照」，通常落后于线上；若按它精确安装，会出现
+    // 刚装完依赖就立刻显示「更新」的问题（例如 MonoDetour 被钉在 0.7.9）。
+    // 因此优先取最新 active 版本，仅当该包没有 active 版本时才退回依赖串钉死的版本。
     let version = match wanted_version {
         Some(wanted) => entry
             .versions
             .iter()
-            .find(|v| v.version.eq_ignore_ascii_case(wanted))
-            .or_else(|| entry.versions.iter().find(|v| v.active))
+            .find(|v| v.active)
+            .or_else(|| {
+                entry
+                    .versions
+                    .iter()
+                    .find(|v| v.version.eq_ignore_ascii_case(wanted))
+            })
             .or_else(|| entry.versions.first())?,
         None => entry
             .versions
@@ -1169,14 +1178,107 @@ pub fn download_package(
 }
 
 fn metadata_path(game_root: &Path) -> PathBuf {
-    game_root.join("BepInEx").join(".km-thunderstore.json")
+    paths::thunderstore_meta_file(game_root)
 }
 
+/// 旧版安装记录位置：`BepInEx/plugins/.km-thunderstore.json`；只用于读取迁移前的数据。
 fn legacy_metadata_path(game_root: &Path) -> PathBuf {
     game_root
         .join("BepInEx")
         .join("plugins")
         .join(".km-thunderstore.json")
+}
+
+/// 读取安装记录：优先 `BepInEx/.km-thunderstore.json`，没有时兼容读取旧版 plugins 下的文件。
+fn read_records_at(game_root: &Path) -> HashMap<String, InstalledRecord> {
+    let new_path = metadata_path(game_root);
+    if new_path.is_file() {
+        return read_records(&new_path);
+    }
+    read_records(&legacy_metadata_path(game_root))
+}
+
+/// 当前生效的框架本体是否在磁盘上（方案模式下只看当前方案自己的 BepInEx 和加载器）。
+fn framework_on_disk(root: &Path) -> bool {
+    root.join("BepInEx").join("core").is_dir()
+        || root.join("winhttp.dll").is_file()
+        || root.join("doorstop_config.ini").is_file()
+}
+
+fn doorstop_enabled_on_disk(root: &Path) -> bool {
+    let text = std::fs::read_to_string(root.join("doorstop_config.ini")).unwrap_or_default();
+    let mut in_general = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_general = trimmed[1..trimmed.len() - 1].eq_ignore_ascii_case("general");
+            continue;
+        }
+        if in_general {
+            if let Some((key, value)) = trimmed.split_once('=') {
+                if key.trim().eq_ignore_ascii_case("enabled") {
+                    return !value.trim().eq_ignore_ascii_case("false");
+                }
+            }
+        }
+    }
+    true
+}
+
+/// 框架在磁盘上但当前方案记录里没有框架条目时（例如手动放了 BepInEx），
+/// 补一条固定 key 的框架记录；不再跨方案借用，避免新旧框架包随机切换。
+fn synthetic_framework_record(root: &Path) -> InstalledRecord {
+    InstalledRecord {
+        key: "silksong_modding-BepInExPack_Silksong".to_string(),
+        name: "BepInExPack_Silksong".to_string(),
+        namespace: "silksong_modding".to_string(),
+        version: String::new(),
+        folder: "BepInExPack".to_string(),
+        installed_at: String::new(),
+        framework: true,
+        files: Vec::new(),
+        description: "BepInEx modloader, preconfigured and ready to use for Silksong".to_string(),
+        readme: String::new(),
+        enabled: doorstop_enabled_on_disk(root),
+    }
+}
+
+/// 同一个方案里可能同时留着旧包和新包两条框架记录；固定保留当前社区那条，
+/// 避免本地列表出现重复框架，也避免遍历顺序随机导致「已安装」状态闪烁。
+fn normalize_framework_records(list: &mut Vec<InstalledRecord>) {
+    let is_framework = |record: &InstalledRecord| record.framework || is_framework_key(&record.key);
+    if list.iter().filter(|r| is_framework(r)).count() <= 1 {
+        return;
+    }
+    let mut keep: Option<usize> = None;
+    let mut fallback: Option<(usize, String)> = None;
+    let mut index = 0usize;
+    for record in list.iter().filter(|r| is_framework(r)) {
+        if record
+            .key
+            .eq_ignore_ascii_case("silksong_modding-BepInExPack_Silksong")
+        {
+            keep = Some(index);
+            break;
+        }
+        if fallback
+            .as_ref()
+            .map_or(true, |(_, key)| record.key < *key)
+        {
+            fallback = Some((index, record.key.clone()));
+        }
+        index += 1;
+    }
+    let keep = keep.or_else(|| fallback.map(|(index, _)| index)).unwrap_or(0);
+    let mut index = 0usize;
+    list.retain(|record| {
+        if !is_framework(record) {
+            return true;
+        }
+        let keep_it = index == keep;
+        index += 1;
+        keep_it
+    });
 }
 
 fn read_records(path: &Path) -> HashMap<String, InstalledRecord> {
@@ -1194,9 +1296,7 @@ fn record_still_installed(root: &Path, record: &InstalledRecord) -> bool {
             .any(|file| root.join(&file.rel).is_file());
     }
     if record.framework {
-        return root.join("BepInEx").is_dir()
-            || root.join("doorstop_config.ini").is_file()
-            || root.join("winhttp.dll").is_file();
+        return framework_on_disk(root);
     }
     if !record.folder.is_empty() && !record.folder.starts_with('(') {
         return ["plugins", "patchers", "core", "monomod"]
@@ -1339,15 +1439,16 @@ fn scan_plugins(root: &Path, known: &[InstalledRecord]) -> Vec<InstalledRecord> 
 }
 
 fn stored_records(root: &Path) -> Vec<InstalledRecord> {
-    let new_path = metadata_path(root);
-    let map = if new_path.is_file() {
-        read_records(&new_path)
-    } else {
-        read_records(&legacy_metadata_path(root))
-    };
-    map.into_values()
+    let map = read_records_at(root);
+    let mut list: Vec<InstalledRecord> = map
+        .into_values()
         .filter(|record| record_still_installed(root, record))
-        .collect()
+        .collect();
+    normalize_framework_records(&mut list);
+    if !list.iter().any(|r| r.framework || is_framework_key(&r.key)) && framework_on_disk(root) {
+        list.push(synthetic_framework_record(root));
+    }
+    list
 }
 
 fn is_scanned_key(key: &str) -> bool {
@@ -1470,12 +1571,16 @@ fn sort_installed_records(list: &mut [InstalledRecord]) {
 }
 
 fn load_records_map(game_root: &Path) -> HashMap<String, InstalledRecord> {
-    let new_path = metadata_path(game_root);
-    if new_path.is_file() {
-        read_records(&new_path)
-    } else {
-        read_records(&legacy_metadata_path(game_root))
+    let mut map = read_records_at(game_root);
+    if !map
+        .values()
+        .any(|r| r.framework || is_framework_key(&r.key))
+        && framework_on_disk(game_root)
+    {
+        let framework = synthetic_framework_record(game_root);
+        map.insert(framework.key.clone(), framework);
     }
+    map
 }
 
 fn local_plugin_targets(root: &Path, key: &str) -> Option<Vec<PathBuf>> {
@@ -1752,7 +1857,11 @@ fn collect_files_recursive(dir: &Path) -> Vec<PathBuf> {
 
 /// Doorstop 4 的 `doorstop_config.ini` 里 `[General] enabled` 控制是否加载 BepInEx。
 fn set_doorstop_enabled(root: &Path, enabled: bool) -> Result<(), String> {
-    let path = root.join("doorstop_config.ini");
+    let profile = profile_store::active_silk_profile_dir(root);
+    let path = match &profile {
+        Some(profile_dir) => profile_dir.join("doorstop_config.ini"),
+        None => root.join("doorstop_config.ini"),
+    };
     let text = std::fs::read_to_string(&path)
         .map_err(|e| format!("读取 doorstop_config.ini 失败：{e}"))?;
     let mut in_general = false;
@@ -1783,13 +1892,17 @@ fn set_doorstop_enabled(root: &Path, enabled: bool) -> Result<(), String> {
             if enabled { "true" } else { "false" }
         ));
     }
-    std::fs::write(&path, out).map_err(|e| format!("写入 doorstop_config.ini 失败：{e}"))
+    std::fs::write(&path, out).map_err(|e| format!("写入 doorstop_config.ini 失败：{e}"))?;
+    if let Some(profile_dir) = profile {
+        profile_store::sync_root_loader_files(root, &profile_dir)?;
+    }
+    Ok(())
 }
 
 fn save_installed(game_root: &Path, list: &[InstalledRecord]) -> Result<(), String> {
     let path = metadata_path(game_root);
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("创建 BepInEx 目录失败：{e}"))?;
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建数据目录失败：{e}"))?;
     }
     let map: HashMap<&str, &InstalledRecord> = list.iter().map(|r| (r.key.as_str(), r)).collect();
     let text = serde_json::to_string_pretty(&map).map_err(|e| format!("写入安装记录失败：{e}"))?;
@@ -2118,6 +2231,9 @@ pub fn install_package(
     if files.is_empty() {
         return Err("这个压缩包里没有可安装的文件".to_string());
     }
+    // 方案模式下框架包会往游戏根目录写 winhttp.dll / doorstop_config.ini 等加载器文件，
+    // 立刻吸收进当前方案目录，让这些文件也随方案隔离。
+    profile_store::absorb_root_loader_files(root)?;
 
     let record = InstalledRecord {
         key: item.key(),
@@ -2237,6 +2353,7 @@ where
                 sha256: sha256_hex(&bytes),
             });
         }
+        profile_store::absorb_root_loader_files(root)?;
 
         // 本地包用 local- 前缀，避免和 Thunderstore 的 namespace-name 键冲突。
         let base = format!("local-{}", folder.to_ascii_lowercase());
@@ -2288,8 +2405,15 @@ fn prune_empty_dirs(base: &Path) {
     fn collect(path: &Path, out: &mut Vec<PathBuf>) {
         let Ok(entries) = std::fs::read_dir(path) else { return };
         for entry in entries.flatten() {
+            let child = entry.path();
+            // 方案模式下 `BepInEx/plugins` 是指向方案目录的联接，绝不能跟着进去删目录。
+            let is_link = std::fs::symlink_metadata(&child)
+                .map(|meta| meta.file_type().is_symlink())
+                .unwrap_or(false);
+            if is_link {
+                continue;
+            }
             if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                let child = entry.path();
                 collect(&child, out);
                 out.push(child);
             }
@@ -2321,7 +2445,34 @@ pub fn cleanup_empty_dirs(game_root: &str) {
 /// 框架包直接移除整个 BepInEx；普通包移除 plugins / patchers / core / monomod / mods 下的同名目录。
 fn remove_record_dirs(root: &Path, record: &InstalledRecord) {
     if record.framework {
-        for rel in ["BepInEx", "mods", "winhttp.dll", "doorstop_config.ini"] {
+        if let Some(profile) = profile_store::active_silk_profile_dir(root) {
+            // 方案模式：BepInEx 整个目录都属于当前方案。卸载框架只清掉 core/config 等
+            // 框架文件和方案自己的加载器文件，保留 plugins 里的 Mod 与方案联接。
+            let profile_bepinex = profile.join("BepInEx");
+            if let Ok(entries) = std::fs::read_dir(&profile_bepinex) {
+                for entry in entries.flatten() {
+                    if entry
+                        .file_name()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case("plugins")
+                    {
+                        continue;
+                    }
+                    let _ = fsutil::remove_path(&entry.path());
+                }
+            }
+            for name in profile_store::SILK_LOADER_FILES {
+                let path = profile.join(name);
+                if path.exists() {
+                    let _ = fsutil::remove_path(&path);
+                }
+            }
+            let _ = profile_store::sync_root_loader_files(root, &profile);
+            return;
+        }
+        let mut targets: Vec<String> = vec!["BepInEx".into(), "mods".into()];
+        targets.extend(profile_store::SILK_LOADER_FILES.iter().map(|s| s.to_string()));
+        for rel in targets {
             let path = root.join(rel);
             if path.exists() {
                 let _ = fsutil::remove_path(&path);
@@ -2430,7 +2581,10 @@ pub fn uninstall(game_root: &str, key: &str) -> Result<(), String> {
         // 全部卸完时不要再写回元数据，否则会把刚删空的 BepInEx 又创建出来。
         let _ = std::fs::remove_file(metadata_path(root));
         let _ = std::fs::remove_file(legacy_metadata_path(root));
-        let _ = std::fs::remove_dir(root.join("BepInEx"));
+        // 方案模式下根目录 BepInEx 是指向方案目录的联接，绝不能在这里删掉联接本身。
+        if !profile_store::is_link(&root.join("BepInEx")) {
+            let _ = std::fs::remove_dir(root.join("BepInEx"));
+        }
         let _ = std::fs::remove_dir(root.join("mods"));
         return Ok(());
     }
@@ -2442,7 +2596,7 @@ fn collect_dependencies<R, F>(
     item: &ThunderMod,
     game_root: &str,
     visited: &mut HashSet<String>,
-    installed: &HashSet<String>,
+    installed: &HashMap<String, String>,
     framework_installed: &mut bool,
     order: &mut Vec<ThunderMod>,
     resolver: &mut R,
@@ -2466,7 +2620,7 @@ where
             (namespace, name)
         };
         let key = format!("{namespace}-{name}").to_ascii_lowercase();
-        if !visited.insert(key.clone()) || installed.contains(&key) {
+        if !visited.insert(key.clone()) {
             continue;
         }
         if is_framework_key(&key) && *framework_installed {
@@ -2488,6 +2642,13 @@ where
         if dep.name.is_empty() {
             dep.name = name.clone();
         }
+        // 已安装依赖：只有当前版本已不低于将要安装的版本才跳过；否则继续安装以实现升级，
+        // 避免「依赖旧版已存在就永远不更新」而一直显示「更新」。
+        if let Some(installed_version) = installed.get(&key) {
+            if !crate::state::version_gt(&dep.version, installed_version) {
+                continue;
+            }
+        }
         collect_dependencies(
             &dep,
             game_root,
@@ -2507,32 +2668,111 @@ where
     Ok(())
 }
 
-/// 安装路径的详情解析顺序：本地包索引 → 详情缓存 → 网络。
-/// 网络只在本地两份数据都没有用到时发生；缓存命中时真正做到点击即下载。
+/// 本地「最新版本线索」：取多个已知版本里最高的一个。
+fn newest_version<'a>(versions: impl IntoIterator<Item = Option<&'a str>>) -> Option<String> {
+    versions.into_iter().flatten().fold(None, |best, version| {
+        match best {
+            None => Some(version.to_string()),
+            Some(best) if crate::state::version_gt(version, &best) => Some(version.to_string()),
+            Some(best) => Some(best),
+        }
+    })
+}
+
+/// 本地候选是否已经追平最新线索；追平就不必联网。
+fn local_candidate_up_to_date(candidate: &str, newest: Option<&str>) -> bool {
+    newest.map_or(true, |newest| !crate::state::version_gt(newest, candidate))
+}
+
+/// 首屏列表缓存里记的版本（就是卡片上显示、决定「更新」按钮的那个版本号）。
+/// 它由启动时的静默刷新写入，通常比寿命数小时的全量包索引新。
+fn listed_version(namespace: &str, name: &str) -> Option<String> {
+    let target = format!("{namespace}-{name}");
+    load_cache()
+        .into_iter()
+        .find(|m| m.key().eq_ignore_ascii_case(&target))
+        .map(|m| m.version)
+        .filter(|version| !version.trim().is_empty())
+}
+
+/// 本地数据能定版本就用本地，落后则要求联网：返回 `None` 表示本地都过期了。
+/// 索引和详情缓存都可能停留在旧快照，而安装必须与列表卡片显示的版本一致，
+/// 否则依赖会被装成旧版，装完立刻又出现「更新」。
+fn pick_local_dependency(
+    indexed: Option<&ThunderMod>,
+    cached: Option<&ThunderMod>,
+    listed: Option<&str>,
+) -> Option<ThunderMod> {
+    let newest = newest_version([
+        indexed.map(|m| m.version.as_str()),
+        cached.map(|m| m.version.as_str()),
+        listed,
+    ]);
+    let newest = newest.as_deref();
+    if let Some(item) = indexed {
+        if local_candidate_up_to_date(&item.version, newest) {
+            return Some(item.clone());
+        }
+    }
+    if let Some(item) = cached {
+        if local_candidate_up_to_date(&item.version, newest) {
+            return Some(item.clone());
+        }
+    }
+    None
+}
+
+fn fill_missing_identity(item: &mut ThunderMod, namespace: &str, name: &str) {
+    if item.namespace.is_empty() {
+        item.namespace = namespace.to_string();
+    }
+    if item.name.is_empty() {
+        item.name = name.to_string();
+    }
+}
+
+/// 安装路径的详情解析顺序：本地（追平最新线索时）→ 网络 → 本地兜底。
+/// 本地数据没过期就完全不联网，做到点击即下载；本地落后（或没有）时才问一次线上，
+/// 保证依赖装的是列表上显示的当前版本。
 fn resolve_dependency_detail(
     namespace: &str,
     name: &str,
     wanted_version: Option<&str>,
 ) -> Result<ThunderMod, String> {
-    if let Some(index) = cached_package_index() {
-        if let Some(found) =
-            thunder_mod_from_index(index.as_ref(), namespace, name, wanted_version)
-        {
-            return Ok(found);
+    let indexed = cached_package_index()
+        .and_then(|index| thunder_mod_from_index(index.as_ref(), namespace, name, wanted_version));
+    let cached = cached_detail(namespace, name)
+        .filter(|item| !item.download_url.trim().is_empty());
+    let listed = listed_version(namespace, name);
+
+    if let Some(mut found) =
+        pick_local_dependency(indexed.as_ref(), cached.as_ref(), listed.as_deref())
+    {
+        fill_missing_identity(&mut found, namespace, name);
+        return Ok(found);
+    }
+
+    // 本地线索追不上线上版本：联网取一次最新详情，顺带拿到该版本的依赖列表。
+    let fresh = fetch_detail(namespace, name);
+    if let Ok(fresh) = &fresh {
+        if !fresh.version.trim().is_empty() && !fresh.download_url.trim().is_empty() {
+            return Ok(fresh.clone());
         }
     }
-    if let Some(mut cached) = cached_detail(namespace, name) {
-        if !cached.download_url.trim().is_empty() {
-            if cached.namespace.is_empty() {
-                cached.namespace = namespace.to_string();
-            }
-            if cached.name.is_empty() {
-                cached.name = name.to_string();
-            }
-            return Ok(cached);
+    // 离线兜底：宁可装本地已知的版本，也不让整次安装失败。
+    let fallback = match (indexed, cached) {
+        (Some(a), Some(b)) => Some(if crate::state::version_gt(&b.version, &a.version) { b } else { a }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    match fallback {
+        Some(mut item) => {
+            fill_missing_identity(&mut item, namespace, name);
+            Ok(item)
         }
+        None => fresh,
     }
-    fetch_detail(namespace, name)
 }
 
 /// 目标包优先用同版本的详情缓存；列表项若已带完整依赖也能直接用。
@@ -2606,13 +2846,14 @@ where
     })?;
 
     let installed_list = load_installed(game_root);
-    let installed: HashSet<String> = installed_list
+    let installed: HashMap<String, String> = installed_list
         .iter()
-        .map(|r| r.key.to_ascii_lowercase())
+        .map(|r| (r.key.to_ascii_lowercase(), r.version.clone()))
         .collect();
     let mut framework_installed = installed_list
         .iter()
-        .any(|r| r.framework || is_framework_key(&r.key));
+        .any(|r| r.framework || is_framework_key(&r.key))
+        || framework_on_disk(Path::new(game_root));
 
     let target_key = target.key().to_ascii_lowercase();
     let mut visited = HashSet::new();
@@ -2734,7 +2975,7 @@ mod tests {
             ..Default::default()
         };
         let mut visited = HashSet::new();
-        let installed = HashSet::new();
+        let installed = HashMap::new();
         let mut framework_installed = false;
         let mut order = Vec::new();
         let mut resolver = |_namespace: &str, _name: &str, _version: Option<&str>| {
@@ -3757,7 +3998,7 @@ mod tests {
         assert_eq!(target.download_url, "https://cdn/new.zip");
 
         let root = temp_root("package-index-install");
-        let installed = HashSet::new();
+        let installed = HashMap::new();
         let mut visited = HashSet::new();
         let mut framework_installed = false;
         let mut order = Vec::new();
@@ -3777,6 +4018,144 @@ mod tests {
         assert_eq!(order.len(), 1);
         assert_eq!(order[0].key(), "ns-Dep");
         assert_eq!(order[0].version, "1.2.3");
+    }
+
+    #[test]
+    fn dependency_pinned_to_old_version_installs_latest_active() {
+        // 依赖串把 MonoDetour 钉在旧版 0.7.9，但包索引里已有更新的 active 0.7.1901。
+        // 修复前会精确装 0.7.9，导致刚装完就显示「更新」；修复后应装最新 active 版本。
+        let raw = r#"[
+            {"owner":"km-pin","name":"Parent","versions":[
+                {"version_number":"1.0.0","date_created":"2026-12-10T00:00:00Z","is_active":true,
+                 "dependencies":["ns-Dep-0.7.9"],"download_url":"https://cdn/parent.zip","file_size":100}
+            ]},
+            {"owner":"ns","name":"Dep","versions":[
+                {"version_number":"0.7.1901","date_created":"2026-11-20T00:00:00Z","is_active":true,
+                 "dependencies":[],"download_url":"https://cdn/dep-new.zip","file_size":200},
+                {"version_number":"0.7.9","date_created":"2026-11-01T00:00:00Z","is_active":false,
+                 "dependencies":[],"download_url":"https://cdn/dep-old.zip","file_size":150}
+            ]}
+        ]"#;
+        let value: Value = serde_json::from_str(raw).unwrap();
+        let index = parse_package_index(&value);
+        let target = ThunderMod {
+            namespace: "km-pin".into(),
+            name: "Parent".into(),
+            version: "1.0.0".into(),
+            dependencies: vec!["ns-Dep-0.7.9".into()],
+            ..Default::default()
+        };
+        let installed = HashMap::new();
+        let mut visited = HashSet::new();
+        let mut framework_installed = true; // 跳过框架注入，聚焦依赖版本
+        let mut order = Vec::new();
+        let mut resolver = |namespace: &str, name: &str, wanted: Option<&str>| {
+            thunder_mod_from_index(&index, namespace, name, wanted)
+                .ok_or_else(|| "本地索引未命中".to_string())
+        };
+        let mut report = |_: Msg| {};
+        collect_dependencies(
+            &target,
+            "",
+            &mut visited,
+            &installed,
+            &mut framework_installed,
+            &mut order,
+            &mut resolver,
+            &mut report,
+            0,
+        )
+        .unwrap();
+        assert_eq!(order.len(), 1);
+        assert_eq!(order[0].key(), "ns-Dep");
+        assert_eq!(
+            order[0].version, "0.7.1901",
+            "依赖应装最新 active 版本，而不是依赖串钉死的旧版本"
+        );
+        assert_eq!(order[0].download_url, "https://cdn/dep-new.zip");
+    }
+
+    #[test]
+    fn outdated_installed_dependency_is_upgraded() {
+        // 已装旧版依赖 0.7.9，安装父包时应把它升级到最新版，而不是直接跳过。
+        let raw = r#"[
+            {"owner":"ns","name":"Dep","versions":[
+                {"version_number":"0.7.1901","date_created":"2026-11-20T00:00:00Z","is_active":true,
+                 "dependencies":[],"download_url":"https://cdn/dep-new.zip","file_size":200},
+                {"version_number":"0.7.9","date_created":"2026-11-01T00:00:00Z","is_active":false,
+                 "dependencies":[],"download_url":"https://cdn/dep-old.zip","file_size":150}
+            ]}
+        ]"#;
+        let value: Value = serde_json::from_str(raw).unwrap();
+        let index = parse_package_index(&value);
+        let target = ThunderMod {
+            namespace: "km-pin".into(),
+            name: "Parent".into(),
+            version: "1.0.0".into(),
+            dependencies: vec!["ns-Dep-0.7.9".into()],
+            ..Default::default()
+        };
+        let mut installed = HashMap::new();
+        installed.insert("ns-dep".to_string(), "0.7.9".to_string());
+        let mut visited = HashSet::new();
+        let mut framework_installed = true;
+        let mut order = Vec::new();
+        let mut resolver = |namespace: &str, name: &str, wanted: Option<&str>| {
+            thunder_mod_from_index(&index, namespace, name, wanted)
+                .ok_or_else(|| "本地索引未命中".to_string())
+        };
+        let mut report = |_: Msg| {};
+        collect_dependencies(
+            &target,
+            "",
+            &mut visited,
+            &installed,
+            &mut framework_installed,
+            &mut order,
+            &mut resolver,
+            &mut report,
+            0,
+        )
+        .unwrap();
+        assert_eq!(order.len(), 1);
+        assert_eq!(order[0].version, "0.7.1901");
+    }
+
+    #[test]
+    fn stale_package_index_yields_to_listed_version() {
+        // 实测场景：包索引是几小时前的全量快照，最高只到 0.7.1900，
+        // 而首屏列表缓存（卡片上显示的那个版本）已经是 0.7.1901。
+        // 依赖必须按列表版本装，否则装完立刻显示「更新」。
+        let stale = ThunderMod {
+            namespace: "MonoDetour".into(),
+            name: "MonoDetour".into(),
+            version: "0.7.1900".into(),
+            download_url: "https://cdn/old.zip".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            newest_version([Some("0.7.1900"), Some("0.7.1901"), None]).as_deref(),
+            Some("0.7.1901")
+        );
+        assert!(!local_candidate_up_to_date("0.7.1900", Some("0.7.1901")));
+        assert!(local_candidate_up_to_date("0.7.1901", Some("0.7.1901")));
+
+        assert!(
+            pick_local_dependency(Some(&stale), None, Some("0.7.1901")).is_none(),
+            "索引落后于列表版本时必须走联网刷新"
+        );
+        let fresh = ThunderMod {
+            version: "0.7.1901".into(),
+            download_url: "https://cdn/new.zip".into(),
+            ..stale.clone()
+        };
+        let chosen = pick_local_dependency(Some(&fresh), None, Some("0.7.1901")).unwrap();
+        assert_eq!(chosen.version, "0.7.1901");
+        assert_eq!(chosen.download_url, "https://cdn/new.zip");
+
+        // 没有列表线索时保持原来「索引命中就不联网」的行为。
+        let offline = pick_local_dependency(Some(&stale), None, None).unwrap();
+        assert_eq!(offline.version, "0.7.1900");
     }
 
     #[test]
@@ -4270,4 +4649,168 @@ mod tests {
         );
     }
 
+    #[test]
+    fn silk_profile_mode_isolates_plugins_and_metadata_through_junction() {
+        let root = temp_root("silk-profile-isolation");
+        let game = root.to_string_lossy().to_string();
+        crate::backend::profile_store::enter_silk_profile_mode(&game, "A").unwrap();
+        let dll = root.join("Solo.dll");
+        std::fs::write(&dll, b"dll bytes").unwrap();
+        let records = install_local_files(&game, &[dll], &mut |_msg: Msg| {}).unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(root.join("BepInEx/plugins/Solo/Solo.dll").is_file());
+        assert!(
+            root.join("BepInEx/.km-thunderstore.json").is_file(),
+            "方案模式下安装记录沿用老路径 BepInEx/.km-thunderstore.json（经联接落在当前方案内）"
+        );
+        assert!(root.join("KMProfiles/A/BepInEx/.km-thunderstore.json").is_file());
+
+        // 第二套方案完全独立：看不到 A 的插件和安装记录。
+        crate::backend::profile_store::create_silk_profile_dir(&game, "B").unwrap();
+        crate::backend::profile_store::switch_silk_to(&game, "B").unwrap();
+        assert!(load_installed(&game).is_empty());
+        assert!(!root.join("BepInEx/plugins/Solo").exists());
+
+        // 切回 A：插件、记录、启停和卸载都通过联接正常工作。
+        crate::backend::profile_store::switch_silk_to(&game, "A").unwrap();
+        let list = load_installed(&game);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "Solo");
+        set_mod_enabled(&game, &list[0].key, false).unwrap();
+        assert!(!root.join("BepInEx/plugins/Solo/Solo.dll").exists());
+        assert!(root.join("BepInEx/plugins/Solo/Solo.dll.old").exists());
+        uninstall(&game, &list[0].key).unwrap();
+        assert!(!root.join("KMProfiles/A/Solo").exists());
+        assert!(
+            profile_store::is_link(&root.join("BepInEx")),
+            "卸载插件不能把方案联接一起删掉"
+        );
+
+        crate::backend::profile_store::switch_silk_to(&game, "B").unwrap();
+        crate::backend::profile_store::restore_silk_plain_mods(&game).unwrap();
+        crate::backend::profile_store::remove_silk_profile_dir(&game, "A").unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn silk_profiles_isolate_whole_bepinex_framework_and_records() {
+        let root = temp_root("silk-profile-framework");
+        let game = root.to_string_lossy().to_string();
+        crate::backend::profile_store::enter_silk_profile_mode(&game, "A").unwrap();
+
+        let package = root.join("framework.zip");
+        {
+            let file = std::fs::File::create(&package).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let options: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            for (name, bytes) in [
+                ("BepInExPack/BepInEx/core/Core.dll", &b"core"[..]),
+                ("BepInExPack/BepInEx/config/BepInEx.cfg", &b"[General]\nenabled = true\n"[..]),
+                ("BepInExPack/winhttp.dll", &b"winhttp"[..]),
+                ("BepInExPack/doorstop_config.ini", &b"[General]\nenabled = true\n"[..]),
+            ] {
+                zip.start_file(name, options).unwrap();
+                zip.write_all(bytes).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        let item = ThunderMod {
+            namespace: "silksong_modding".into(),
+            name: "BepInExPack_Silksong".into(),
+            version: "1.0.3".into(),
+            ..Default::default()
+        };
+        let record = install_package(&package, &game, &item).unwrap();
+        assert!(record.framework);
+        assert!(root.join("KMProfiles/A/BepInEx/core/Core.dll").is_file());
+        assert!(root.join("KMProfiles/A/BepInEx/config/BepInEx.cfg").is_file());
+        assert!(
+            root.join("KMProfiles/A/winhttp.dll").is_file(),
+            "框架加载器文件应吸收进方案目录"
+        );
+        assert!(root.join("winhttp.dll").is_file());
+        assert!(root.join("KMProfiles/A/BepInEx/.km-thunderstore.json").is_file());
+        assert_eq!(
+            load_installed(&game).iter().filter(|r| r.framework).count(),
+            1
+        );
+
+        let dll = root.join("Solo.dll");
+        std::fs::write(&dll, b"dll bytes").unwrap();
+        install_local_files(&game, &[dll], &mut |_msg: Msg| {}).unwrap();
+
+        // 第二套空方案：不能看到也不能借用 A 的框架和加载器。
+        crate::backend::profile_store::create_silk_profile_dir(&game, "B").unwrap();
+        crate::backend::profile_store::switch_silk_to(&game, "B").unwrap();
+        assert!(load_installed(&game).is_empty(), "空方案不能借用别的方案的框架记录");
+        assert!(!root.join("BepInEx/core").exists());
+        assert!(!root.join("winhttp.dll").exists());
+        for _ in 0..20 {
+            assert!(installed_snapshot(&game).is_empty());
+        }
+
+        // 切回 A：框架、配置、加载器和插件都随方案恢复。
+        crate::backend::profile_store::switch_silk_to(&game, "A").unwrap();
+        let list = load_installed(&game);
+        assert!(list.iter().any(|r| r.framework));
+        assert!(list.iter().any(|r| r.name == "Solo"));
+
+        // 停用框架只改 A 自己的 doorstop_config.ini，并同步到根目录。
+        set_mod_enabled(&game, "silksong_modding-BepInExPack_Silksong", false).unwrap();
+        assert!(std::fs::read_to_string(root.join("KMProfiles/A/doorstop_config.ini"))
+            .unwrap()
+            .contains("enabled = false"));
+        assert!(std::fs::read_to_string(root.join("doorstop_config.ini"))
+            .unwrap()
+            .contains("enabled = false"));
+        assert!(!load_installed(&game)
+            .iter()
+            .find(|r| r.framework)
+            .unwrap()
+            .enabled);
+
+        // 同一方案里同时有旧包和新包两条框架记录时，始终归一为当前社区包，不会随机闪烁。
+        let meta_path = root.join("KMProfiles/A/BepInEx/.km-thunderstore.json");
+        let mut map: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
+        map.as_object_mut().unwrap().insert(
+            "BepInEx-BepInExPack_Silksong".into(),
+            serde_json::json!({
+                "key": "BepInEx-BepInExPack_Silksong",
+                "name": "BepInExPack_Silksong",
+                "namespace": "BepInEx",
+                "version": "5.4.75304",
+                "folder": "BepInExPack",
+                "installed_at": "",
+                "framework": true,
+                "files": [],
+                "enabled": true
+            }),
+        );
+        std::fs::write(&meta_path, serde_json::to_string_pretty(&map).unwrap()).unwrap();
+        for _ in 0..20 {
+            let snapshot = installed_snapshot(&game);
+            let frameworks: Vec<_> = snapshot
+                .iter()
+                .filter(|(key, _, _, _)| key.contains("BepInExPack"))
+                .collect();
+            assert_eq!(frameworks.len(), 1, "重复框架记录应归一到一条");
+            assert!(frameworks[0]
+                .0
+                .eq_ignore_ascii_case("silksong_modding-BepInExPack_Silksong"));
+        }
+
+        // 卸载框架：删核心和加载器，保留插件和方案联接。
+        uninstall(&game, "silksong_modding-BepInExPack_Silksong").unwrap();
+        assert!(!root.join("KMProfiles/A/BepInEx/core").exists());
+        assert!(root.join("KMProfiles/A/BepInEx/plugins/Solo/Solo.dll").is_file());
+        assert!(profile_store::is_link(&root.join("BepInEx")));
+        assert!(!root.join("winhttp.dll").exists());
+        let list = load_installed(&game);
+        assert!(!list.iter().any(|r| r.framework));
+        assert!(list.iter().any(|r| r.name == "Solo"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

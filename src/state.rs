@@ -4,10 +4,12 @@
 //! backend::api），只负责持有数据、写日志、弹提示。
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use crate::backend::net::DownloadControl;
 use crate::backend::{
-    api, config, favorites, mods, net, online_install, profiles, thunderstore, version,
+    api, config, favorites, mods, net, online_install, paths, profile_store, profiles, thunderstore,
+    version,
 };
 use crate::backend::{MsgLevel, Msg};
 
@@ -345,7 +347,7 @@ pub enum SilkTranslateField {
     Description,
 }
 
-/// 丝之歌 BepInEx 页面状态：在线包来自 Thunderstore，安装记录在 BepInEx/plugins。
+/// 丝之歌 BepInEx 页面状态：在线包来自 Thunderstore，安装记录随方案目录隔离。
 #[derive(Default)]
 pub struct SilkState {
     pub mods: Vec<thunderstore::ThunderMod>,
@@ -638,8 +640,8 @@ pub enum DialogAction {
     Dismiss,
     DeleteMod(String),
     DeleteMods(Vec<String>),
-    /// 删除一个本地 Mod 方案（按名字）。
-    DeleteProfile(String),
+    /// 删除一组模组预设方案（名字列表，支持多选批量删）。
+    DeleteProfiles(Vec<String>),
     UninstallSilkMods(Vec<String>),
     Logout,
     ShowQr(String),
@@ -724,8 +726,8 @@ pub struct AppState {
     pub local_filter: Filter,
     pub local_sort: LocalSort,
     pub local_sort_open: bool,
-    /// 本地页方案选择下拉：方案很多时用它统一管理，不再无限排胶囊。
-    pub profile_menu_open: bool,
+    /// 方案弹窗：侧边栏底部的「方案」入口打开的管理弹层。
+    pub profile_modal_open: bool,
     pub online_sort: OnlineSort,
     pub online_sort_open: bool,
     /// 两个在线页“模组列表”右侧的安装状态筛选标签（与本地页同款横排 chip）。
@@ -808,7 +810,17 @@ impl AppState {
         self.favorites.contains(key)
     }
 
-    /// 切换收藏并整份写回；写盘失败时回滚内存状态，避免界面与文件不一致。
+    /// 当前游戏收藏夹里的 Mod 数量（空洞骑士 `hk:` / 丝之歌 `silk:`）。
+    pub fn favorite_count(&self, silk: bool) -> usize {
+        let prefix = if silk { "silk:" } else { "hk:" };
+        self.favorites
+            .iter()
+            .filter(|key| key.starts_with(prefix))
+            .count()
+    }
+
+    /// 切换收藏并整份写回当前游戏目录的 `KMData/favorites.json`；
+    /// 写盘失败时回滚内存状态，避免界面与文件不一致。
     pub fn toggle_favorite(&mut self, key: String) -> Result<bool, String> {
         let now_favorite = if self.favorites.remove(&key) {
             false
@@ -817,7 +829,12 @@ impl AppState {
             true
         };
         let keys: Vec<String> = self.favorites.iter().cloned().collect();
-        if let Err(e) = favorites::save(&keys) {
+        let (game_key, game_path) = if key.starts_with("silk:") {
+            ("silk", self.silksong_game_path.as_str())
+        } else {
+            ("hk", self.game_path.as_str())
+        };
+        if let Err(e) = favorites::save(game_key, game_path, &keys) {
             // 回滚
             if now_favorite {
                 self.favorites.remove(&key);
@@ -832,27 +849,28 @@ impl AppState {
     pub fn load() -> Self {
         let game_path = config::game_path();
         let silksong_game_path = config::silksong_game_path();
+        // 旧版散落在 Mods / BepInEx / 方案目录里的配置文件，启动时统一收拢到游戏目录 KMData。
+        paths::migrate_game_data_files(Path::new(&game_path));
+        paths::migrate_game_data_files(Path::new(&silksong_game_path));
         let version = version::check(&game_path);
         let api_enabled = api::is_enabled(&game_path);
         let local_mods = mods::scan(&game_path);
         let silk_installed = thunderstore::load_installed(&silksong_game_path);
-        let saved_profiles = profiles::load();
-        // 旧版 profiles.json 没有 applied：按磁盘上当前启用的集合反推一次，
-        // 让状态栏显示真实的「已应用方案」，而不是随口报第一个。
-        let hollow_applied_profile = if saved_profiles.hollow_applied.is_empty() {
-            let enabled_now: Vec<String> = local_mods
-                .iter()
-                .filter(|m| m.enabled)
-                .map(|m| m.name.clone())
-                .collect();
-            saved_profiles
-                .hollow
-                .iter()
-                .find(|p| p.matches(&enabled_now))
-                .map(|p| p.name.clone())
-                .unwrap_or_default()
+        let saved_hollow = profiles::load_hollow(&game_path);
+        let saved_silk = profiles::load_silk(&silksong_game_path);
+        // 「已选中」只是界面上的选择，「已应用」才是磁盘上真正生效的那套：
+        // 启动时由 profile_store::ensure_layout 按已应用的方案校正联接指向。
+        // 老配置里 applied 可能是空的，退回当前选中，避免一启动就没有可用方案。
+        let hollow_applied_profile = if saved_hollow.applied.trim().is_empty() {
+            saved_hollow.current.clone()
         } else {
-            saved_profiles.hollow_applied.clone()
+            saved_hollow.applied.clone()
+        };
+        // 丝之歌同样以「已应用」为准；老数据只有 current 时退回 current。
+        let silk_applied_profile = if saved_silk.applied.trim().is_empty() {
+            saved_silk.current.clone()
+        } else {
+            saved_silk.applied.clone()
         };
 
         // 没有首页选游戏页了：启动直接进入上次使用的游戏，默认空洞骑士。
@@ -864,6 +882,12 @@ impl AppState {
         let last_mode = match last_game {
             Game::Hollow => Mode::ModdingApi,
             Game::Silksong => Mode::BepInEx,
+        };
+
+        let favorites: HashSet<String> = {
+            let mut all = favorites::load("hk", &game_path);
+            all.extend(favorites::load("silk", &silksong_game_path));
+            all.into_iter().collect()
         };
 
         let mut state = Self {
@@ -884,17 +908,17 @@ impl AppState {
             local_filter: Filter::All,
             local_sort: LocalSort::Name,
             local_sort_open: false,
-            profile_menu_open: false,
+            profile_modal_open: false,
             online_sort: OnlineSort::Name,
             online_sort_open: false,
             online_install_filter: OnlineInstallFilter::All,
-            favorites: favorites::load().into_iter().collect(),
-            hollow_profiles: saved_profiles.hollow.clone(),
-            silk_profiles: saved_profiles.silk.clone(),
-            hollow_current_profile: saved_profiles.hollow_current.clone(),
+            favorites,
+            hollow_profiles: saved_hollow.profiles.clone(),
+            silk_profiles: saved_silk.profiles.clone(),
+            hollow_current_profile: saved_hollow.current.clone(),
             hollow_applied_profile,
-            silk_current_profile: saved_profiles.silk_current.clone(),
-            silk_applied_profile: saved_profiles.silk_applied.clone(),
+            silk_current_profile: saved_silk.current.clone(),
+            silk_applied_profile,
             favorites_only: false,
             silk_install_filter: OnlineInstallFilter::All,
             online_included_tags: Vec::new(),
@@ -1087,42 +1111,154 @@ impl AppState {
             .find(|p| p.name == self.hollow_current_profile)
     }
 
-    /// 当前方案名下的 Mod 集合；没有任何方案时返回 None，表示不做过归属过滤。
-    pub fn current_profile_keys(&self) -> Option<std::collections::HashSet<String>> {
-        let profile = self.current_hollow_profile()?;
-        Some(profile.mods.iter().map(|n| name_key(n)).collect())
-    }
-
-    /// 这个 Mod 是否属于当前方案（没有方案时全部视为属于）。
-    pub fn profile_owns_mod(&self, name: &str) -> bool {
-        match self.current_profile_keys() {
-            Some(keys) => keys.contains(&name_key(name)),
-            None => true,
+    /// 已落盘的空洞骑士方案；applied 为空或指向已删除方案时返回 None。
+    pub fn applied_hollow_profile(&self) -> Option<&profiles::Profile> {
+        if self.hollow_applied_profile.trim().is_empty() {
+            return None;
         }
-    }
-
-    /// 当前方案名下的本地 Mod，本地页的计数和列表都用它。
-    pub fn profile_local_mods(&self) -> Vec<&mods::LocalMod> {
-        let keys = self.current_profile_keys();
-        self.local_mods
+        self.hollow_profiles
             .iter()
-            .filter(|m| {
-                keys.as_ref()
-                    .map_or(true, |k| k.contains(&name_key(&m.name)))
-            })
-            .collect()
+            .find(|p| p.name == self.hollow_applied_profile)
     }
 
-    /// 把整套方案（两款游戏 + 当前/已应用）写回 profiles.json。
+    /// 当前所在的丝之歌方案。
+    pub fn current_silk_profile(&self) -> Option<&profiles::Profile> {
+        self.silk_profiles
+            .iter()
+            .find(|p| p.name == self.silk_current_profile)
+    }
+
+    /// 已落盘的丝之歌方案；applied 为空或指向已删除方案时返回 None。
+    pub fn applied_silk_profile(&self) -> Option<&profiles::Profile> {
+        if self.silk_applied_profile.trim().is_empty() {
+            return None;
+        }
+        self.silk_profiles
+            .iter()
+            .find(|p| p.name == self.silk_applied_profile)
+    }
+
+    /// 目录联接已经是「当前方案独立目录」，扫描结果天然只属于当前方案，
+    /// 不再按名单过滤，返回 None 表示全部可见。
+    pub fn current_profile_keys(&self) -> Option<std::collections::HashSet<String>> {
+        None
+    }
+
+    /// 当前方案目录里的本地 Mod，本地页的计数和列表都用它。
+    pub fn profile_local_mods(&self) -> Vec<&mods::LocalMod> {
+        self.local_mods.iter().collect()
+    }
+
+    /// 某个方案目录里实际有多少个 Mod（卡片统计用，不依赖当前扫描结果）。
+    pub fn profile_mod_count(&self, name: &str) -> usize {
+        if self.game_path.trim().is_empty() {
+            return 0;
+        }
+        profile_store::count_mods(&paths::profile_dir(
+            std::path::Path::new(&self.game_path),
+            name,
+        ))
+    }
+
+    /// 丝之歌某个方案目录里的插件数量（方案自己的 `BepInEx/plugins`）。
+    pub fn silk_profile_mod_count(&self, name: &str) -> usize {
+        if self.silksong_game_path.trim().is_empty() {
+            return 0;
+        }
+        profile_store::count_mods(&paths::silk_profile_plugins_dir(
+            std::path::Path::new(&self.silksong_game_path),
+            name,
+        ))
+    }
+
+    /// 把两款游戏的方案分别写回各自游戏目录 `KMData/profiles.json`。
     pub fn save_profiles(&self) -> Result<(), String> {
-        profiles::save(&profiles::Profiles {
-            hollow: self.hollow_profiles.clone(),
-            silk: self.silk_profiles.clone(),
-            hollow_current: self.hollow_current_profile.clone(),
-            hollow_applied: self.hollow_applied_profile.clone(),
-            silk_current: self.silk_current_profile.clone(),
-            silk_applied: self.silk_applied_profile.clone(),
-        })
+        profiles::save_hollow(
+            &self.game_path,
+            &profiles::GameProfiles {
+                profiles: self.hollow_profiles.clone(),
+                current: self.hollow_current_profile.clone(),
+                applied: self.hollow_applied_profile.clone(),
+            },
+        )?;
+        profiles::save_silk(
+            &self.silksong_game_path,
+            &profiles::GameProfiles {
+                profiles: self.silk_profiles.clone(),
+                current: self.silk_current_profile.clone(),
+                applied: self.silk_applied_profile.clone(),
+            },
+        )
+    }
+
+    /// 进入管理器时确保空洞骑士处于方案模式并启用一套方案：
+    /// 列表为空就补「默认方案」接管现有 Mods，之后按已应用方案校正联接。
+    /// 不再有普通模式，失败时返回错误由调用方记日志。
+    pub fn ensure_hollow_profile_layout(&mut self) -> Result<(), String> {
+        if self.game_path.trim().is_empty() {
+            return Ok(());
+        }
+        if self.hollow_profiles.is_empty() {
+            self.hollow_profiles
+                .push(profiles::Profile::new(profiles::DEFAULT_PROFILE_NAME, ""));
+        }
+        let applied = if self
+            .hollow_profiles
+            .iter()
+            .any(|p| p.name == self.hollow_applied_profile)
+        {
+            self.hollow_applied_profile.clone()
+        } else if self
+            .hollow_profiles
+            .iter()
+            .any(|p| p.name == self.hollow_current_profile)
+        {
+            self.hollow_current_profile.clone()
+        } else {
+            self.hollow_profiles[0].name.clone()
+        };
+        let changed = self.hollow_applied_profile != applied
+            || self.hollow_current_profile != applied;
+        self.hollow_applied_profile = applied.clone();
+        self.hollow_current_profile = applied.clone();
+        if changed {
+            self.save_profiles()?;
+        }
+        profile_store::ensure_layout(&self.game_path, &applied)
+    }
+
+    /// 丝之歌版：进入管理器时自动补「默认方案」并校正整套 BepInEx 的联接指向。
+    pub fn ensure_silk_profile_layout(&mut self) -> Result<(), String> {
+        if self.silksong_game_path.trim().is_empty() {
+            return Ok(());
+        }
+        if self.silk_profiles.is_empty() {
+            self.silk_profiles
+                .push(profiles::Profile::new(profiles::DEFAULT_PROFILE_NAME, ""));
+        }
+        let applied = if self
+            .silk_profiles
+            .iter()
+            .any(|p| p.name == self.silk_applied_profile)
+        {
+            self.silk_applied_profile.clone()
+        } else if self
+            .silk_profiles
+            .iter()
+            .any(|p| p.name == self.silk_current_profile)
+        {
+            self.silk_current_profile.clone()
+        } else {
+            self.silk_profiles[0].name.clone()
+        };
+        let changed = self.silk_applied_profile != applied
+            || self.silk_current_profile != applied;
+        self.silk_applied_profile = applied.clone();
+        self.silk_current_profile = applied.clone();
+        if changed {
+            self.save_profiles()?;
+        }
+        profile_store::ensure_silk_layout(&self.silksong_game_path, &applied)
     }
 
     /// 新装但未归属任何方案的 Mod → 当前方案；每次都重新判定，覆盖所有安装入口。
@@ -1143,7 +1279,7 @@ impl AppState {
             .collect();
         if self.claim_into_current(newcomers) > 0 {
             if let Err(e) = self.save_profiles() {
-                self.log_error(format!("保存方案归属失败：{e}"));
+                self.log_error(format!("保存模组预设方案归属失败：{e}"));
             }
         }
     }
@@ -1234,9 +1370,26 @@ impl AppState {
             return;
         }
         self.game_path = normalized;
+        paths::migrate_game_data_files(Path::new(&self.game_path));
+        // 方案元数据与收藏跟着游戏目录走：切换游戏路径后读取新目录 KMData 下的文件。
+        let saved = profiles::load_hollow(&self.game_path);
+        self.hollow_applied_profile = if saved.applied.trim().is_empty() {
+            saved.current.clone()
+        } else {
+            saved.applied.clone()
+        };
+        self.hollow_current_profile = saved.current;
+        self.hollow_profiles = saved.profiles;
+        self.favorites.retain(|k| !k.starts_with("hk:"));
+        self.favorites
+            .extend(favorites::load("hk", &self.game_path));
         self.version = version::check(&self.game_path);
         let api_enabled = api::is_enabled(&self.game_path);
         self.set_api_enabled(api_enabled);
+        // 进入管理器即启用方案模式：首次自动创建并应用「默认方案」，接管现有 Mods。
+        if let Err(e) = self.ensure_hollow_profile_layout() {
+            self.log_error(format!("初始化方案目录失败：{e}"));
+        }
         self.refresh_mods();
         if self.version.ok {
             self.log_success(format!(
@@ -1257,6 +1410,22 @@ impl AppState {
             return;
         }
         self.silksong_game_path = normalized;
+        paths::migrate_game_data_files(Path::new(&self.silksong_game_path));
+        let saved = profiles::load_silk(&self.silksong_game_path);
+        self.silk_applied_profile = if saved.applied.trim().is_empty() {
+            saved.current.clone()
+        } else {
+            saved.applied.clone()
+        };
+        self.silk_current_profile = saved.current;
+        self.silk_profiles = saved.profiles;
+        self.favorites.retain(|k| !k.starts_with("silk:"));
+        self.favorites
+            .extend(favorites::load("silk", &self.silksong_game_path));
+        // 进入管理器即启用方案模式：首次自动创建并应用「默认方案」，接管现有 BepInEx。
+        if let Err(e) = self.ensure_silk_profile_layout() {
+            self.log_error(format!("初始化丝之歌方案目录失败：{e}"));
+        }
         self.refresh_silk_installed();
         self.log_success(format!(
             "丝之歌路径已更新 · BepInEx · {} 个插件",
@@ -1308,7 +1477,6 @@ impl AppState {
 
     pub fn close_dropdowns(&mut self) {
         self.local_sort_open = false;
-        self.profile_menu_open = false;
         self.online_sort_open = false;
         self.online_filter_open = false;
         self.silk_sort_open = false;
@@ -2792,11 +2960,8 @@ mod tests {
     #[test]
     fn hollow_ctrl_a_selects_only_visible_local_mods() {
         let mut state = AppState::load();
-        state.hollow_profiles = vec![profiles::Profile::new(
-            profiles::DEFAULT_PROFILE_NAME,
-            "",
-        )];
-        state.hollow_current_profile = profiles::DEFAULT_PROFILE_NAME.into();
+        state.hollow_profiles = vec![profiles::Profile::new("默认方案", "")];
+        state.hollow_current_profile = "默认方案".into();
         state.hollow_profiles[0].mods = vec!["Alpha".into(), "Beta".into()];
         state.local_mods = vec![
             LocalMod {
@@ -2863,12 +3028,12 @@ mod tests {
             },
         ];
 
-        // 新方案名下没有任何 Mod：列表必须为空，不能把别的方案的 Mod 混进来。
-        assert!(state.local_filtered().is_empty());
-        assert!(state.profile_local_mods().is_empty());
-        assert!(!state.profile_owns_mod("Alpha"));
+        // 新机制：Mods 目录联接只指向当前方案，扫描结果天然只属于当前方案，
+        // 列表不再按名单过滤；归属判断也随目录走。
+        assert_eq!(state.local_filtered().len(), 2);
+        assert_eq!(state.profile_local_mods().len(), 2);
 
-        // 站在「纯净档」上装出来的 Mod 自动归它，不需要另外保存。
+        // 新装的 Mod 仍会去重地补进当前方案名单（保留给旧数据与卡片缓存）。
         assert_eq!(state.claim_into_current(vec!["Beta".into()]), 1);
         assert_eq!(
             state.claim_into_current(vec!["Beta".into()]),
@@ -2876,22 +3041,9 @@ mod tests {
             "同一个 Mod 不应重复归属"
         );
         assert_eq!(state.hollow_profiles[1].mods, vec!["Beta".to_string()]);
-        assert_eq!(state.profile_local_mods().len(), 1);
-        assert!(state.profile_owns_mod("beta"), "归属判断应忽略大小写");
-
-        // 切回默认方案：只看到它自己的 Alpha。
-        state.hollow_current_profile = "默认方案".into();
-        assert_eq!(
-            state
-                .local_filtered()
-                .iter()
-                .map(|m| m.name.as_str())
-                .collect::<Vec<_>>(),
-            ["Alpha"]
-        );
         assert_eq!(
             state.current_hollow_profile().map(|p| p.name.as_str()),
-            Some("默认方案")
+            Some("纯净档")
         );
     }
 
