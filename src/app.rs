@@ -12,8 +12,8 @@ use image::GenericImageView;
 use gpui::{
     div, img, linear_color_stop, linear_gradient, prelude::*, px, AnyElement, App, BoxShadow,
     ClipboardEntry, ClipboardItem, Context, CursorStyle, Div, Entity, ExternalPaths, FocusHandle,
-    Focusable, FontWeight, ImageFormat, IntoElement, ObjectFit, Point, Pixels, Render, ScrollHandle,
-    UniformListScrollHandle, Window, WindowHandle,
+    Focusable, FontWeight, ImageFormat, IntoElement, MouseMoveEvent, ObjectFit, Point, Pixels,
+    Render, ScrollHandle, UniformListScrollHandle, Window, WindowHandle,
 };
 
 use crate::backend::{
@@ -32,7 +32,7 @@ use crate::text_field::TextField;
 use crate::theme::*;
 use crate::widgets::*;
 
-pub const APP_VERSION: &str = "2.2.0";
+pub const APP_VERSION: &str = "2.2.1";
 
 /// 暂时隐藏所有夸克登录入口；以后需要恢复时改成 `true` 即可，登录实现保持原样。
 const QUARK_LOGIN_UI_ENABLED: bool = false;
@@ -96,9 +96,9 @@ const PROFILE_CARD_TEXT: u32 = 0xE6E8EC;
 const PROFILE_CARD_MUTED: u32 = 0x9AA3B2;
 /// 方案说明字数上限：多行输入框下方实时显示「还能输入 xxx 字」。
 const PROFILE_DESC_MAX_CHARS: usize = 233;
-/// 方案卡固定尺寸与网格间距：三列布局，选中卡保持同高，只替换卡内内容。
+/// 方案卡固定尺寸与网格间距：三列布局，任何状态都保持同高，只替换卡内内容。
 const PROFILE_CARD_WIDTH: f32 = 288.;
-const PROFILE_CARD_HEIGHT: f32 = 134.;
+const PROFILE_CARD_HEIGHT: f32 = 148.;
 const PROFILE_CARD_GAP: f32 = 12.;
 const PROFILE_CARD_COLS: usize = 3;
 
@@ -374,8 +374,10 @@ pub struct AppRoot {
     pub profile_editor: Option<ProfileEditor>,
     /// 方案弹窗里当前选中的卡片（单选）；只存在于本次弹窗，关闭即清空。
     pub profile_selected: std::collections::BTreeSet<String>,
-    /// 鼠标悬停中的方案名；悬停时该卡临时展开全部说明，不挤压其他卡片。
+    /// 鼠标悬停中的方案名；悬停时在光标旁浮出完整说明，不改变卡片高度。
     pub profile_hovered: Option<String>,
+    /// 鼠标悬停方案时的窗口坐标（浮层说明跟随鼠标定位）。
+    pub profile_hover_pos: Option<Point<Pixels>>,
     /// 方案弹窗编辑卡里的就地错误提示（重名 / 超长），比再弹一层对话框顺手
     pub profile_edit_error: Option<String>,
     /// 方案弹窗卡片区的滚动位置
@@ -561,6 +563,7 @@ impl AppRoot {
             profile_editor: None,
             profile_selected: std::collections::BTreeSet::new(),
             profile_hovered: None,
+            profile_hover_pos: None,
             profile_edit_error: None,
             profile_scroll: ScrollHandle::default(),
             profile_scrollbar_drag: Arc::new(Mutex::new(None)),
@@ -4785,6 +4788,7 @@ impl AppRoot {
                         this.state.close_dropdowns();
                         this.profile_selected.clear();
                         this.profile_hovered = None;
+                        this.profile_hover_pos = None;
                         this.state.profile_modal_open = true;
                         this.profile_edit_error = None;
                         cx.notify();
@@ -6559,7 +6563,7 @@ impl AppRoot {
     }
 
     /// 方案管理弹窗：卡片网格三列单选高亮，编辑 / 删除 / 应用按钮直接显示在选中的卡片上。
-    fn profile_overlay(&mut self, cx: &mut Context<Self>) -> Div {
+    fn profile_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let is_silk = self.state.is_silksong();
         let profiles = if is_silk {
             self.state.silk_profiles.clone()
@@ -6580,18 +6584,19 @@ impl AppRoot {
             .filter(|name| profiles.iter().any(|p| &p.name == *name))
             .cloned()
             .collect();
-        // 悬停展开只针对当前还在列表里的方案。
+        // 悬停说明浮层只针对当前还在列表里且未选中的方案（选中卡显示按钮，不弹说明）。
         let hovered_name: Option<String> = self
             .profile_hovered
             .clone()
-            .filter(|name| profiles.iter().any(|p| &p.name == name));
-        let hovered_index = hovered_name
+            .filter(|name| profiles.iter().any(|p| &p.name == name) && !selected.contains(name));
+        let hovered_desc: Option<String> = hovered_name
             .as_ref()
-            .and_then(|name| profiles.iter().position(|p| &p.name == name));
+            .and_then(|name| profiles.iter().find(|p| &p.name == name))
+            .map(|p| p.description.trim().to_string())
+            .filter(|desc| !desc.is_empty());
+        let hovered_pos = self.profile_hover_pos;
 
-        // 三列网格按行排列：卡片固定 288×134，选中只改变卡内内容不改变行高，
-        // 后续行和其他卡片的位置保持不动；悬停展开的那张绝对定位放在最后绘制，
-        // 盖在其他卡片上方而不挤压布局。
+        // 三列网格按行排列：卡片固定 288×148，任何状态都不改变行高与卡片位置。
         let mut cards = Vec::with_capacity(profiles.len());
         let can_delete = profiles.len() > 1;
         for (index, profile) in profiles.into_iter().enumerate() {
@@ -6604,14 +6609,10 @@ impl AppRoot {
         let card_count = cards.len();
         let slot_count = card_count + 1; // 末尾一张「新建方案」虚位卡
         let row_count = slot_count.div_ceil(PROFILE_CARD_COLS);
-        let row_tops: Vec<f32> = (0..row_count)
-            .map(|row| row as f32 * (PROFILE_CARD_HEIGHT + PROFILE_CARD_GAP))
-            .collect();
 
         let new_card = self.profile_new_card(cx).into_any_element();
         let mut cards_iter = cards.into_iter();
         let mut new_card = Some(new_card);
-        let mut hovered_card: Option<AnyElement> = None;
         let mut grid = div()
             .relative()
             .flex()
@@ -6643,39 +6644,74 @@ impl AppRoot {
                     div()
                         .w(px(PROFILE_CARD_WIDTH))
                         .h(px(PROFILE_CARD_HEIGHT))
-                        .flex_shrink_0(),
+                        .flex_shrink_0()
+                        .child(element),
                 );
-                if Some(index) == hovered_index {
-                    hovered_card = Some(element);
-                } else {
-                    row_div = row_div.child(
-                        div()
-                            .absolute()
-                            .top(px(0.))
-                            .left(px(col as f32 * (PROFILE_CARD_WIDTH + PROFILE_CARD_GAP)))
-                            .child(element),
-                    );
-                }
             }
             grid = grid.child(row_div);
-        }
-        if let Some(card) = hovered_card {
-            let index = hovered_index.unwrap_or(0);
-            let row = index / PROFILE_CARD_COLS;
-            let col = index % PROFILE_CARD_COLS;
-            grid = grid.child(
-                div()
-                    .absolute()
-                    .top(px(row_tops.get(row).copied().unwrap_or(0.)))
-                    .left(px(col as f32 * (PROFILE_CARD_WIDTH + PROFILE_CARD_GAP)))
-                    .child(card),
-            );
         }
 
         // 自定义滚动条浮在右缘 10px 上（不占布局），内容必须自己留出 16px 的槽。
         grid = grid.pr(px(SCROLL_GUTTER));
 
-        div()
+        // 悬停说明浮层：跟随鼠标右下偏移 16px，贴近视口边缘时自动翻转，空说明不显示。
+        let tooltip = hovered_desc.and_then(|desc| {
+            let pos = hovered_pos?;
+            let viewport = window.viewport_size();
+            let vw = f32::from(viewport.width);
+            let vh = f32::from(viewport.height);
+            let pad = 12.;
+            let gap = 16.;
+            let max_w = 320.;
+            // 按 12px 字号估算浮层尺寸（中文约 12px/字），用于边缘翻转避让。
+            let mut longest = 0usize;
+            let mut lines = 0usize;
+            for line in desc.lines() {
+                let chars = line.chars().count();
+                longest = longest.max(chars);
+                lines += chars.div_ceil(24).max(1);
+            }
+            let est_w = ((longest as f32 * 12.) + 26.).min(max_w);
+            let est_h = (lines.max(1) as f32 * 19.2) + 22.;
+            let mx = f32::from(pos.x);
+            let my = f32::from(pos.y);
+            let mut x = mx + gap;
+            if x + est_w + pad > vw {
+                x = mx - gap - est_w;
+            }
+            x = x.max(pad).min((vw - est_w - pad).max(pad));
+            let mut y = my + gap;
+            if y + est_h + pad > vh {
+                y = my - gap - est_h;
+            }
+            y = y.max(pad).min((vh - est_h - pad).max(pad));
+            Some(
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .max_w(px(max_w))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(R_LG))
+                    .bg(rgb(RAISED))
+                    .border_1()
+                    .border_color(rgb(BORDER_STRONG))
+                    .text_size(px(FS_SM))
+                    .line_height(px(19.2))
+                    .text_color(rgb(TEXT))
+                    .whitespace_normal()
+                    .child(desc)
+                    .shadow(vec![BoxShadow {
+                        color: gpui::rgba(0x73000000).into(),
+                        offset: gpui::point(px(0.), px(8.)),
+                        blur_radius: px(24.),
+                        spread_radius: px(0.),
+                    }]),
+            )
+        });
+
+        let mut overlay = div()
             .absolute()
             .top(px(0.))
             .left(px(0.))
@@ -6743,7 +6779,11 @@ impl AppRoot {
                             )
                             .child(Scrollbar::new(scroll, drag)),
                     ),
-            )
+            );
+        if let Some(tip) = tooltip {
+            overlay = overlay.child(tip);
+        }
+        overlay
     }
 
     /// 一张方案卡上的 Mod 总数：直接数该方案自己的独立目录。
@@ -6781,7 +6821,7 @@ impl AppRoot {
             .child(label("个 mod"))
     }
 
-    /// 一张方案卡：紧凑三列布局（288×134），照参考网页 `.base` 样式
+    /// 一张方案卡：紧凑三列布局（288×148），照参考网页 `.base` 样式
     /// （#171a21 底、#2a2f3a 细边、16px 圆角、16px 内边距；丝之歌主题映射为
     /// #211216 / #341b21 等莓果红棕令牌），标题放大到 18px。
     /// 使用中 = 右上角渐变「使用中」斜带（按主题切换配色）；选中 = 基础 1px 描边转为主色，
@@ -6802,10 +6842,10 @@ impl AppRoot {
         let mods_total = self.profile_mod_total(&profile.name);
         let select_name = name.clone();
         let hover_name = name.clone();
+        let leave_name = name.clone();
         let edit_name = name.clone();
         let apply_name = name.clone();
         let delete_names = vec![name.clone()];
-        let expanded = self.profile_hovered.as_deref() == Some(profile.name.as_str());
         // 卡片高度固定：选中只把说明/统计区换成操作按钮，不改变卡片与网格尺寸。
         let card_height = PROFILE_CARD_HEIGHT;
 
@@ -6855,9 +6895,8 @@ impl AppRoot {
                     .into_any_element()
             };
             col()
-                // 未悬停展开时紧接标题占满剩余高度（100 = 28 + 32 + 8 + 32）；
-                // 悬停展开显示说明时才补 12px 间距。
-                .when(expanded, |d| d.mt(px(12.)))
+                // 操作区位于标题行下方，上边距 12，在 148 固定高度里上下留白均衡。
+                .mt(px(12.))
                 .w_full()
                 .gap(px(8.))
                 .flex_shrink_0()
@@ -6874,9 +6913,8 @@ impl AppRoot {
             .flex()
             .flex_col()
             .w(px(PROFILE_CARD_WIDTH))
-            // 固定 134 高：选中时按钮替换说明区，不撑高本行；悬停展开可自然撑高（盖在上层不挤压布局）。
-            .when(expanded, |d| d.min_h(px(card_height)))
-            .when(!expanded, |d| d.h(px(card_height)))
+            // 固定 148 高：任何状态都不撑高本行，说明全文在悬停浮层里显示。
+            .h(px(card_height))
             .p(px(16.))
             .rounded(px(16.))
             .overflow_hidden()
@@ -6889,15 +6927,16 @@ impl AppRoot {
                 d.hover(|s| s.border_color(rgb(PROFILE_CARD_BORDER_HOVER)))
             })
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                if *hovered {
-                    if this.profile_hovered.as_deref() != Some(hover_name.as_str()) {
-                        this.profile_hovered = Some(hover_name.clone());
-                        cx.notify();
-                    }
-                } else if this.profile_hovered.as_deref() == Some(hover_name.as_str()) {
+                if !*hovered && this.profile_hovered.as_deref() == Some(leave_name.as_str()) {
                     this.profile_hovered = None;
+                    this.profile_hover_pos = None;
                     cx.notify();
                 }
+            }))
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                this.profile_hovered = Some(hover_name.clone());
+                this.profile_hover_pos = Some(event.position);
+                cx.notify();
             }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.toggle_profile_selection(&select_name, cx);
@@ -6922,7 +6961,7 @@ impl AppRoot {
                             .child(name),
                     ),
             )
-            .when(!selected || expanded, |d| {
+            .when(!selected, |d| {
                 d.child(
                     div()
                         .id(("profile-desc", index))
@@ -6934,9 +6973,10 @@ impl AppRoot {
                         .overflow_hidden()
                         .text_size(px(13.))
                         .text_color(rgb(if desc.is_empty() { TEXT_FAINT } else { PROFILE_CARD_MUTED }))
-                        // 固定高度下最多两行，超出用省略号；悬停展开后取消限行显示全文。
-                        .when(expanded, |d| d.min_h(px(44.)))
-                        .when(!expanded, |d| d.h(px(44.)).line_clamp(2).text_ellipsis())
+                        // 固定两行，超出用省略号；完整说明在悬停浮层里显示。
+                        .h(px(44.))
+                        .line_clamp(2)
+                        .text_ellipsis()
                         .child(if desc.is_empty() {
                             "未填写说明".to_string()
                         } else {
@@ -7098,8 +7138,8 @@ impl AppRoot {
         card()
             .id("profile-new-card")
             .relative()
-            .w(px(288.))
-            .h(px(134.))
+            .w(px(PROFILE_CARD_WIDTH))
+            .h(px(PROFILE_CARD_HEIGHT))
             .rounded(px(16.))
             .items_center()
             .justify_center()
@@ -7144,6 +7184,7 @@ impl AppRoot {
         self.profile_edit_error = None;
         self.profile_selected.clear();
         self.profile_hovered = None;
+        self.profile_hover_pos = None;
         cx.notify();
     }
 
@@ -8051,7 +8092,7 @@ impl Render for AppRoot {
             root = root.child(self.note_image_viewer_overlay(cx));
         }
         if self.state.profile_modal_open {
-            root = root.child(self.profile_overlay(cx));
+            root = root.child(self.profile_overlay(window, cx));
             // 编辑弹窗浮在卡片网格之上；取消 / 保存后自动消失。
             if self.profile_editor.is_some() {
                 root = root.child(self.profile_edit_modal(cx));
@@ -8502,8 +8543,8 @@ mod tests {
     }
 
     #[test]
-    fn app_version_is_2_2_0() {
-        assert_eq!(APP_VERSION, "2.2.0");
+    fn app_version_is_2_2_1() {
+        assert_eq!(APP_VERSION, "2.2.1");
     }
 
     #[test]
@@ -8789,7 +8830,7 @@ mod tests {
             card.contains("toggle_profile_selection") && card.contains("on_click("),
             "点卡片应切换选中状态"
         );
-        // 卡片紧凑三列：未选中 288×134，选中时加高放下两排按钮；16px 圆角 / 内边距，标题 18px。
+        // 卡片紧凑三列：任何状态都固定 288×148；16px 圆角 / 内边距，标题 18px。
         assert!(
             card.contains(".w(px(PROFILE_CARD_WIDTH))")
                 && card.contains(".h(px(card_height))")
@@ -8799,7 +8840,7 @@ mod tests {
         );
         assert!(
             code.contains("const PROFILE_CARD_WIDTH: f32 = 288.;")
-                && code.contains("const PROFILE_CARD_HEIGHT: f32 = 134.;")
+                && code.contains("const PROFILE_CARD_HEIGHT: f32 = 148.;")
                 && !code.contains("PROFILE_SELECTED_CARD_HEIGHT"),
             "三列网格尺寸常量应齐全，选中卡不得再单独加高"
         );
@@ -8845,8 +8886,15 @@ mod tests {
         assert!(
             !overlay.contains("row_heights")
                 && !overlay.contains("PROFILE_SELECTED_CARD_HEIGHT")
-                && overlay.contains("row_tops"),
-            "选中卡不得撑高所在行，其他卡片位置应保持不变"
+                && !overlay.contains("row_tops")
+                && !overlay.contains("hovered_card"),
+            "选中卡不得撑高所在行，悬停也不得替换或拉长卡片"
+        );
+        assert!(
+            overlay.contains("profile_hover_pos")
+                && overlay.contains("let tooltip = hovered_desc")
+                && overlay.contains("let max_w = 320.;"),
+            "悬停说明应浮在光标旁，而不是撑开卡片"
         );
         // 点卡片只单选：再点同一张取消，点另一张换过去；只动界面状态，不碰磁盘。
         let toggle_start = code
@@ -9650,15 +9698,15 @@ mod tests {
 
         let current = APP_VERSION;
         let fake = UpdateInfo {
-            version: "2.2.1".into(),
+            version: "2.2.2".into(),
             changelog: "修好了下载，界面也更好用了。".into(),
             link: "https://example.com/KnightModder.exe".into(),
             release_page: String::new(),
         };
         let (body, url) = AppRoot::startup_update_payload(&fake, current)
             .expect("发现新版本时应生成弹窗内容");
+        assert!(body.contains("v2.2.2"));
         assert!(body.contains("v2.2.1"));
-        assert!(body.contains("v2.2.0"));
         assert!(body.contains("修好了下载"));
         assert!(url.as_ref().unwrap().contains("example.com"));
 
@@ -9667,7 +9715,7 @@ mod tests {
         state.show_update_available(body, url);
         let dialog = state.dialog.as_ref().expect("新版本应自动弹出更新窗口");
         assert_eq!(dialog.title, "发现新版本");
-        assert!(dialog.body.contains("v2.2.0"));
+        assert!(dialog.body.contains("v2.2.1"));
         assert!(matches!(
             dialog.action,
             crate::state::DialogAction::ShowQr(_)
@@ -10088,7 +10136,7 @@ mod tests {
         let code = home.split("#[cfg(test)]").next().unwrap_or(home);
         assert!(code.contains("let has_path = !self.state.game_path.is_empty();"));
         assert!(code.contains("let version_line = if !has_path"));
-        assert!(code.contains("请选择游戏根目录（里面要有 {exe_hint}）"));
+        assert!(code.contains("\"请选择游戏根目录\""));
         assert!(!code.contains("badge(\"未选择\""), "HERO 不再用徽标表达未选择");
         assert!(!code.contains("badge(\"版本不符\""), "HERO 不再用徽标表达版本不符");
         assert!(code.contains("let status_color = if !has_path"));
@@ -10588,7 +10636,8 @@ mod tests {
             assert!(hero.contains("ObjectFit::Contain"), "{page} HERO 图标不能变形");
             assert!(!hero.contains("0xE8EBF2"), "{page} HERO 图标不能套白底卡片");
             assert!(hero.contains("rgb(BORDER_STRONG)"), "{page} HERO 图标应用深色描边底板");
-            assert!(hero.contains("btn_icon(\"启动游戏\""), "{page} HERO 需要启动游戏快捷操作");
+            assert!(!hero.contains("btn_icon(\"启动游戏\""), "{page} HERO 不再放启动游戏按钮");
+            assert!(!hero.contains("hero-launch"), "{page} HERO 不再有启动游戏按钮 id");
             assert!(hero.contains("btn_icon(\"打开目录\""), "{page} HERO 需要打开目录快捷操作");
             assert!(!hero.contains("OVERVIEW /"), "{page} HERO 不该再显示眉标");
             assert!(!hero.contains("badge("), "{page} HERO 不该再显示徽标");
@@ -10620,16 +10669,22 @@ mod tests {
         assert!(silk.contains("Thunderstore支持，拥有市面上绝大多数Mod"), "丝之歌 HERO 小字不对");
         assert!(app_code.contains("btn_icon(\"赞赏支持\", \"coin\""), "赞赏支持应使用金币图标");
 
-        for id in ["home-hero-launch", "home-hero-open-dir"] {
+        for id in ["home-hero-launch", "silk-hero-launch"] {
+            assert!(!home.contains(id) && !silk.contains(id), "HERO 不应再有启动游戏按钮 {id}");
+        }
+        for id in ["home-hero-open-dir"] {
             assert!(home.contains(id), "首页 HERO 缺少 {id}");
         }
-        for id in ["silk-hero-launch", "silk-hero-open-dir"] {
+        for id in ["silk-hero-open-dir"] {
             assert!(silk.contains(id), "丝之歌 HERO 缺少 {id}");
         }
+        for id in ["btn-hk-game-dir-open", "silk-btn-game-dir-open"] {
+            assert!(!home.contains(id) && !silk.contains(id), "游戏根目录行不应重复放打开按钮 {id}");
+        }
 
-        // 只保留“打开”按钮；更改/恢复默认按钮必须彻底消失。每个路径都有打开按钮。
+        // 只保留“打开”按钮；更改/恢复默认按钮必须彻底消失。除游戏根目录（HERO 已有打开目录）外每个路径都有打开按钮。
         for id in [
-            "btn-hk-game-dir-open", "btn-hk-profiles-open", "btn-hk-profiles-file-open",
+            "btn-hk-profiles-open", "btn-hk-profiles-file-open",
             "btn-hk-favorites-open", "btn-hk-note-file-open", "btn-note-images-open",
             "btn-dl-open",
         ] {
@@ -10647,12 +10702,20 @@ mod tests {
             assert!(!home.contains(id), "首页不应再有 {id}");
         }
         for id in [
-            "silk-btn-game-dir-open", "silk-btn-plugins-open", "silk-btn-profiles-open",
+            "silk-btn-profiles-open",
             "silk-btn-profiles-file-open", "silk-btn-favorites-open", "silk-btn-note-file-open",
             "silk-btn-note-images-open", "silk-btn-dl-open",
         ] {
             assert!(silk.contains(id), "丝之歌首页缺少 {id}");
         }
+        assert!(
+            !silk.contains("silk-btn-plugins-open") && !silk.contains("插件目录："),
+            "丝之歌设置页不应再显示插件目录和打开按钮"
+        );
+        assert!(
+            silk.contains("请选择游戏根目录"),
+            "丝之歌未选择路径时游戏根目录旁应提示请选择游戏根目录"
+        );
         assert_eq!(
             silk.matches("btn_icon(\"打开\", \"file\"").count(),
             3,

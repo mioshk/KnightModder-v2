@@ -864,7 +864,7 @@ a { color: inherit; }
 .dialog-actions { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
 .dialog-choices { display: flex; flex-direction: column; gap: 6px; }
 
-/* 资料卡：288×134（选中保持同高），圆角 16，内边距 16，底色/描边/文字随主题令牌切换（HK #171A21 / SS #211216） */
+/* 资料卡：288×148（任何状态固定同高，悬停/选中都不拉长），圆角 16，内边距 16，底色/描边/文字随主题令牌切换（HK #171A21 / SS #211216） */
 .profile-panel {
   width: 960px; max-width: none; height: 640px; flex: none;
   display: flex; flex-direction: column; gap: 12px; padding: 18px;
@@ -878,7 +878,7 @@ a { color: inherit; }
 .profile-grid { display: flex; flex-direction: column; gap: 12px; }
 .profile-grid-row { display: flex; align-items: flex-start; gap: 12px; }
 .profile-card {
-  position: relative; flex: none; width: 288px; height: 134px; padding: 16px;
+  position: relative; flex: none; width: 288px; height: 148px; padding: 16px;
   display: flex; flex-direction: column; border-radius: 16px; overflow: hidden; cursor: pointer;
   background: var(--profile-bg); border: 1px solid var(--profile-border);
 }
@@ -898,8 +898,18 @@ a { color: inherit; }
 .profile-stat-emoji { font-size: 13px; line-height: normal; }
 .profile-stat-num { font-size: 12px; font-weight: 700; color: var(--profile-text); line-height: normal; }
 .profile-stat-label { font-size: 12px; color: var(--profile-muted); line-height: normal; }
-.profile-actions { margin-top: 0; width: 100%; flex: none; display: flex; flex-direction: column; gap: 8px; }
+.profile-actions { margin-top: 12px; width: 100%; flex: none; display: flex; flex-direction: column; gap: 8px; }
 .profile-actions-row { display: flex; align-items: center; width: 100%; gap: 8px; }
+.profile-tooltip {
+  position: fixed; left: 0; top: 0; z-index: 200;
+  display: none; max-width: 320px; padding: 10px 12px;
+  border-radius: 8px; background: var(--raised); border: 1px solid var(--border-strong);
+  color: var(--text); font-size: 12px; line-height: 1.6;
+  white-space: pre-wrap; word-break: break-word;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .45);
+  pointer-events: none;
+}
+.profile-tooltip.is-visible { display: block; }
 .profile-ribbon {
   position: absolute; top: 0; right: 0; width: 180px; height: 80px;
   pointer-events: none; overflow: hidden;
@@ -917,7 +927,7 @@ a { color: inherit; }
   color: #1A0709;
 }
 .profile-new-card {
-  flex: none; width: 288px; height: 134px; border-radius: 16px;
+  flex: none; width: 288px; height: 148px; border-radius: 16px;
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
   background: var(--panel); border: 1px solid var(--border); cursor: pointer;
 }
@@ -1317,7 +1327,7 @@ a { color: inherit; }
             <div class="type-row"><span class="tk-label">FS_XS · 11</span><span class="tk-sample mono" style="font-size:11px;color:#5F6C84">辅助说明 / 时间 / 计数 / 日志 · Cascadia Mono</span></div>
             <div class="type-note">
               字重：NORMAL 400 · MEDIUM 500 · SEMIBOLD 600 · BOLD 700。圆角：R_SM 4（徽章 / 下拉项 / 行内更新按钮）· R_MD 6（按钮 / 输入框 / 图标按钮 / 导航项）· R_LG 8（卡片 / 弹窗 / 大按钮）· 资料卡 16。
-              固定尺寸：按钮 32（资料卡内 34 / 在线行内 28 / 行内更新 24）· 图标按钮 32（API 条内 26 圆形）· Chip 28 · 导航项 36 · 顶栏 52 · 底栏 50 · 侧栏 226 · 详情抽屉 360 · 在线行 54（丝之歌 58）· 本地行 54 · 资料卡 288×134（选中同高，间距 12）· 资料卡说明上限 233 字。
+              固定尺寸：按钮 32（资料卡内 34 / 在线行内 28 / 行内更新 24）· 图标按钮 32（API 条内 26 圆形）· Chip 28 · 导航项 36 · 顶栏 52 · 底栏 50 · 侧栏 226 · 详情抽屉 360 · 在线行 54（丝之歌 58）· 本地行 54 · 资料卡 288×148（所有状态固定同高，不拉长，间距 12）· 资料卡说明上限 233 字。
             </div>
           </div>
         </div>
@@ -2055,13 +2065,13 @@ a { color: inherit; }
         <div class="spec-head">
           <div>
             <h3>本地页顶部操作按钮 <code>install_files_button()</code> · <code>mod_dir_button()</code></h3>
-            <p>两个按钮共用同一套 Subtle 配色：RAISED 实底、同色描边、TEXT 文字与图标，悬停换 PANEL_HOVER；左侧 install 图标「手动安装Mod」，紧跟 folder 图标「打开模组目录」，两者不再使用不同的主色/次级配色。</p>
+            <p>两个按钮共用同一套 Subtle 配色：RAISED 实底、同色描边、TEXT 文字与图标，悬停换 PANEL_HOVER；左侧 box 图标「手动安装Mod」，紧跟 folder 图标「打开模组目录」，两者不再使用不同的主色/次级配色。</p>
           </div>
           <span class="spec-src">.btn.btn-subtle</span>
         </div>
         <div class="spec-stage">
           <div class="row" style="gap:8px">
-            <button type="button" class="btn btn-subtle"><svg class="ico" aria-hidden="true"><use href="#i-install"/></svg>手动安装Mod</button>
+            <button type="button" class="btn btn-subtle"><svg class="ico" aria-hidden="true"><use href="#i-box"/></svg>手动安装Mod</button>
             <button type="button" class="btn btn-subtle"><svg class="ico" aria-hidden="true"><use href="#i-folder"/></svg>打开模组目录</button>
           </div>
         </div>
@@ -2535,7 +2545,7 @@ a { color: inherit; }
         <div class="spec-head">
           <div>
             <h3>首页 HERO 与路径设置卡</h3>
-            <p>HERO：卡片底、内边距 18、间距 16、圆角 8、裁剪溢出；左侧 4px 满高色条直接画在卡片左边框上（<code>border-left: 4px solid var(--hero-bar)</code>），与 HERO 同高并天然沿着 8px 圆角弯曲（HK ACCENT / 丝之歌 VIOLET）。64×64 圆角 8 图标盒（HK ACCENT_SOFT / 丝之歌 VIOLET_SOFT 底 + BORDER_STRONG 边 + 10 内边距），右侧标题 18/600 + 13px TEXT_MUTED 副标题；最右两个按钮（启动游戏 Subtle / 打开目录 Ghost）。下方设置卡：卡片底、内边距 16、间距 12（或 10）；小节标题为 16px ACCENT 图标 + 15/600 文字；路径行：path_box + Subtle 按钮；分隔线；状态行：6px 圆点 + 12px 文字。设置卡依次为「游戏根目录」「数据文件」（<code>layers</code> 图标 + <code>path_setting_row</code> 依次列出当前游戏根目录 <code>KMData</code> 数据目录与其中的配置文件：数据目录带 Ghost「打开」按钮、方案数据 <code>profiles.json</code>、收藏夹 <code>favorites.json</code>；<code>config.json</code> 与这些配置文件都集中在 <code>&lt;游戏目录&gt;/KMData</code>，安装记录不在设置页展示）「笔记与图片」（笔记默认 <code>KMData/.notes.json</code>）「下载与缓存」。每个路径行都带 Ghost「打开」按钮：目录用 <code>folder</code> 图标并打开目录；文件（方案数据、收藏夹、笔记）用 <code>file</code> 图标并直接打开文件本身（文件不存在时先补空默认内容）。丝之歌「游戏根目录」卡的插件目录行也带 Ghost「打开」按钮。path_setting_row：14px 图标 + 固定 84px 标签（12px TEXT_MUTED）+ path_box + Ghost 按钮，间距 8。</p>
+            <p>HERO：卡片底、内边距 18、间距 16、圆角 8、裁剪溢出；左侧 4px 满高色条直接画在卡片左边框上（<code>border-left: 4px solid var(--hero-bar)</code>），与 HERO 同高并天然沿着 8px 圆角弯曲（HK ACCENT / 丝之歌 VIOLET）。64×64 圆角 8 图标盒（HK ACCENT_SOFT / 丝之歌 VIOLET_SOFT 底 + BORDER_STRONG 边 + 10 内边距），右侧标题 18/600 + 13px TEXT_MUTED 副标题；最右一个按钮（打开目录 Ghost）。下方设置卡：卡片底、内边距 16、间距 12（或 10）；小节标题为 16px ACCENT 图标 + 15/600 文字；路径行：path_box + Subtle 按钮；分隔线；状态行：6px 圆点 + 12px 文字（空洞骑士的校验状态紧跟在「游戏根目录」标题后面，不再单独占一行）。设置卡依次为「游戏根目录」「数据文件」（<code>layers</code> 图标 + <code>path_setting_row</code> 依次列出当前游戏根目录 <code>KMData</code> 数据目录与其中的配置文件：数据目录带 Ghost「打开」按钮、方案数据 <code>profiles.json</code>、收藏夹 <code>favorites.json</code>；<code>config.json</code> 与这些配置文件都集中在 <code>&lt;游戏目录&gt;/KMData</code>，安装记录不在设置页展示）「笔记与图片」（笔记默认 <code>KMData/.notes.json</code>）「下载与缓存」。每个路径行都带 Ghost「打开」按钮（游戏根目录行只保留浏览/自动检测，打开目录在 HERO 区）：目录用 <code>folder</code> 图标并打开目录；文件（方案数据、收藏夹、笔记）用 <code>file</code> 图标并直接打开文件本身（文件不存在时先补空默认内容）。path_setting_row：14px 图标 + 固定 84px 标签（12px TEXT_MUTED）+ path_box + Ghost 按钮，间距 8。</p>
           </div>
           <span class="spec-src">.home-wrap / .hero-card / .hero-icon / .home-card / .path-setting-row</span>
         </div>
@@ -2554,7 +2564,6 @@ a { color: inherit; }
                   <div class="hero-sub only-ss">Thunderstore支持，拥有市面上绝大多数Mod</div>
                 </div>
                 <div class="row" style="gap:8px;flex:none">
-                  <button type="button" class="btn btn-subtle"><svg class="ico" aria-hidden="true"><use href="#i-play"/></svg>启动游戏</button>
                   <button type="button" class="btn btn-ghost"><svg class="ico" aria-hidden="true"><use href="#i-folder"/></svg>打开目录</button>
                 </div>
               </div>
@@ -2563,18 +2572,14 @@ a { color: inherit; }
             <div class="card home-card">
               <div class="row" style="gap:8px">
                 <div class="section-head"><svg class="ico" aria-hidden="true"><use href="#i-pin"/></svg>游戏根目录</div>
+                <span class="dot bg-success"></span>
+                <span style="font-size:12px;color:var(--text-muted)">校验通过 · 1.5.78.11833</span>
                 <span class="grow"></span>
               </div>
               <div class="row wrap" style="gap:8px">
                 <div class="path-box">D:\SteamLibrary\steamapps\common\Hollow Knight</div>
                 <button type="button" class="btn btn-subtle"><svg class="ico" aria-hidden="true"><use href="#i-folder"/></svg>浏览</button>
                 <button type="button" class="btn btn-subtle"><svg class="ico" aria-hidden="true"><use href="#i-search"/></svg>自动检测</button>
-                <button type="button" class="btn btn-ghost"><svg class="ico" aria-hidden="true"><use href="#i-folder"/></svg>打开</button>
-              </div>
-              <div class="divider"></div>
-              <div class="status-line">
-                <span class="dot bg-success"></span>
-                <span style="font-size:12px;color:var(--text-muted)">校验通过 · 1.5.78.11833</span>
               </div>
             </div>
 
@@ -2689,9 +2694,9 @@ a { color: inherit; }
         <div class="spec-head">
           <div>
             <h3>模组预设方案管理弹窗 <code>profile_overlay()</code> · 方案卡 <code>profile_card()</code> · 新建卡</h3>
-            <p>遮罩 <code>rgba(0,0,0,0.667)</code>；面板固定 960×640、内边距 18、间距 12、圆角 8、<b>BG</b> 底、BORDER_STRONG 边。头部：18px ACCENT layers + 15/700 标题 + 11px TEXT_FAINT 提示 + 32px 关闭图标按钮。卡片区三列、卡宽 288、间距 12、网格右侧留 16px 滚动条槽。方案卡：底色/描边/文字走主题令牌 <code>--profile-bg / --profile-border / --profile-border-hover / --profile-text / --profile-muted</code>（HK：<code>#171A21 / #2A2F3A / #3A4150 / #E6E8EC / #9AA3B2</code>；SS：<code>#211216 / #341B21 / #4A2830 / #F7EDF0 / #BCA4AB</code>）、圆角 16、内边距 16、<b>选中与未选中都固定高 134</b>（选中不撑高行，后续行和其他卡片位置不变）；悬停边变 <code>--profile-border-hover</code>；选中边改 1px ACCENT，说明与统计区隐藏，原地换成操作区。名称 18px / 700 / 行高 28 / <code>--profile-text</code>（已应用时右侧留 76px 给「使用中」斜带）；说明 13px / 行高 22 / 高 44 / 最多两行省略 / <code>--profile-muted</code>（空则 TEXT_FAINT「未填写说明」）；统计行 12px 灰字 + 粗体亮色数字（📦 N 个 mod，高 18，上边距 4）；选中操作区紧接标题行、上边距 0、间距 8：编辑（Subtle）与删除（Danger）各占一半，下方是通栏「应用」（Primary），32+8+32 正好占满标题行下方的 72px，全部沿用与通用对话框一致的通用按钮规范（高 32、圆角 6、左右 14、字号 13 / 400、图文间距 8、图标 16，样式与悬停同页面其它按钮；已应用时换标准禁用按钮 + check 图标 + 默认箭头光标）。选中描边为 1px ACCENT。已应用卡右上角贴近角落叠加 45° 渐变斜带，文字「使用中」13px / 700（HK 蓝→青渐变，SS 红→橙渐变）。两款游戏共用同一套方案入口、弹窗与卡片：进入管理器即自动创建并启用「默认方案」（接管现有普通目录），不再有常规加载模式；至少保留一个方案，仅剩一个方案时删除按钮禁用，删除最后一个会被拒绝。方案元数据 <code>profiles.json</code> 跟着游戏目录走（空洞骑士与丝之歌都在 <code>&lt;游戏目录&gt;/KMData/profiles.json</code>），不同位置的 KnightModder 共用同一套方案；空洞骑士方案目录在 <code>hollow_knight_Data/Managed/KMProfiles/&lt;方案名&gt;</code>（<code>Mods</code> 联接指向它）；丝之歌按 r2modman 的配置档思路，方案目录在 <code>&lt;游戏目录&gt;/KMProfiles/&lt;方案名&gt;</code>，里面保存完整的 <code>BepInEx/</code>（core / config / plugins / patchers 等）和 <code>winhttp.dll</code>、<code>doorstop_config.ini</code> 等根目录加载器文件，安装记录 <code>.km-thunderstore.json</code> 在方案自己的 <code>BepInEx/</code> 内；游戏根目录的 <code>BepInEx</code> 联接指向当前方案的 <code>BepInEx</code>，加载器文件同步到根目录，切换只改指向，各方案互不共用核心、配置、Doorstop 开关和 Mod。</p>
+            <p>遮罩 <code>rgba(0,0,0,0.667)</code>；面板固定 960×640、内边距 18、间距 12、圆角 8、<b>BG</b> 底、BORDER_STRONG 边。头部：18px ACCENT layers + 15/700 标题 + 11px TEXT_FAINT 提示 + 32px 关闭图标按钮。卡片区三列、卡宽 288、间距 12、网格右侧留 16px 滚动条槽。方案卡：底色/描边/文字走主题令牌 <code>--profile-bg / --profile-border / --profile-border-hover / --profile-text / --profile-muted</code>（HK：<code>#171A21 / #2A2F3A / #3A4150 / #E6E8EC / #9AA3B2</code>；SS：<code>#211216 / #341B21 / #4A2830 / #F7EDF0 / #BCA4AB</code>）、圆角 16、内边距 16、<b>任何状态（常态 / 悬停 / 选中 / 已应用）都固定高 148，绝不拉长</b>（行高和其他卡片位置始终不变）；悬停边变 <code>--profile-border-hover</code>，卡片高度与内部布局不变；鼠标悬停在未选中的卡片上时在光标旁浮出<b>完整说明文本</b>（<code>.profile-tooltip</code>：跟随鼠标、右下偏移 16px、贴近视口边缘时自动翻转避让、空说明不显示；选中卡出现按钮时不弹说明，避免影响操作），卡片内不再展开说明。选中边改 1px ACCENT，说明与统计区隐藏，原地换成操作区。名称 18px / 700 / 行高 28 / <code>--profile-text</code>（已应用时右侧留 76px 给「使用中」斜带）；说明 13px / 行高 22 / 高 44 / 最多两行省略 / <code>--profile-muted</code>（空则 TEXT_FAINT「未填写说明」）；统计行 12px 灰字 + 粗体亮色数字（📦 N 个 mod，高 18，上边距 4）；选中操作区位于标题行下方，<b>上边距 12</b>、按钮行间距 8：编辑（Subtle）与删除（Danger）各占一半，下方是通栏「应用」（Primary），两排 32+8+32=72，与标题 28、上边距 12 合计 112，在 148 固定高度里上下留白均衡，按钮不再贴着标题；全部沿用与通用对话框一致的通用按钮规范（高 32、圆角 6、左右 14、字号 13 / 400、图文间距 8、图标 16，样式与悬停同页面其它按钮；已应用时换标准禁用按钮 + check 图标 + 默认箭头光标）。选中描边为 1px ACCENT。已应用卡右上角贴近角落叠加 45° 渐变斜带，文字「使用中」13px / 700（HK 蓝→青渐变，SS 红→橙渐变）。两款游戏共用同一套方案入口、弹窗与卡片：进入管理器即自动创建并启用「默认方案」（接管现有普通目录），不再有常规加载模式；至少保留一个方案，仅剩一个方案时删除按钮禁用，删除最后一个会被拒绝。方案元数据 <code>profiles.json</code> 跟着游戏目录走（空洞骑士与丝之歌都在 <code>&lt;游戏目录&gt;/KMData/profiles.json</code>），不同位置的 KnightModder 共用同一套方案；空洞骑士方案目录在 <code>hollow_knight_Data/Managed/KMProfiles/&lt;方案名&gt;</code>（<code>Mods</code> 联接指向它）；丝之歌按 r2modman 的配置档思路，方案目录在 <code>&lt;游戏目录&gt;/KMProfiles/&lt;方案名&gt;</code>，里面保存完整的 <code>BepInEx/</code>（core / config / plugins / patchers 等）和 <code>winhttp.dll</code>、<code>doorstop_config.ini</code> 等根目录加载器文件，安装记录 <code>.km-thunderstore.json</code> 在方案自己的 <code>BepInEx/</code> 内；游戏根目录的 <code>BepInEx</code> 联接指向当前方案的 <code>BepInEx</code>，加载器文件同步到根目录，切换只改指向，各方案互不共用核心、配置、Doorstop 开关和 Mod。</p>
           </div>
-          <span class="spec-src">.profile-panel / .profile-card / .profile-actions / .profile-new-card / .profile-ribbon</span>
+          <span class="spec-src">.profile-panel / .profile-card / .profile-actions / .profile-tooltip / .profile-new-card / .profile-ribbon</span>
         </div>
         <div class="spec-stage" style="padding:0">
           <div class="backdrop-demo">
@@ -2708,19 +2713,19 @@ a { color: inherit; }
                 <div class="profile-grid">
                   <div class="profile-grid-row">
                     <!-- 已应用（未选中） -->
-                    <div class="profile-card is-applied">
+                    <div class="profile-card is-applied" data-profile-desc="主打 BOSS 战与护符流派测试。">
                       <div class="profile-name-row"><span class="profile-name">战斗预设</span></div>
                       <div class="profile-desc">主打 BOSS 战与护符流派测试。</div>
                       <div class="profile-stat-row"><span class="profile-stat-emoji">📦</span><span class="profile-stat-num">12</span><span class="profile-stat-label">个 mod</span></div>
                       <div class="profile-ribbon" aria-hidden="true"><span>使用中</span></div>
                     </div>
                     <!-- 普通未选中 -->
-                    <div class="profile-card">
+                    <div class="profile-card" data-profile-desc="保留全部外观与音乐模组，适合慢慢逛图收集。">
                       <div class="profile-name-row"><span class="profile-name">探索预设</span></div>
                       <div class="profile-desc">保留全部外观与音乐模组，适合慢慢逛图收集。</div>
                       <div class="profile-stat-row"><span class="profile-stat-emoji">📦</span><span class="profile-stat-num">8</span><span class="profile-stat-label">个 mod</span></div>
                     </div>
-                    <!-- 选中（未应用）：说明/统计区被操作区替换，高度仍为 134 -->
+                    <!-- 选中（未应用）：说明/统计区被操作区替换，固定高 148 不拉长；选中卡不弹悬停说明 -->
                     <div class="profile-card is-selected">
                       <div class="profile-name-row"><span class="profile-name">速通预设</span></div>
                       <div class="profile-actions">
@@ -2733,7 +2738,7 @@ a { color: inherit; }
                     </div>
                   </div>
                   <div class="profile-grid-row">
-                    <!-- 选中 + 已应用：高度仍为 134 -->
+                    <!-- 选中 + 已应用：固定高 148 不拉长 -->
                     <div class="profile-card is-applied is-selected">
                       <div class="profile-name-row"><span class="profile-name">日常预设</span></div>
                       <div class="profile-actions">
@@ -2754,6 +2759,7 @@ a { color: inherit; }
                   </div>
                 </div>
               </div>
+              <div class="profile-tooltip" id="profileTooltip" role="tooltip"></div>
             </div>
           </div>
         </div>
@@ -2873,7 +2879,7 @@ a { color: inherit; }
               <tr><td>图标按钮</td><td><code>.icon-btn</code> · <code>.icon-btn.is-round-sm</code>（放进 <code>.api-bar</code> 时白色半透明底 + 白色描边与图标）</td><td class="src">src/widgets.rs · icon_button / api_round_button</td></tr>
               <tr><td>禁用按钮</td><td><code>.btn.is-disabled</code>（可加行内文字色覆盖）</td><td class="src">src/widgets.rs · btn_disabled / btn_disabled_icon</td></tr>
               <tr><td>列表行按钮（在线 / 本地统一）</td><td><code>.btn.h28</code>（固定宽 76）+ 语义色（<code>.btn-install / -success / -warning / -control</code>）· 暂停 / 取消 <code>.btn-control.h28</code> · 禁用 <code>.btn-install.is-disabled.h28</code> · 收藏图标按钮 <code>.btn-subtle.h28.icon-only</code>（宽 40，与其它按钮同款）</td><td class="src">src/pages/online.rs / local_common.rs / silksong.rs · 统一按钮规范</td></tr>
-              <tr><td>本地页顶部操作按钮</td><td><code>.btn.btn-subtle</code>（手动安装Mod / 打开模组目录同配色）</td><td class="src">src/pages/local_common.rs · install_files_button / mod_dir_button</td></tr>
+              <tr><td>本地页顶部操作按钮</td><td><code>.btn.btn-subtle</code>（手动安装Mod 用 box 图标 / 打开模组目录用 folder 图标，同配色）</td><td class="src">src/pages/local_common.rs · install_files_button / mod_dir_button</td></tr>
               <tr><td>徽章 / 分类标签</td><td><code>.badge</code> + <code>.badge-accent / -accent2 / -success / -warning / -danger / -teal / -muted / -installed</code> · <code>.tag-boss / -gameplay / -decor / -dep / -tool / -audio / -map / -other</code></td><td class="src">src/widgets.rs · badge / tag · src/theme.rs · tag_color</td></tr>
               <tr><td>筛选胶囊 / 状态点</td><td><code>.chip(.is-active)</code> · <code>.dot</code> · <code>.installed-dot</code> · <code>.local-status</code></td><td class="src">src/widgets.rs · chip / dot / installed_dot</td></tr>
               <tr><td>复选框 / 三态筛选行 / 两态行</td><td><code>.filter-checkbox</code> · <code>.filter-row.is-included / .is-excluded</code> · <code>.filter-ban</code> · <code>.filter-item.is-checked</code> · <code>.filter-group</code> · <code>.filter-clear</code></td><td class="src">src/widgets.rs · filter_checkbox / filter_item · src/app.rs · dropdown_overlay</td></tr>
@@ -2894,7 +2900,7 @@ a { color: inherit; }
               <tr><td>日志坞</td><td><code>.log-dock(.is-open / .is-closed)</code> · <code>.log-bar</code> · <code>.btn-log</code> · <code>.log-view</code> · <code>.log-line / .log-time / .log-tag / .log-msg</code></td><td class="src">src/app.rs · log_dock · src/log_view.rs</td></tr>
               <tr><td>首页 HERO / 路径设置</td><td><code>.home-wrap</code> · <code>.hero-card</code>（左色条用 <code>border-left</code>）· <code>.hero-icon</code> · <code>.home-card</code> · <code>.path-setting-row</code> · <code>.section-head</code></td><td class="src">src/pages/home.rs · silk_home_view · src/widgets.rs · card / section_head / path_setting_row</td></tr>
               <tr><td>对话框 / 标题行</td><td><code>.dialog</code> · <code>.title-row</code> · <code>.title-icon(.is-danger)</code> · <code>.dialog-choices</code> · <code>.dialog-actions</code></td><td class="src">src/app.rs · dialog_overlay · title_row</td></tr>
-              <tr><td>方案管理弹窗 / 方案卡</td><td><code>.profile-panel</code> · <code>.profile-grid</code> · <code>.profile-card(.is-applied / .is-selected)</code> · <code>.profile-name</code> · <code>.profile-desc</code> · <code>.profile-stat-row</code> · <code>.profile-actions</code> · <code>.profile-ribbon</code> · <code>.profile-new-card</code></td><td class="src">src/app.rs · profile_overlay / profile_card / profile_new_card / profile_stat_row</td></tr>
+              <tr><td>方案管理弹窗 / 方案卡</td><td><code>.profile-panel</code> · <code>.profile-grid</code> · <code>.profile-card(.is-applied / .is-selected)</code> · <code>.profile-name</code> · <code>.profile-desc</code> · <code>.profile-stat-row</code> · <code>.profile-actions</code> · <code>.profile-tooltip</code> · <code>.profile-ribbon</code> · <code>.profile-new-card</code></td><td class="src">src/app.rs · profile_overlay / profile_card / profile_new_card / profile_stat_row</td></tr>
               <tr><td>方案编辑弹窗</td><td><code>.profile-edit-modal</code> · <code>.modal-head</code> · <code>.field-group</code> · <code>.field-counter</code> · <code>.modal-footer</code></td><td class="src">src/app.rs · profile_edit_modal</td></tr>
               <tr><td>笔记编辑弹窗</td><td><code>.note-editor-modal</code> · <code>.note-title-row</code> · <code>.note-editor-body</code> · <code>.note-image-grid</code> · <code>.note-image</code> · <code>.note-image-remove</code></td><td class="src">src/app.rs · note_editor_overlay / note_title_row</td></tr>
               <tr><td>颜色 / 字体 / 圆角令牌</td><td><code>[data-theme="hk"]</code> · <code>[data-theme="ss"]</code> 的 CSS 变量</td><td class="src">src/theme.rs</td></tr>
@@ -2914,7 +2920,7 @@ a { color: inherit; }
         <div class="spec-stage">
           <div class="stage-note" style="font-size:12px">
             1. <b>颜色只用变量</b>：写 <code>var(--accent)</code> / <code>var(--success-soft)</code> 等，不写死十六进制；两套主题由外层 <code>data-theme="hk|ss"</code> 自动切换。大多数语义色两套主题相同；丝之歌不使用绿色、土豪金或紫色，SUCCESS / INSTALLED 选用莓果粉（#EC6F8E，候选配色见 <code>ss-installed-color-preview.html</code>）、WARNING 用柔橙（#FF9A6B）、CYAN 用天蓝（#72C6F2），<code>#171A21 / #2A2F3A</code> 等资料卡常量除外。<br>
-            2. <b>尺寸照抄</b>：按钮 32 / 行内紧凑按钮统一 28 高 × 76 宽（在线与本地列表行共用 <code>.btn.h28</code>，不再有独立小按钮；列表行外壳统一高 54 / 左右 10 / 间距 10 / 圆角 6）/ 图标按钮 32 / Chip 28 / 行高 54（丝之歌在线 58）/ 侧栏 226 / 抽屉 360 / 资料卡 288×134（选中同高）；只有调用点明确覆盖时才改（如 34、42、26）。<br>
+            2. <b>尺寸照抄</b>：按钮 32 / 行内紧凑按钮统一 28 高 × 76 宽（在线与本地列表行共用 <code>.btn.h28</code>，不再有独立小按钮；列表行外壳统一高 54 / 左右 10 / 间距 10 / 圆角 6）/ 图标按钮 32 / Chip 28 / 行高 54（丝之歌在线 58）/ 侧栏 226 / 抽屉 360 / 资料卡 288×148（所有状态固定同高，不拉长）；只有调用点明确覆盖时才改（如 34、42、26）。<br>
             3. <b>图标</b>：来自 <code>assets/icons/*.svg</code>，16×16、stroke 1.5、<code>currentColor</code>；<b>每个按钮都必须带左侧图标</b>（取消=close、保存=save、安装=download、已安装=check、更新=refresh、删除=trash、收藏=star / star-fill），图标按钮用 SVG 而不是 ☆/★ 等字符；按钮内图标色固定为对应语义色（Primary→ACCENT_HOVER、Success→SUCCESS、Warning→WARNING、Danger→DANGER、Subtle→TEXT、Ghost→TEXT_MUTED），悬停不改图标色。<br>
             4. <b>悬停</b>：真实交互用 <code>:hover</code>，静态对照可加 <code>.is-hover</code>；gpui 没有过渡动画，CSS 也<b>不要加 transition</b>。<br>
             5. <b>文字截断</b>：单行省略用 <code>.ell</code>（overflow hidden + nowrap + ellipsis）或组件自带的省略规则；资料卡说明两行截断用 <code>-webkit-line-clamp: 2</code>。<br>
@@ -2951,6 +2957,34 @@ a { color: inherit; }
   var saved = 'hk';
   try { saved = localStorage.getItem('km-ui-lib-theme') || 'hk'; } catch (e) {}
   apply(saved === 'ss' ? 'ss' : 'hk');
+
+  // 方案卡悬停：在鼠标旁浮出完整说明文本（卡片本身固定高，不展开、不拉长）。
+  var tip = document.getElementById('profileTooltip');
+  if (tip) {
+    var placeTip = function (ev) {
+      var pad = 12, gap = 16;
+      var w = tip.offsetWidth, h = tip.offsetHeight;
+      var x = ev.clientX + gap;
+      var y = ev.clientY + gap;
+      if (x + w + pad > window.innerWidth) x = ev.clientX - gap - w;
+      if (y + h + pad > window.innerHeight) y = ev.clientY - gap - h;
+      tip.style.left = Math.max(pad, x) + 'px';
+      tip.style.top = Math.max(pad, y) + 'px';
+    };
+    document.querySelectorAll('.profile-card[data-profile-desc]').forEach(function (card) {
+      var text = (card.getAttribute('data-profile-desc') || '').trim();
+      if (!text) return;
+      card.addEventListener('mouseenter', function (ev) {
+        tip.textContent = text;
+        tip.classList.add('is-visible');
+        placeTip(ev);
+      });
+      card.addEventListener('mousemove', placeTip);
+      card.addEventListener('mouseleave', function () {
+        tip.classList.remove('is-visible');
+      });
+    });
+  }
 })();
 </script>
 </body>

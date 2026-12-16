@@ -104,7 +104,7 @@ pub(crate) fn empty_detail(
 /// 顶部「手动安装Mod」按钮：文字、图标、配色都只在这里定义一次，
 /// 与后面的「打开模组目录」保持同一套次级按钮配色。
 pub(crate) fn install_files_button(id: &'static str) -> Stateful<Div> {
-    btn_icon("手动安装Mod", "install", Btn::Subtle).id(id)
+    btn_icon("手动安装Mod", "box", Btn::Subtle).id(id)
 }
 
 /// 详情卡里整行的「打开 Mod 文件夹」。
@@ -650,7 +650,8 @@ mod tests {
             .expect("安装按钮函数应有明确边界")
             + start;
         let block = &code[start..end];
-        assert!(block.contains("\"install\""), "安装按钮必须用安装图标");
+        assert!(block.contains("\"box\""), "安装按钮应使用侧边栏同款 box 图标");
+        assert!(!block.contains("\"install\""), "安装按钮不再使用画坏的 install 图标");
         assert!(!block.contains("\"download\""), "安装按钮不能再显示下载图标");
         assert!(
             block.contains("\"手动安装Mod\""),

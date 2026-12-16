@@ -59,14 +59,6 @@ impl AppRoot {
             "未选择游戏路径".to_string()
         };
         let downloads = self.state.settings.silk_downloads.clone();
-        let plugins = if has_path {
-            format!(
-                "{}\\BepInEx\\plugins",
-                self.state.silksong_game_path.trim_end_matches(['\\', '/'])
-            )
-        } else {
-            "选择目录后显示".to_string()
-        };
 
         // 丝之歌与空洞骑士各有独立笔记文件，但共用同一个图片目录。
         let note_path = if has_path || !config::notes_file_override("silk").is_empty() {
@@ -222,14 +214,6 @@ impl AppRoot {
                             .gap(px(8.))
                             .flex_shrink_0()
                             .child(
-                                btn_icon("启动游戏", "play", Btn::Subtle)
-                                    .id("silk-hero-launch")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.launch_game(false, cx);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
                                 btn_icon("打开目录", "folder", Btn::Ghost)
                                     .id("silk-hero-open-dir")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -269,8 +253,16 @@ impl AppRoot {
                             .gap(px(12.))
                             .child(
                                 row()
-                                    .gap(px(8.))
+                                    .gap(px(10.))
                                     .child(section_head("pin", "游戏根目录"))
+                                    .when(!has_path, |d| {
+                                        d.child(dot(TEXT_MUTED)).child(
+                                            div()
+                                                .text_size(px(FS_SM))
+                                                .text_color(rgb(TEXT_MUTED))
+                                                .child("请选择游戏根目录"),
+                                        )
+                                    })
                                     .child(div().flex_1()),
                             )
                             .child(
@@ -290,45 +282,6 @@ impl AppRoot {
                                             .id("silk-btn-auto-detect")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.auto_detect_silksong_dirs(cx);
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        btn_icon("打开", "folder", Btn::Ghost)
-                                            .id("silk-btn-game-dir-open")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if this.state.silksong_game_path.trim().is_empty() {
-                                                    this.open_in_shell(None, "游戏目录");
-                                                } else {
-                                                    this.open_in_shell(
-                                                        Some(PathBuf::from(
-                                                            &this.state.silksong_game_path,
-                                                        )),
-                                                        "游戏目录",
-                                                    );
-                                                }
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                            .child(divider())
-                            .child(
-                                row()
-                                    .gap(px(8.))
-                                    .child(div().flex_1().child(faint(format!("插件目录：{plugins}"))))
-                                    .child(
-                                        btn_icon("打开", "folder", Btn::Ghost)
-                                            .id("silk-btn-plugins-open")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if this.state.silksong_game_path.trim().is_empty() {
-                                                    return;
-                                                }
-                                                let dir = PathBuf::from(
-                                                    &this.state.silksong_game_path,
-                                                )
-                                                .join("BepInEx")
-                                                .join("plugins");
-                                                this.open_in_shell(Some(dir), "插件目录");
                                                 cx.notify();
                                             })),
                                     ),

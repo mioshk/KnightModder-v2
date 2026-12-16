@@ -23,9 +23,8 @@ impl AppRoot {
         } else {
             "未选择游戏路径".to_string()
         };
-        let exe_hint = "hollow_knight.exe";
         let version_line = if !has_path {
-            format!("请选择游戏根目录（里面要有 {exe_hint}）")
+            "请选择游戏根目录".to_string()
         } else if version_ok {
             format!("校验通过 · {}", self.state.version.version)
         } else {
@@ -131,14 +130,6 @@ impl AppRoot {
                             .gap(px(8.))
                             .flex_shrink_0()
                             .child(
-                                btn_icon("启动游戏", "play", Btn::Subtle)
-                                    .id("home-hero-launch")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.launch_game(false, cx);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
                                 btn_icon("打开目录", "folder", Btn::Ghost)
                                     .id("home-hero-open-dir")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -179,8 +170,19 @@ impl AppRoot {
                             .gap(px(12.))
                             .child(
                                 row()
-                                    .gap(px(8.))
+                                    .gap(px(10.))
                                     .child(section_head("pin", "游戏根目录"))
+                                    .child(dot(status_color))
+                                    .child(
+                                        div()
+                                            .text_size(px(FS_SM))
+                                            .text_color(rgb(if has_path && !version_ok {
+                                                DANGER
+                                            } else {
+                                                TEXT_MUTED
+                                            }))
+                                            .child(version_line),
+                                    )
                                     .child(div().flex_1()),
                             )
                             .child(
@@ -202,39 +204,6 @@ impl AppRoot {
                                                 this.auto_detect_hollow_dirs(cx);
                                                 cx.notify();
                                             })),
-                                    )
-                                    .child(
-                                        btn_icon("打开", "folder", Btn::Ghost)
-                                            .id("btn-hk-game-dir-open")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if this.state.game_path.trim().is_empty() {
-                                                    this.open_in_shell(None, "游戏目录");
-                                                } else {
-                                                    this.open_in_shell(
-                                                        Some(std::path::PathBuf::from(
-                                                            &this.state.game_path,
-                                                        )),
-                                                        "游戏目录",
-                                                    );
-                                                }
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                            .child(divider())
-                            .child(
-                                row()
-                                    .gap(px(8.))
-                                    .child(dot(status_color))
-                                    .child(
-                                        div()
-                                            .text_size(px(FS_SM))
-                                            .text_color(rgb(if has_path && !version_ok {
-                                                DANGER
-                                            } else {
-                                                TEXT_MUTED
-                                            }))
-                                            .child(version_line),
                                     ),
                             ),
                     )
