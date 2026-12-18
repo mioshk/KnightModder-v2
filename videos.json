@@ -20,9 +20,5 @@
     }
   ],
   "submit_url": "",
-  "issue_repo": "mioshk/KnightModder-v2",
-  "issue_token": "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",
-  "issue_labels": [
-    "video-submission"
-  ]
+  "issue_endpoint": "https://knightmodder-submit.aprilinurlie.workers.dev/"
 }
