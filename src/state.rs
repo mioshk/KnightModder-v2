@@ -791,8 +791,6 @@ pub struct AppState {
     pub video_issue_endpoint: String,
     pub video_query: String,
     pub video_category: String,
-    /// 游戏大类筛选：空串表示全部（空洞骑士与丝之歌同步展示），或 `hollow` / `silksong`。
-    pub video_game: String,
     pub video_limit: usize,
     pub video_loading: bool,
     /// 投稿弹窗：开关、自动获取的视频信息、获取/提交状态、错误提示与分类选择。
@@ -910,16 +908,22 @@ impl AppState {
         }
     }
 
-    /// 精彩视频列表：按搜索词（标题 / UP 主 / 分类 / 平台 / 游戏）、分类与游戏大类筛选后的结果。
+    /// 精彩视频列表：按当前管理器（空洞骑士 / 丝之歌）自动过滤游戏大类，
+    /// 再按搜索词（标题 / UP 主 / 分类 / 平台）与分类筛选。
     pub fn filtered_videos(&self) -> Vec<&videos::Video> {
         let query = self.video_query.trim().to_lowercase();
+        let current_game = if self.is_silksong() {
+            videos::GAME_SILKSONG
+        } else {
+            videos::GAME_HOLLOW
+        };
         self.videos
             .iter()
             .filter(|video| {
                 if !self.video_category.is_empty() && video.category != self.video_category {
                     return false;
                 }
-                if !videos::game_matches(&video.game, &self.video_game) {
+                if !videos::game_matches(&video.game, current_game) {
                     return false;
                 }
                 if query.is_empty() {
@@ -928,9 +932,6 @@ impl AppState {
                 video.title.to_lowercase().contains(&query)
                     || video.author.to_lowercase().contains(&query)
                     || video.category.to_lowercase().contains(&query)
-                    || videos::game_label(&video.game)
-                        .to_lowercase()
-                        .contains(&query)
                     || videos::platform_label(&video.platform)
                         .to_lowercase()
                         .contains(&query)
@@ -1067,7 +1068,6 @@ impl AppState {
             video_issue_endpoint: video_board.issue_endpoint,
             video_query: String::new(),
             video_category: String::new(),
-            video_game: String::new(),
             video_limit: 16,
             video_loading: false,
             video_submit_open: false,

@@ -2930,7 +2930,7 @@ dependencies = [
 
 [[package]]
 name = "knightmodder"
-version = "2.2.3"
+version = "2.2.4"
 dependencies = [
  "base64",
  "gpui",

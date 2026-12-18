@@ -33,7 +33,7 @@ use crate::text_field::TextField;
 use crate::theme::*;
 use crate::widgets::*;
 
-pub const APP_VERSION: &str = "2.2.3";
+pub const APP_VERSION: &str = "2.2.4";
 
 /// 暂时隐藏所有夸克登录入口；以后需要恢复时改成 `true` 即可，登录实现保持原样。
 const QUARK_LOGIN_UI_ENABLED: bool = false;
@@ -475,6 +475,9 @@ pub struct AppRoot {
     pub video_new_category_field: Entity<TextField>,
     pub video_contact_field: Entity<TextField>,
     pub videos_scroll: ScrollHandle,
+    /// 视频卡片标题悬停时的完整标题浮层与光标位置（窗口坐标）。
+    pub video_title_hovered: Option<String>,
+    pub video_title_hover_pos: Option<Point<Pixels>>,
     pub video_covers: Arc<Mutex<HashMap<String, Arc<gpui::Image>>>>,
     pub video_covers_inflight: Arc<Mutex<HashSet<String>>>,
     /// 下载失败过的封面：记住后不再每帧重试（刷新视频列表时清空）。
@@ -685,6 +688,8 @@ impl AppRoot {
             video_new_category_field,
             video_contact_field,
             videos_scroll: ScrollHandle::default(),
+            video_title_hovered: None,
+            video_title_hover_pos: None,
             video_covers: Arc::new(Mutex::new(HashMap::new())),
             video_covers_inflight: Arc::new(Mutex::new(HashSet::new())),
             video_covers_failed: Arc::new(Mutex::new(HashSet::new())),
@@ -5005,6 +5010,8 @@ impl AppRoot {
                     }
                     this.state.close_dropdowns();
                     this.state.close_detail();
+                    this.video_title_hovered = None;
+                    this.video_title_hover_pos = None;
                     this.state.page = page;
                     if page == Page::Local {
                         this.focus_local_list(window);
@@ -9150,6 +9157,12 @@ impl Render for AppRoot {
         // 不再有选游戏页：启动直接进入 config.json 里记住的游戏，封面负责切换。
         root = root.child(self.shell(window, cx));
 
+        if self.state.page == Page::Videos && !self.state.video_submit_open {
+            if let Some(tip) = self.video_title_tooltip(window) {
+                root = root.child(tip);
+            }
+        }
+
         if let Some(menu) = self.dropdown_overlay(cx) {
             root = root.child(menu);
         }
@@ -9620,8 +9633,8 @@ mod tests {
     }
 
     #[test]
-    fn app_version_is_2_2_3() {
-        assert_eq!(APP_VERSION, "2.2.3");
+    fn app_version_is_2_2_4() {
+        assert_eq!(APP_VERSION, "2.2.4");
     }
 
     #[test]
@@ -10775,15 +10788,15 @@ mod tests {
 
         let current = APP_VERSION;
         let fake = UpdateInfo {
-            version: "2.2.4".into(),
+            version: "2.2.5".into(),
             changelog: "修好了下载，界面也更好用了。".into(),
             link: "https://example.com/KnightModder.exe".into(),
             release_page: String::new(),
         };
         let (body, url) = AppRoot::startup_update_payload(&fake, current)
             .expect("发现新版本时应生成弹窗内容");
+        assert!(body.contains("v2.2.5"));
         assert!(body.contains("v2.2.4"));
-        assert!(body.contains("v2.2.3"));
         assert!(body.contains("修好了下载"));
         assert!(url.as_ref().unwrap().contains("example.com"));
 
@@ -10792,7 +10805,7 @@ mod tests {
         state.show_update_available(body, url);
         let dialog = state.dialog.as_ref().expect("新版本应自动弹出更新窗口");
         assert_eq!(dialog.title, "发现新版本");
-        assert!(dialog.body.contains("v2.2.3"));
+        assert!(dialog.body.contains("v2.2.4"));
         assert!(matches!(
             dialog.action,
             crate::state::DialogAction::ShowQr(_)

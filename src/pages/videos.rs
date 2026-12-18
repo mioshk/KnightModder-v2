@@ -214,7 +214,6 @@ impl AppRoot {
         let all_count = self.state.videos.len();
         let categories = self.state.video_categories.clone();
         let active_category = self.state.video_category.clone();
-        let active_game = self.state.video_game.clone();
         let loading = self.state.video_loading;
 
         // 可用宽度 = 页面宽度 - 页面左右内边距(18×2) - 卡片内边距(10×2) - 卡片边框(2)。
@@ -242,8 +241,8 @@ impl AppRoot {
 
         let status = if loading {
             "同步中…".to_string()
-        } else if all_count > 0 {
-            format!("共 {all_count} 个视频")
+        } else if total > 0 {
+            format!("共 {total} 个视频")
         } else {
             "云端分类".to_string()
         };
@@ -275,40 +274,6 @@ impl AppRoot {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.state.video_category != next {
                             this.state.video_category = next.clone();
-                            this.state.video_limit = VIDEO_PAGE_SIZE;
-                            cx.notify();
-                        }
-                    })),
-            );
-        }
-
-        let mut game_row = row().gap(px(6.)).flex_wrap().items_center();
-        game_row = game_row.child(
-            chip("全部游戏", active_game.is_empty())
-                .id("video-game-all")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if !this.state.video_game.is_empty() {
-                        this.state.video_game.clear();
-                        this.state.video_limit = VIDEO_PAGE_SIZE;
-                        cx.notify();
-                    }
-                })),
-        );
-        for (index, (value, label)) in [
-            (videos::GAME_HOLLOW, "空洞骑士"),
-            (videos::GAME_SILKSONG, "丝之歌"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let active = active_game == value;
-            let next = value.to_string();
-            game_row = game_row.child(
-                chip(label, active)
-                    .id(("video-game", index))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.state.video_game != next {
-                            this.state.video_game = next.clone();
                             this.state.video_limit = VIDEO_PAGE_SIZE;
                             cx.notify();
                         }
@@ -355,7 +320,7 @@ impl AppRoot {
                 (
                     "play",
                     "没有找到匹配的视频",
-                    "换个关键词，或者选择其他分类试试。",
+                    "换个关键词、其他分类，或切换到对应游戏的管理器试试。",
                 )
             };
             col()
@@ -461,7 +426,6 @@ impl AppRoot {
                     .gap(px(8.))
                     .p(px(10.))
                     .child(div().w_full().child(search))
-                    .child(game_row)
                     .child(chip_row),
             )
             .child(
@@ -474,7 +438,7 @@ impl AppRoot {
             )
     }
 
-    /// 单张视频卡片：封面（缓存图片或渐变占位）+ 标题 + 游戏 · 分类 · UP主 · 时长。
+    /// 单张视频卡片：封面（缓存图片或渐变占位）+ 标题（悬停显示完整标题）+ 分类 · UP主 · 时长。
     fn video_card(
         &self,
         video: &videos::Video,
@@ -536,19 +500,13 @@ impl AppRoot {
             );
         }
 
+        // 卡片不显示游戏大类：软件本身已经按空洞骑士 / 丝之歌分开，只在对应管理器里看到视频。
         let mut sub_parts: Vec<String> = Vec::new();
-        let game_text = videos::game_label(&video.game);
-        if !game_text.is_empty() {
-            sub_parts.push(game_text.to_string());
-        }
         if !video.category.is_empty() {
             sub_parts.push(video.category.clone());
         }
         if !video.author.is_empty() {
             sub_parts.push(video.author.clone());
-        }
-        if video.duration > 0 {
-            sub_parts.push(videos::format_duration(video.duration));
         }
         let sub = sub_parts.join(" · ");
         let title_text = if video.title.trim().is_empty() {
@@ -556,6 +514,8 @@ impl AppRoot {
         } else {
             video.title.clone()
         };
+        let hover_title = video.title.trim().to_string();
+        let leave_title = hover_title.clone();
         let click_url = video.url.clone();
 
         div()
@@ -571,6 +531,21 @@ impl AppRoot {
             .border_color(rgb(BORDER))
             .cursor_pointer()
             .hover(|style| style.border_color(rgb(ACCENT)).bg(rgb(PANEL_HOVER)))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if !*hovered && this.video_title_hovered.as_deref() == Some(leave_title.as_str()) {
+                    this.video_title_hovered = None;
+                    this.video_title_hover_pos = None;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_move(cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                if hover_title.is_empty() {
+                    return;
+                }
+                this.video_title_hovered = Some(hover_title.clone());
+                this.video_title_hover_pos = Some(event.position);
+                cx.notify();
+            }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Err(e) = launch::open_url_direct(&click_url) {
                     this.state.show_error("无法打开视频", e);
@@ -611,9 +586,73 @@ impl AppRoot {
             )
     }
 
+    /// 视频卡片标题悬停浮层：跟随光标显示完整标题，贴近视口边缘时自动翻转。
+    pub(crate) fn video_title_tooltip(&self, window: &gpui::Window) -> Option<Div> {
+        let title = self.video_title_hovered.clone()?;
+        let pos = self.video_title_hover_pos?;
+        if title.is_empty() {
+            return None;
+        }
+        let viewport = window.viewport_size();
+        let vw = f32::from(viewport.width);
+        let vh = f32::from(viewport.height);
+        let pad = 12.;
+        let gap = 16.;
+        let max_w = 360.;
+        // 按 12px 字号估算浮层尺寸（中文约 12px/字，每行约 28 字），用于边缘翻转避让。
+        let chars_per_line = 28usize;
+        let mut longest = 0usize;
+        let mut lines = 0usize;
+        for line in title.lines() {
+            let chars = line.chars().count();
+            longest = longest.max(chars);
+            lines += chars.div_ceil(chars_per_line).max(1);
+        }
+        let est_w = ((longest as f32 * 12.) + 26.).min(max_w);
+        let est_h = (lines.max(1) as f32 * 19.2) + 20.;
+        let mx = f32::from(pos.x);
+        let my = f32::from(pos.y);
+        let mut x = mx + gap;
+        if x + est_w + pad > vw {
+            x = mx - gap - est_w;
+        }
+        x = x.max(pad).min((vw - est_w - pad).max(pad));
+        let mut y = my + gap;
+        if y + est_h + pad > vh {
+            y = my - gap - est_h;
+        }
+        y = y.max(pad).min((vh - est_h - pad).max(pad));
+        Some(
+            div()
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .max_w(px(max_w))
+                .px(px(12.))
+                .py(px(8.))
+                .rounded(px(R_LG))
+                .bg(rgb(RAISED))
+                .border_1()
+                .border_color(rgb(BORDER_STRONG))
+                .text_size(px(FS_SM))
+                .line_height(px(19.2))
+                .text_color(rgb(TEXT))
+                .whitespace_normal()
+                .child(title)
+                .shadow(vec![gpui::BoxShadow {
+                    color: gpui::rgba(0x73000000).into(),
+                    offset: gpui::point(px(0.), px(8.)),
+                    blur_radius: px(24.),
+                    spread_radius: px(0.),
+                }]),
+        )
+    }
+
     // ---------------- 投稿弹窗 ----------------
 
     fn open_video_submit(&mut self, cx: &mut Context<Self>) {
+        self.video_title_hovered = None;
+        self.video_title_hover_pos = None;
         self.state.video_submit_open = true;
         self.state.video_submit_loading = false;
         self.state.video_submit_busy = false;
