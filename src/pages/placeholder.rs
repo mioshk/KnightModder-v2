@@ -1,4 +1,4 @@
-//! 规划中的功能入口占位页：插件中心 / 精彩视频，以及在线模组页的 AI 找 Mod 抽屉。
+//! 规划中的功能入口占位页：插件中心，以及在线模组页的 AI 找 Mod 抽屉。
 //! 当前只保留入口与「建设中」提示，后续再接入真实功能。
 
 use gpui::{div, prelude::*, px, Context, Div, FontWeight, IntoElement};
@@ -49,58 +49,6 @@ impl AppRoot {
                             .child("建设中"),
                     )
                     .child(muted("插件中心正在建设中，敬请期待。")),
-            )
-    }
-
-    /// 精彩视频占位页：页内右上角投稿按钮 + 居中建设中卡片。
-    pub(crate) fn videos_view(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        col()
-            .id("videos-page")
-            .size_full()
-            .gap(px(10.))
-            .p(px(18.))
-            .child(
-                row()
-                    .gap(px(8.))
-                    .child(icon("play", 16., ACCENT))
-                    .child(title("精彩视频"))
-                    .child(div().flex_1())
-                    .child(
-                        btn_icon("投稿", "edit", Btn::Primary)
-                            .id("btn-video-submit")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.show_info("投稿", "投稿功能建设中，敬请期待。");
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                card()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .gap(px(10.))
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .size(px(52.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(10.))
-                            .bg(rgb(ACCENT_SOFT))
-                            .border_1()
-                            .border_color(rgb(BORDER_STRONG))
-                            .child(icon("play", 26., ACCENT_HOVER)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT))
-                            .child("建设中"),
-                    )
-                    .child(muted("精彩视频正在建设中，敬请期待。")),
             )
     }
 

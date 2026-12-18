@@ -7,16 +7,18 @@
 # 用户本机配置与隐私数据（Cookie、游戏路径等）
 /config.json
 /config.*.json
+/profiles.json
 *.cookie
 *.cookies
 .cookie*
 
-# 运行时下载、缓存、清单缓存
+# 运行时下载、缓存、清单缓存、笔记图片
 /downloads/
 /downloads-hk-mapi/
 /downloads-silksong/
 /downloads-ss-bepinex/
 /cache/
+/note-images/
 refs.cache.json
 ModLinksCN.cache.xml
 ModLinksCN.activity.json
@@ -27,9 +29,11 @@ translations.cache.json
 
 # 本地打包脚本
 /build-green.bat
+/build-size.bat
 
-# 本地公告发布工具（不随版本发布）
+# 本地公告与精彩视频管理工具（不随版本发布）
 /notice_publisher.py
+/.publisher.local.json
 
 # 分发产物（assets/builtin/ 下的内置资源仍会保留）
 /dist/
@@ -43,12 +47,16 @@ translations.cache.json
 /_debug_images/
 /_debug_scripts/
 /screenshots/
+/.playwright-mcp/
+/.git.broken/
+/assets/icons.corrupt/
 
 # WorkBuddy 本地项目数据（不随版本发布）
 /.workbuddy/
 
-# 内部规划文档：不推送到 GitHub，不对最终用户公开
+# 内部规划与设计文档：不推送到 GitHub，不对最终用户公开
 /docs/roadmap-backlog.md
+/docs/button-style-preview.html
 
 # IDE / 编辑器 / 系统文件
 /.vscode/

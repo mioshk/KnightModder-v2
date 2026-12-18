@@ -12,8 +12,9 @@ use image::GenericImageView;
 use gpui::{
     div, img, linear_color_stop, linear_gradient, prelude::*, px, AnyElement, App, BoxShadow,
     ClipboardEntry, ClipboardItem, Context, CursorStyle, Div, Entity, ExternalPaths, FocusHandle,
-    Focusable, FontWeight, ImageFormat, IntoElement, MouseMoveEvent, ObjectFit, Point, Pixels,
-    Render, ScrollHandle, UniformListScrollHandle, Window, WindowHandle,
+    Focusable, FontStyle, FontWeight, ImageFormat, IntoElement, MouseMoveEvent, ObjectFit, Point,
+    Pixels, Render, ScrollHandle, StrikethroughStyle, StyledText, TextRun,
+    UniformListScrollHandle, UnderlineStyle, Window, WindowHandle,
 };
 
 use crate::backend::{
@@ -32,7 +33,7 @@ use crate::text_field::TextField;
 use crate::theme::*;
 use crate::widgets::*;
 
-pub const APP_VERSION: &str = "2.2.2";
+pub const APP_VERSION: &str = "2.2.3";
 
 /// 暂时隐藏所有夸克登录入口；以后需要恢复时改成 `true` 即可，登录实现保持原样。
 const QUARK_LOGIN_UI_ENABLED: bool = false;
@@ -467,6 +468,17 @@ pub struct AppRoot {
     pub silk_images: Arc<Mutex<HashMap<String, Arc<gpui::Image>>>>,
     /// 正在下载中的图标：避免列表刷新/点击详情时同一张图重复入队。
     pub silk_images_inflight: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// 精彩视频页：搜索框、投稿弹窗输入框、滚动句柄与封面图缓存。
+    pub video_search: Entity<TextField>,
+    pub video_url_field: Entity<TextField>,
+    pub video_title_field: Entity<TextField>,
+    pub video_new_category_field: Entity<TextField>,
+    pub video_contact_field: Entity<TextField>,
+    pub videos_scroll: ScrollHandle,
+    pub video_covers: Arc<Mutex<HashMap<String, Arc<gpui::Image>>>>,
+    pub video_covers_inflight: Arc<Mutex<HashSet<String>>>,
+    /// 下载失败过的封面：记住后不再每帧重试（刷新视频列表时清空）。
+    pub video_covers_failed: Arc<Mutex<HashSet<String>>>,
     /// 取消扫码登录：后台轮询每 2 秒看一次这个标记
     pub login_cancel: Arc<AtomicBool>,
     /// 底部日志坞的可选中文本视图
@@ -561,6 +573,35 @@ impl AppRoot {
         })
         .detach();
 
+        let video_search = cx.new(|cx| {
+            TextField::new("搜索视频标题 / UP主 / 分类…", cx).with_right_padding(px(30.))
+        });
+        cx.observe(&video_search, |this, field, cx| {
+            let query = field.read(cx).content();
+            if this.state.video_query == query {
+                return;
+            }
+            this.state.video_query = query;
+            this.state.video_limit = 8;
+            cx.notify();
+        })
+        .detach();
+        let video_url_field = cx.new(|cx| {
+            TextField::new("粘贴视频链接，或直接输入 BV 号", cx)
+        });
+        cx.observe(&video_url_field, |this, _, cx| {
+            if this.state.video_submit_meta.is_some() || this.state.video_submit_error.is_some() {
+                this.state.video_submit_meta = None;
+                this.state.video_submit_error = None;
+                cx.notify();
+            }
+        })
+        .detach();
+        let video_title_field = cx.new(|cx| TextField::new("视频标题（自动获取，可修改）", cx));
+        let video_new_category_field = cx.new(|cx| TextField::new("输入想申请的新分类名称", cx));
+        let video_contact_field =
+            cx.new(|cx| TextField::new("联系方式（选填，QQ / 邮箱 / B站昵称）", cx));
+
         // 先把旧版散落在下载目录根部的元数据缓存搬进各自的 cache/，再加载缓存。
         config::migrate_cache_files();
         let mut state = AppState::load();
@@ -638,6 +679,15 @@ impl AppRoot {
             online_filter_scrollbar_drag: Arc::new(Mutex::new(None)),
             silk_images: Arc::new(Mutex::new(HashMap::new())),
             silk_images_inflight: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            video_search,
+            video_url_field,
+            video_title_field,
+            video_new_category_field,
+            video_contact_field,
+            videos_scroll: ScrollHandle::default(),
+            video_covers: Arc::new(Mutex::new(HashMap::new())),
+            video_covers_inflight: Arc::new(Mutex::new(HashSet::new())),
+            video_covers_failed: Arc::new(Mutex::new(HashSet::new())),
             login_cancel: Arc::new(AtomicBool::new(false)),
             log_view,
             log_scroll: ScrollHandle::default(),
@@ -741,6 +791,8 @@ impl AppRoot {
         }
         // 通知中心：后台静默拉取公告，失败保留本地缓存、不打扰用户。
         self.refresh_notices(cx);
+        // 精彩视频：后台静默拉取云端分类与视频列表，缺失元数据自动抓取补全。
+        self.refresh_videos(cx);
     }
 
     /// 后台静默拉取通知中心公告；拉取失败保持现状（缓存或空列表）。
@@ -4658,7 +4710,7 @@ impl AppRoot {
                 Page::Local => self.silk_local_view(page_width, cx).into_any_element(),
                 Page::Online => self.silk_online_view(cx).into_any_element(),
                 Page::Plugins => self.plugins_view(cx).into_any_element(),
-                Page::Videos => self.videos_view(cx).into_any_element(),
+                Page::Videos => self.videos_view(page_width, cx).into_any_element(),
             }
         } else {
             match self.state.page {
@@ -4666,7 +4718,7 @@ impl AppRoot {
                 Page::Local => self.local_view(page_width, cx).into_any_element(),
                 Page::Online => self.online_view(cx).into_any_element(),
                 Page::Plugins => self.plugins_view(cx).into_any_element(),
-                Page::Videos => self.videos_view(cx).into_any_element(),
+                Page::Videos => self.videos_view(page_width, cx).into_any_element(),
             }
         };
 
@@ -7151,6 +7203,21 @@ impl AppRoot {
                         .flex_shrink_0(),
                 );
             }
+            if notice.pinned {
+                head = head.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded_full()
+                        .bg(rgb(WARNING_SOFT))
+                        .border_1()
+                        .border_color(rgb(0x5A4620))
+                        .text_size(px(10.))
+                        .text_color(rgb(WARNING))
+                        .child("置顶"),
+                );
+            }
             head = head
                 .child(
                     div()
@@ -7203,27 +7270,7 @@ impl AppRoot {
                         .child(head),
                 );
             if is_expanded && !notice.body.trim().is_empty() {
-                // 公告正文按纯文本展示，保留换行，不解析 Markdown / 图片。
-                let mut body_lines = col().w_full().gap(px(2.));
-                for line in notice.body.replace("\r\n", "\n").split('\n') {
-                    if line.trim().is_empty() {
-                        body_lines = body_lines.child(div().h(px(6.)));
-                    } else {
-                        body_lines = body_lines.child(
-                            div()
-                                .w_full()
-                                .child(line.to_string()),
-                        );
-                    }
-                }
-                row_card = row_card.child(
-                    div()
-                        .w_full()
-                        .text_size(px(12.))
-                        .line_height(px(19.8))
-                        .text_color(rgb(TEXT_MUTED))
-                        .child(body_lines),
-                );
+                row_card = row_card.child(notice_markdown_view(&notice.body));
             }
             body_list = body_list.child(row_card);
         }
@@ -8121,6 +8168,296 @@ fn doc_html_image_element(meta: art::HtmlImage, base_url: &str, image_width: f32
 }
 
 /// README 渲染（含图片）：文档弹窗与空洞骑士在线详情共用，图片来自本地缓存。
+struct NoticeSeg {
+    text: String,
+    bold: bool,
+    italic: bool,
+    strike: bool,
+    code: bool,
+    link: bool,
+}
+
+fn push_notice_seg(
+    segs: &mut Vec<NoticeSeg>,
+    plain: &mut String,
+    bold: bool,
+    italic: bool,
+    strike: bool,
+    code: bool,
+    link: bool,
+) {
+    if plain.is_empty() {
+        return;
+    }
+    segs.push(NoticeSeg {
+        text: std::mem::take(plain),
+        bold,
+        italic,
+        strike,
+        code,
+        link,
+    });
+}
+
+/// 公告正文的行内 Markdown：**加粗**、*倾斜*、~~删除线~~、`代码`、[链接](url)。
+/// 只处理文字样式，不渲染图片。
+fn notice_styled_text(text: &str, base_weight: FontWeight, base_color: u32) -> StyledText {
+    let chars: Vec<char> = text.chars().collect();
+    let mut segs: Vec<NoticeSeg> = Vec::new();
+    let mut plain = String::new();
+    let mut bold = false;
+    let mut italic = false;
+    let mut strike = false;
+    let mut code = false;
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '`' {
+            push_notice_seg(&mut segs, &mut plain, bold, italic, strike, code, false);
+            code = !code;
+            i += 1;
+            continue;
+        }
+        if !code && chars[i] == '*' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            push_notice_seg(&mut segs, &mut plain, bold, italic, strike, code, false);
+            bold = !bold;
+            i += 2;
+            continue;
+        }
+        if !code && chars[i] == '~' && i + 1 < chars.len() && chars[i + 1] == '~' {
+            push_notice_seg(&mut segs, &mut plain, bold, italic, strike, code, false);
+            strike = !strike;
+            i += 2;
+            continue;
+        }
+        if !code && (chars[i] == '*' || chars[i] == '_') {
+            push_notice_seg(&mut segs, &mut plain, bold, italic, strike, code, false);
+            italic = !italic;
+            i += 1;
+            continue;
+        }
+        if !code && chars[i] == '[' {
+            let mut close = i + 1;
+            while close < chars.len() && chars[close] != ']' {
+                close += 1;
+            }
+            if close < chars.len() && close + 1 < chars.len() && chars[close + 1] == '(' {
+                let mut end = close + 2;
+                while end < chars.len() && chars[end] != ')' {
+                    end += 1;
+                }
+                if end < chars.len() {
+                    push_notice_seg(&mut segs, &mut plain, bold, italic, strike, code, false);
+                    let label: String = chars[i + 1..close].iter().collect();
+                    let label = if label.is_empty() {
+                        "链接".to_string()
+                    } else {
+                        label
+                    };
+                    segs.push(NoticeSeg {
+                        text: label,
+                        bold,
+                        italic,
+                        strike,
+                        code: false,
+                        link: true,
+                    });
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        plain.push(chars[i]);
+        i += 1;
+    }
+    push_notice_seg(&mut segs, &mut plain, bold, italic, strike, code, false);
+
+    let display: String = segs.iter().map(|seg| seg.text.as_str()).collect();
+    let mut runs = Vec::new();
+    for seg in &segs {
+        if seg.text.is_empty() {
+            continue;
+        }
+        let mut font = gpui::font(if seg.code { MONO_FONT } else { UI_FONT });
+        font.weight = if seg.bold { FontWeight::BOLD } else { base_weight };
+        font.style = if seg.italic { FontStyle::Italic } else { FontStyle::Normal };
+        let color = if seg.code {
+            CYAN
+        } else if seg.link {
+            ACCENT_HOVER
+        } else {
+            base_color
+        };
+        runs.push(TextRun {
+            len: seg.text.len(),
+            font,
+            color: rgb(color).into(),
+            background_color: if seg.code { Some(rgb(RAISED).into()) } else { None },
+            underline: if seg.link {
+                Some(UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(rgb(color).into()),
+                    wavy: false,
+                })
+            } else {
+                None
+            },
+            strikethrough: if seg.strike {
+                Some(StrikethroughStyle {
+                    thickness: px(1.),
+                    color: Some(rgb(color).into()),
+                })
+            } else {
+                None
+            },
+        });
+    }
+    StyledText::new(display).with_runs(runs)
+}
+
+/// 通知中心公告正文：支持 Markdown 文本格式（标题 / 加粗 / 倾斜 / 删除线 / 列表 / 引用 / 代码），
+/// 不支持图片，正文按 12px / 1.65 行高显示。
+fn notice_markdown_view(body: &str) -> Div {
+    let normalized = body.replace("\r\n", "\n");
+    let mut content = col().w_full().gap(px(4.));
+    let mut in_code = false;
+    let mut code_lines: Vec<String> = Vec::new();
+
+    let render_code = |lines: Vec<String>| -> Div {
+        div()
+            .w_full()
+            .p(px(8.))
+            .rounded(px(R_MD))
+            .bg(rgb(BG_SOFT))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .font_family(MONO_FONT)
+            .text_size(px(11.5))
+            .line_height(px(18.))
+            .text_color(rgb(CYAN))
+            .whitespace_normal()
+            .child(lines.join("\n"))
+    };
+
+    for raw in normalized.lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("```") {
+            if in_code {
+                content = content.child(render_code(std::mem::take(&mut code_lines)));
+                in_code = false;
+            } else {
+                in_code = true;
+            }
+            continue;
+        }
+        if in_code {
+            code_lines.push(raw.to_string());
+            continue;
+        }
+        if trimmed.is_empty() {
+            content = content.child(div().h(px(2.)));
+            continue;
+        }
+        if trimmed == "---" || trimmed == "***" {
+            content = content.child(divider());
+            continue;
+        }
+        let heading_len = trimmed.chars().take_while(|c| *c == '#').count();
+        if heading_len > 0
+            && heading_len <= 4
+            && trimmed.chars().nth(heading_len) == Some(' ')
+        {
+            let text = trimmed[heading_len + 1..].trim();
+            let size = if heading_len <= 1 { 14. } else { 13. };
+            content = content.child(
+                div()
+                    .w_full()
+                    .pt(px(2.))
+                    .text_size(px(size))
+                    .line_height(px(20.))
+                    .text_color(rgb(TEXT))
+                    .whitespace_normal()
+                    .child(notice_styled_text(text, FontWeight::SEMIBOLD, TEXT)),
+            );
+            continue;
+        }
+        if let Some(quote) = trimmed.strip_prefix('>') {
+            content = content.child(
+                div()
+                    .w_full()
+                    .pl(px(8.))
+                    .py(px(2.))
+                    .border_l_2()
+                    .border_color(rgb(ACCENT))
+                    .text_size(px(12.))
+                    .line_height(px(19.8))
+                    .text_color(rgb(TEXT_MUTED))
+                    .whitespace_normal()
+                    .child(notice_styled_text(
+                        quote.trim_start(),
+                        FontWeight::NORMAL,
+                        TEXT_MUTED,
+                    )),
+            );
+            continue;
+        }
+        let list_item: Option<(String, &str)> = if let Some(rest) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("+ "))
+        {
+            Some(("•".to_string(), rest.trim()))
+        } else if let Some((number, rest)) = trimmed.split_once(". ") {
+            if !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()) {
+                Some((format!("{number}."), rest.trim()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((marker, text)) = list_item {
+            content = content.child(
+                row()
+                    .items_start()
+                    .w_full()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(12.))
+                            .line_height(px(19.8))
+                            .text_color(rgb(ACCENT))
+                            .child(marker),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(12.))
+                            .line_height(px(19.8))
+                            .text_color(rgb(TEXT_MUTED))
+                            .whitespace_normal()
+                            .child(notice_styled_text(text, FontWeight::NORMAL, TEXT_MUTED)),
+                    ),
+            );
+            continue;
+        }
+        content = content.child(
+            div()
+                .w_full()
+                .text_size(px(12.))
+                .line_height(px(19.8))
+                .text_color(rgb(TEXT_MUTED))
+                .whitespace_normal()
+                .child(notice_styled_text(trimmed, FontWeight::NORMAL, TEXT_MUTED)),
+        );
+    }
+    if in_code {
+        content = content.child(render_code(code_lines));
+    }
+    content
+}
+
 pub(crate) fn markdown_view(
     markdown: &str,
     base_url: &str,
@@ -8738,7 +9075,7 @@ fn short_version(version: &str) -> String {
 }
 
 /// 网络图片的字节 → gpui 可渲染的格式（用 image crate 嗅探，不靠 URL 后缀）。
-fn image_format_of(bytes: &[u8]) -> Option<gpui::ImageFormat> {
+pub(crate) fn image_format_of(bytes: &[u8]) -> Option<gpui::ImageFormat> {
     use image::ImageFormat as F;
     match image::guess_format(bytes).ok()? {
         F::Png => Some(gpui::ImageFormat::Png),
@@ -8821,6 +9158,9 @@ impl Render for AppRoot {
         }
         if self.state.ai_drawer_open {
             root = root.child(self.ai_drawer_overlay(cx));
+        }
+        if self.state.video_submit_open {
+            root = root.child(self.video_submit_overlay(cx));
         }
         if self.state.note_editor.is_some() {
             root = root.child(self.note_editor_overlay(window, cx));
@@ -9280,8 +9620,8 @@ mod tests {
     }
 
     #[test]
-    fn app_version_is_2_2_2() {
-        assert_eq!(APP_VERSION, "2.2.2");
+    fn app_version_is_2_2_3() {
+        assert_eq!(APP_VERSION, "2.2.3");
     }
 
     #[test]
@@ -10334,13 +10674,13 @@ mod tests {
         );
         assert_eq!(
             app_code.matches("TextField::new(\"搜索").count(),
-            4,
-            "四个搜索框都要接入 X 清空按钮"
+            5,
+            "五个搜索框都要接入 X 清空按钮"
         );
         assert_eq!(
             app_code.matches(".with_right_padding(px(30.))").count(),
-            4,
-            "四个搜索框都要为框内圆形按钮预留空间"
+            5,
+            "五个搜索框都要为框内圆形按钮预留空间"
         );
         let clear_start = app_code
             .find("let clear_button = div()")
@@ -10435,15 +10775,15 @@ mod tests {
 
         let current = APP_VERSION;
         let fake = UpdateInfo {
-            version: "2.2.3".into(),
+            version: "2.2.4".into(),
             changelog: "修好了下载，界面也更好用了。".into(),
             link: "https://example.com/KnightModder.exe".into(),
             release_page: String::new(),
         };
         let (body, url) = AppRoot::startup_update_payload(&fake, current)
             .expect("发现新版本时应生成弹窗内容");
+        assert!(body.contains("v2.2.4"));
         assert!(body.contains("v2.2.3"));
-        assert!(body.contains("v2.2.2"));
         assert!(body.contains("修好了下载"));
         assert!(url.as_ref().unwrap().contains("example.com"));
 
@@ -10452,7 +10792,7 @@ mod tests {
         state.show_update_available(body, url);
         let dialog = state.dialog.as_ref().expect("新版本应自动弹出更新窗口");
         assert_eq!(dialog.title, "发现新版本");
-        assert!(dialog.body.contains("v2.2.2"));
+        assert!(dialog.body.contains("v2.2.3"));
         assert!(matches!(
             dialog.action,
             crate::state::DialogAction::ShowQr(_)

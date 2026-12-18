@@ -1012,6 +1012,143 @@ pub fn fetch_notices_repo() -> Result<(String, String), String> {
     fetch_repo_from(repo_sources(&owner_repo, "notices.json"))
 }
 
+/// 拉取精彩视频的 `videos.json`：与公告共用 refs 的更新仓库根目录。
+pub fn fetch_videos_repo() -> Result<(String, String), String> {
+    let refs = refs::load();
+    let (owner, repo) = refs.update_owner_repo();
+    let owner_repo = format!("{owner}/{repo}");
+    fetch_repo_from(repo_sources(&owner_repo, "videos.json"))
+}
+
+/// 第三方页面 / 接口用的浏览器 UA（B 站等平台会拒绝非浏览器请求）。
+const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+fn status_error(error: ureq::Error) -> String {
+    match error {
+        ureq::Error::Status(code, _) => format!("HTTP {code}"),
+        other => other.to_string(),
+    }
+}
+
+/// 请求第三方接口 / 网页，返回响应字节与跟随重定向后的最终地址。
+pub(crate) fn fetch_bytes_with_headers(
+    url: &str,
+    headers: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<(Vec<u8>, String), String> {
+    let agent = agent_with(agent_builder(timeout), url);
+    let mut request = agent.get(url).set("User-Agent", BROWSER_UA);
+    for (name, value) in headers {
+        request = request.set(name, value);
+    }
+    let response = request.call().map_err(status_error)?;
+    let final_url = response.get_url().to_string();
+    let mut bytes = Vec::new();
+    response
+        .into_reader()
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    Ok((bytes, final_url))
+}
+
+/// 同 `fetch_bytes_with_headers`，按 UTF-8 文本返回。
+pub(crate) fn fetch_text_with_headers(
+    url: &str,
+    headers: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<(String, String), String> {
+    let (bytes, final_url) = fetch_bytes_with_headers(url, headers, timeout)?;
+    Ok((String::from_utf8_lossy(&bytes).to_string(), final_url))
+}
+
+/// 跟随短链跳转（b23.tv 等），只取最终地址不读响应体。
+pub(crate) fn resolve_redirect(url: &str, timeout: Duration) -> Result<String, String> {
+    let agent = agent_with(agent_builder(timeout), url);
+    let response = agent
+        .get(url)
+        .set("User-Agent", BROWSER_UA)
+        .call()
+        .map_err(status_error)?;
+    Ok(response.get_url().to_string())
+}
+
+/// POST JSON 到指定地址并附带自定义请求头，2xx 时返回响应文本。
+fn post_json_once(
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    let agent = agent_with(agent_builder(timeout), url);
+    let mut request = agent
+        .post(url)
+        .set("User-Agent", BROWSER_UA)
+        .set("Accept", "application/json")
+        .set("Content-Type", "application/json");
+    for (name, value) in headers {
+        request = request.set(name, value);
+    }
+    let response = match request.send_string(body) {
+        Ok(response) => response,
+        Err(ureq::Error::Status(code, response)) => {
+            let mut text = String::new();
+            let _ = response.into_reader().take(512).read_to_string(&mut text);
+            let snippet = text.trim();
+            return Err(if snippet.is_empty() {
+                format!("HTTP {code}")
+            } else {
+                format!("HTTP {code}：{snippet}")
+            });
+        }
+        Err(other) => return Err(other.to_string()),
+    };
+    let mut text = String::new();
+    let _ = response.into_reader().read_to_string(&mut text);
+    Ok(text)
+}
+
+/// GitHub API 写请求候选顺序：先直连（走系统代理），网络层失败再退回国内加速节点。
+fn github_write_candidates(url: &str) -> Vec<String> {
+    let original = url.trim();
+    if original.is_empty() || !is_github_url(original) || already_proxied(original) {
+        return vec![original.to_string()];
+    }
+    let mut urls = vec![original.to_string()];
+    for prefix in GITHUB_PROXIES.iter().take(4) {
+        let candidate = format!("{prefix}{original}");
+        if !urls.contains(&candidate) {
+            urls.push(candidate);
+        }
+    }
+    urls
+}
+
+/// POST JSON，2xx 时返回响应文本。
+/// 目标是 GitHub 地址时先直连，遇到网络层失败再依次尝试国内 GitHub 加速节点；
+/// 其它地址（例如投稿中转 Worker）直接请求，不做代理替换。
+/// 服务端明确返回的 HTTP 错误（4xx/5xx）直接返回，不再重试。
+pub(crate) fn post_json_with_fallback(
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    let mut last_error = String::new();
+    for candidate in github_write_candidates(url) {
+        match post_json_once(&candidate, headers, body, timeout) {
+            Ok(text) => return Ok(text),
+            Err(e) => {
+                let responded = e.starts_with("HTTP ");
+                last_error = e;
+                if responded {
+                    break;
+                }
+            }
+        }
+    }
+    Err(last_error)
+}
+
 /// 拉取在线 Mod 目录：所有候选（含 GitHub 代理）并行竞速，先成功先返回。
 pub fn fetch_urls(urls: &[String], timeout: Duration) -> Result<(String, String), String> {
     let expanded = unique_urls(urls.iter().flat_map(|url| proxy_candidates(url)).collect());

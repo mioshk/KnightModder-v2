@@ -9,7 +9,7 @@ use std::path::Path;
 use crate::backend::net::DownloadControl;
 use crate::backend::{
     api, config, favorites, mods, net, online_install, paths, profile_store, profiles, thunderstore,
-    version,
+    version, videos,
 };
 use crate::backend::{MsgLevel, Msg};
 
@@ -783,6 +783,28 @@ pub struct AppState {
     pub notice_expanded: HashSet<String>,
     /// 在线模组页「AI 找 Mod」右侧抽屉是否打开。
     pub ai_drawer_open: bool,
+    /// 精彩视频：云端视频列表、分类、搜索词、分类筛选与已展示数量（无限滚动）。
+    pub videos: Vec<videos::Video>,
+    pub video_categories: Vec<String>,
+    pub video_submit_url: String,
+    /// 投稿中转地址（Cloudflare Worker，issue_endpoint），来自云端 videos.json。
+    pub video_issue_endpoint: String,
+    pub video_query: String,
+    pub video_category: String,
+    /// 游戏大类筛选：空串表示全部（空洞骑士与丝之歌同步展示），或 `hollow` / `silksong`。
+    pub video_game: String,
+    pub video_limit: usize,
+    pub video_loading: bool,
+    /// 投稿弹窗：开关、自动获取的视频信息、获取/提交状态、错误提示与分类选择。
+    pub video_submit_open: bool,
+    pub video_submit_loading: bool,
+    pub video_submit_busy: bool,
+    pub video_submit_meta: Option<videos::VideoMeta>,
+    pub video_submit_error: Option<String>,
+    pub video_submit_category: String,
+    /// 投稿所属游戏大类：`hollow` / `silksong` / `both`。
+    pub video_submit_game: String,
+    pub video_submit_request_new: bool,
     /// 空洞骑士本地详情页打开的多行笔记编辑器；丝之歌页面不设置这个字段。
     pub note_editor: Option<NoteEditorState>,
     /// 夸克账号昵称（验证通过后才有）
@@ -888,6 +910,34 @@ impl AppState {
         }
     }
 
+    /// 精彩视频列表：按搜索词（标题 / UP 主 / 分类 / 平台 / 游戏）、分类与游戏大类筛选后的结果。
+    pub fn filtered_videos(&self) -> Vec<&videos::Video> {
+        let query = self.video_query.trim().to_lowercase();
+        self.videos
+            .iter()
+            .filter(|video| {
+                if !self.video_category.is_empty() && video.category != self.video_category {
+                    return false;
+                }
+                if !videos::game_matches(&video.game, &self.video_game) {
+                    return false;
+                }
+                if query.is_empty() {
+                    return true;
+                }
+                video.title.to_lowercase().contains(&query)
+                    || video.author.to_lowercase().contains(&query)
+                    || video.category.to_lowercase().contains(&query)
+                    || videos::game_label(&video.game)
+                        .to_lowercase()
+                        .contains(&query)
+                    || videos::platform_label(&video.platform)
+                        .to_lowercase()
+                        .contains(&query)
+            })
+            .collect()
+    }
+
     pub fn load() -> Self {
         let game_path = config::game_path();
         let silksong_game_path = config::silksong_game_path();
@@ -931,6 +981,7 @@ impl AppState {
             all.extend(favorites::load("silk", &silksong_game_path));
             all.into_iter().collect()
         };
+        let video_board = videos::load_cached();
 
         let mut state = Self {
             game: Some(last_game),
@@ -1010,6 +1061,23 @@ impl AppState {
             notice_open: false,
             notice_expanded: HashSet::new(),
             ai_drawer_open: false,
+            videos: video_board.videos,
+            video_categories: video_board.categories,
+            video_submit_url: video_board.submit_url,
+            video_issue_endpoint: video_board.issue_endpoint,
+            video_query: String::new(),
+            video_category: String::new(),
+            video_game: String::new(),
+            video_limit: 16,
+            video_loading: false,
+            video_submit_open: false,
+            video_submit_loading: false,
+            video_submit_busy: false,
+            video_submit_meta: None,
+            video_submit_error: None,
+            video_submit_category: String::new(),
+            video_submit_game: String::new(),
+            video_submit_request_new: false,
             note_editor: None,
             quark_account: None,
             login_open: false,
