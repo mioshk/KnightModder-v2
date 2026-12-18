@@ -1,7 +1,7 @@
 //! 应用根视图：选择页 / 主界面外壳 / 侧边栏 / 顶部工具栏 / 弹窗。
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -32,7 +32,7 @@ use crate::text_field::TextField;
 use crate::theme::*;
 use crate::widgets::*;
 
-pub const APP_VERSION: &str = "2.2.1";
+pub const APP_VERSION: &str = "2.2.2";
 
 /// 暂时隐藏所有夸克登录入口；以后需要恢复时改成 `true` 即可，登录实现保持原样。
 const QUARK_LOGIN_UI_ENABLED: bool = false;
@@ -399,10 +399,30 @@ pub struct AppRoot {
     pub note_image_scroll: ScrollHandle,
     /// 当前原图查看器展示的是开发者赞赏码：只显示图片本体，不显示尺寸小字/按钮。
     pub note_viewer_is_reward: bool,
+    /// 本地模组列表左键按下位置：指针移动超过阈值才进入拖拽，避免手抖把刚打开的详情关闭。
+    pub local_drag_origin: Option<(f32, f32)>,
     /// 老安装记录没有完整 README 时，按包键缓存补全的说明。
     pub silk_local_readmes: HashMap<String, String>,
     pub silk_local_readme_loading: Option<String>,
     pub silk_local_readme_seq: u64,
+    /// 已读过安装目录 README 的包键，避免每帧重复扫盘。
+    pub silk_local_readme_checked: HashSet<String>,
+    /// 已尝试联网补全 README 的包键：失败后不在渲染时反复重试。
+    pub silk_local_readme_fetch_attempted: HashSet<String>,
+    /// 空洞骑士本地详情从 Mod 文件夹里读到的 README 原文（按 Mod 名缓存）。
+    pub hollow_local_readmes: HashMap<String, String>,
+    /// 本地 README 所在目录，用于解析相对图片路径。
+    pub hollow_local_readme_dirs: HashMap<String, PathBuf>,
+    /// 已尝试从 Mod 文件夹读取过 README 的 Mod 名，避免每帧重复扫盘。
+    pub hollow_local_readme_checked: HashSet<String>,
+    /// 本地详情（空洞骑士 + 丝之歌）一键翻译：按 "hk:<名>" / "ss:<键>" 缓存译文。
+    pub local_detail_translations: HashMap<String, String>,
+    pub local_detail_showing_translated: Option<String>,
+    pub local_detail_translating: Option<String>,
+    /// 自动翻译失败的缓存键：避免详情渲染时反复触发同一个失败请求。
+    pub local_detail_translate_failed: HashSet<String>,
+    /// 本地详情翻译请求序号：正文更新后旧译文/旧请求结果不再生效。
+    pub local_detail_translate_seq: u64,
     /// 空洞骑士在线详情打开时自动加载 README：按 Mod 名缓存正文/图片基址或错误，避免重复联网。
     pub hollow_online_readmes: HashMap<String, Result<(String, String), String>>,
     pub hollow_online_readme_loading: HashSet<String>,
@@ -575,9 +595,20 @@ impl AppRoot {
             note_image_viewer: None,
             note_image_scroll: ScrollHandle::default(),
             note_viewer_is_reward: false,
+            local_drag_origin: None,
             silk_local_readmes: HashMap::new(),
             silk_local_readme_loading: None,
             silk_local_readme_seq: 0,
+            silk_local_readme_checked: HashSet::new(),
+            silk_local_readme_fetch_attempted: HashSet::new(),
+            hollow_local_readmes: HashMap::new(),
+            hollow_local_readme_dirs: HashMap::new(),
+            hollow_local_readme_checked: HashSet::new(),
+            local_detail_translations: HashMap::new(),
+            local_detail_showing_translated: None,
+            local_detail_translating: None,
+            local_detail_translate_failed: HashSet::new(),
+            local_detail_translate_seq: 0,
             hollow_online_readmes: HashMap::new(),
             hollow_online_readme_loading: HashSet::new(),
             hollow_detail_translations: HashMap::new(),
@@ -1928,47 +1959,93 @@ impl AppRoot {
         window.focus(&self.local_list_focus);
     }
 
-    /// 老安装记录只有摘要时，按 namespace-name 拉完整 README，和在线详情保持同一份说明。
+    fn reset_local_translation_for(&mut self, cache_key: &str) {
+        self.local_detail_translations.remove(cache_key);
+        if self.local_detail_showing_translated.as_deref() == Some(cache_key) {
+            self.local_detail_showing_translated = None;
+        }
+        if self.local_detail_translating.as_deref() == Some(cache_key) {
+            self.local_detail_translating = None;
+        }
+        self.local_detail_translate_failed.remove(cache_key);
+        self.local_detail_translate_seq = self.local_detail_translate_seq.wrapping_add(1);
+    }
+
+    /// 老安装记录只有摘要时，先找安装目录里的 README，再按 namespace-name 拉完整 README，
+    /// 和在线详情保持同一份说明。
     pub fn ensure_silk_local_readme(&mut self, cx: &mut Context<Self>) {
         let Some(key) = self.state.silk.installed_selected.clone() else {
             return;
         };
-        // 本地手动安装的包没有 Thunderstore 页面，不需要也不可能联网补全。
-        if key.to_ascii_lowercase().starts_with("local-") {
+        self.ensure_silk_local_readme_for(&key, cx);
+    }
+
+    /// 按包键补全丝之歌本地详情 README：安装目录文件优先，其次 Thunderstore 在线详情。
+    pub fn ensure_silk_local_readme_for(&mut self, key: &str, cx: &mut Context<Self>) {
+        if self.silk_local_readme_loading.as_deref() == Some(key) {
             return;
         }
-        if self.silk_local_readmes.contains_key(&key)
-            || self.silk_local_readme_loading.as_deref() == Some(key.as_str())
-        {
-            return;
-        }
-        let (version_hint, has_readme) = match self
+        let Some(record) = self
             .state
             .silk
             .installed
             .iter()
             .find(|record| record.key == key)
-        {
-            Some(record) => (record.version.clone(), !record.readme.trim().is_empty()),
-            None => return,
+            .cloned()
+        else {
+            return;
         };
-        if has_readme {
+        // 安装目录里随包附带的 README 优先：它是完整原文，旧安装记录的 record.readme
+        // 可能只保存过摘要，停用后的文件也会带 .old 后缀，都在这里统一读出来覆盖。
+        if !self.silk_local_readme_checked.contains(key) {
+            self.silk_local_readme_checked.insert(key.to_string());
+            if let Some(text) =
+                thunderstore::read_installed_readme(&self.state.silksong_game_path, &record)
+            {
+                if !text.trim().is_empty() {
+                    self.silk_local_readmes.insert(key.to_string(), text);
+                    self.reset_local_translation_for(&format!("ss:{key}"));
+                    self.maybe_auto_translate_silk_local(key, cx);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        if let Some(text) = self.silk_local_readmes.get(key) {
+            if !text.trim().is_empty() {
+                self.maybe_auto_translate_silk_local(key, cx);
+                return;
+            }
+        }
+        // 本地手动安装的包没有 Thunderstore 页面，不需要也不可能联网补全。
+        if key.to_ascii_lowercase().starts_with("local-") {
             return;
         }
         let (namespace, name) = match key.split_once('-') {
             Some((ns, n)) if !ns.is_empty() && !n.is_empty() => (ns.to_string(), n.to_string()),
             _ => return,
         };
+        let record_readme_len = record.readme.trim().chars().count();
         if let Some(cached) = thunderstore::cached_detail(&namespace, &name) {
-            if !cached.readme.trim().is_empty() {
-                self.silk_local_readmes.insert(key, cached.readme);
+            let cached_len = cached.readme.trim().chars().count();
+            if cached_len > 0 && cached_len > record_readme_len {
+                self.silk_local_readmes
+                    .insert(key.to_string(), cached.readme);
+                self.reset_local_translation_for(&format!("ss:{key}"));
+                self.maybe_auto_translate_silk_local(key, cx);
                 cx.notify();
                 return;
             }
         }
+        // 每个包只联网补全一次，避免 README 为空或请求失败时在详情渲染里反复请求。
+        if !self.silk_local_readme_fetch_attempted.insert(key.to_string()) {
+            return;
+        }
         let seq = self.silk_local_readme_seq.wrapping_add(1);
         self.silk_local_readme_seq = seq;
-        self.silk_local_readme_loading = Some(key.clone());
+        self.silk_local_readme_loading = Some(key.to_string());
+        let version_hint = record.version.clone();
+        let key_owned = key.to_string();
         let task = cx.background_executor().spawn(async move {
             thunderstore::fetch_detail_with_hint(&namespace, &name, &version_hint)
         });
@@ -1980,9 +2057,27 @@ impl AppRoot {
                     return;
                 }
                 if let Ok(detail) = result {
-                    if !detail.readme.trim().is_empty() {
-                        this.silk_local_readmes.insert(key, detail.readme);
+                    let fetched_len = detail.readme.trim().chars().count();
+                    let current_len = this
+                        .silk_local_readmes
+                        .get(&key_owned)
+                        .map(|text| text.trim().chars().count())
+                        .unwrap_or_else(|| {
+                            this.state
+                                .silk
+                                .installed
+                                .iter()
+                                .find(|record| record.key == key_owned)
+                                .map(|record| record.readme.trim().chars().count())
+                                .unwrap_or(0)
+                        });
+                    // 只有拉到比现有内容更完整的 README 才替换，避免把全文缩回摘要。
+                    if fetched_len > current_len {
+                        this.silk_local_readmes
+                            .insert(key_owned.clone(), detail.readme);
+                        this.reset_local_translation_for(&format!("ss:{key_owned}"));
                     }
+                    this.maybe_auto_translate_silk_local(&key_owned, cx);
                     cx.notify();
                 }
             });
@@ -3964,8 +4059,15 @@ impl AppRoot {
         }
         self.state.settings.silk_detail_auto_translate = enabled;
         if enabled {
-            if let Some(DetailTarget::SilkOnline(key)) = self.state.detail_target.clone() {
-                self.maybe_auto_translate_silk_detail(&key, cx);
+            self.local_detail_translate_failed.clear();
+            match self.state.detail_target.clone() {
+                Some(DetailTarget::SilkOnline(key)) => {
+                    self.maybe_auto_translate_silk_detail(&key, cx);
+                }
+                Some(DetailTarget::SilkLocal(key)) => {
+                    self.maybe_auto_translate_silk_local(&key, cx);
+                }
+                _ => {}
             }
         }
         cx.notify();
@@ -4057,7 +4159,21 @@ impl AppRoot {
                 this.hollow_online_readme_loading.remove(&name);
                 this.hollow_online_readmes.insert(name.clone(), result);
                 if should_auto_translate {
+                    let online_len = match this.hollow_online_readmes.get(&name) {
+                        Some(Ok((body, _))) => body.trim().chars().count(),
+                        _ => 0,
+                    };
+                    let local_len = this
+                        .hollow_local_readmes
+                        .get(&name)
+                        .map(|body| body.trim().chars().count())
+                        .unwrap_or(0);
+                    // 在线全文替换本地精简版后，旧的本地译文作废并重新翻译。
+                    if online_len > local_len {
+                        this.reset_local_translation_for(&format!("hk:{name}"));
+                    }
                     this.maybe_auto_translate_hollow_detail(&name, cx);
+                    this.maybe_auto_translate_hollow_local(&name, cx);
                 }
                 cx.notify();
             });
@@ -4126,8 +4242,15 @@ impl AppRoot {
         }
         self.state.settings.hollow_detail_auto_translate = enabled;
         if enabled {
-            if let Some(DetailTarget::HollowOnline(key)) = self.state.detail_target.clone() {
-                self.maybe_auto_translate_hollow_detail(&key, cx);
+            self.local_detail_translate_failed.clear();
+            match self.state.detail_target.clone() {
+                Some(DetailTarget::HollowOnline(key)) => {
+                    self.maybe_auto_translate_hollow_detail(&key, cx);
+                }
+                Some(DetailTarget::HollowLocal(key)) => {
+                    self.maybe_auto_translate_hollow_local(&key, cx);
+                }
+                _ => {}
             }
         }
         cx.notify();
@@ -4154,6 +4277,272 @@ impl AppRoot {
             return;
         }
         self.toggle_hollow_detail_translate(key.to_string(), body, cx);
+    }
+
+    /// 空洞骑士本地详情：先从 Mod 文件夹找 README，再按在线目录仓库拉 GitHub README；
+    /// 本地安装包里的 README 可能只是精简版，在线全文更完整时优先展示在线全文。
+    pub fn ensure_hollow_local_readme(&mut self, name: &str, cx: &mut Context<Self>) {
+        let mut loaded_from_disk = false;
+        if !self.hollow_local_readme_checked.contains(name) {
+            self.hollow_local_readme_checked.insert(name.to_string());
+            if let Some((text, readme_dir)) =
+                mods::read_local_readme_with_path(&self.state.game_path, name)
+            {
+                if !text.trim().is_empty() {
+                    self.hollow_local_readmes.insert(name.to_string(), text.clone());
+                    self.hollow_local_readme_dirs
+                        .insert(name.to_string(), readme_dir.clone());
+                    self.prepare_hollow_local_readme_images(name, &text, &readme_dir, cx);
+                    loaded_from_disk = true;
+                }
+            }
+        }
+        if loaded_from_disk {
+            self.maybe_auto_translate_hollow_local(name, cx);
+            cx.notify();
+        }
+        let mut repo = self.state.online_repository_for(name);
+        if repo.trim().is_empty() {
+            repo = mods::metadata_for(&self.state.game_path, name)
+                .map(|(_, _, _, repo)| repo)
+                .unwrap_or_default();
+        }
+        if !repo.trim().is_empty() {
+            self.ensure_hollow_online_readme(name.to_string(), repo, cx);
+        }
+    }
+
+    /// 本地 README 的图片准备：
+    /// - 相对路径图片直接从 Mod 文件夹复制到图片缓存，配合同一缓存键渲染；
+    /// - http(s) 图片交给后台下载，完成后通知界面刷新。
+    fn prepare_hollow_local_readme_images(
+        &mut self,
+        name: &str,
+        markdown: &str,
+        readme_dir: &Path,
+        cx: &mut Context<Self>,
+    ) {
+        let targets = art::doc_image_targets_for_download(markdown);
+        if targets.is_empty() {
+            return;
+        }
+        let mod_dir = mods::mod_path(&self.state.game_path, name)
+            .filter(|path| path.is_dir())
+            .unwrap_or_else(|| readme_dir.to_path_buf());
+        let mut remote_targets: Vec<String> = Vec::new();
+        for target in targets {
+            let trimmed = target.trim();
+            let cleaned = trimmed
+                .trim_start_matches('<')
+                .trim_end_matches('>')
+                .trim();
+            if cleaned.starts_with("http://") || cleaned.starts_with("https://") {
+                if !art::doc_image_file("", &target).is_file() {
+                    remote_targets.push(target);
+                }
+                continue;
+            }
+            let rel = cleaned.trim_start_matches("./").replace('\\', "/");
+            let rel_decoded = rel.replace("%20", " ");
+            let mut candidates = vec![readme_dir.join(&rel_decoded), mod_dir.join(&rel_decoded)];
+            if rel_decoded.starts_with('/') {
+                candidates.insert(0, PathBuf::from(rel_decoded.trim_start_matches('/')));
+            }
+            if let Some(source) = candidates.iter().find(|path| path.is_file()) {
+                if let Ok(bytes) = std::fs::read(source) {
+                    if !bytes.is_empty() {
+                        let dest = art::doc_image_file("", &target);
+                        if let Some(parent) = dest.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        let _ = std::fs::write(&dest, bytes);
+                    }
+                }
+            }
+        }
+        if remote_targets.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            for target in remote_targets {
+                let download = cx
+                    .background_executor()
+                    .spawn(async move { art::ensure_doc_image("local", &target) });
+                let _ = download.await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            }
+        })
+        .detach();
+    }
+
+    fn hollow_local_readme_body(&self, name: &str) -> String {
+        let local = self
+            .hollow_local_readmes
+            .get(name)
+            .filter(|text| !text.trim().is_empty());
+        if let Some(Ok((online, _))) = self.hollow_online_readmes.get(name) {
+            if !online.trim().is_empty()
+                && local.map_or(true, |text| online.chars().count() > text.chars().count())
+            {
+                return online.clone();
+            }
+        }
+        local.cloned().unwrap_or_default()
+    }
+
+    /// 本地详情一键翻译（两款游戏共用）：译文/原文切换，译文按缓存键保存。
+    pub fn toggle_local_detail_translate(
+        &mut self,
+        cache_key: String,
+        body: String,
+        target: DetailTarget,
+        cx: &mut Context<Self>,
+    ) {
+        if self.local_detail_translating.as_deref() == Some(cache_key.as_str()) {
+            return;
+        }
+        self.local_detail_translate_failed.remove(&cache_key);
+        if self.local_detail_showing_translated.as_deref() == Some(cache_key.as_str())
+            && self.local_detail_translations.contains_key(&cache_key)
+        {
+            self.local_detail_showing_translated = None;
+            cx.notify();
+            return;
+        }
+        if self.local_detail_translations.contains_key(&cache_key) {
+            self.local_detail_showing_translated = Some(cache_key);
+            cx.notify();
+            return;
+        }
+        if body.trim().is_empty() {
+            return;
+        }
+        self.local_detail_translating = Some(cache_key.clone());
+        let seq = self.local_detail_translate_seq.wrapping_add(1);
+        self.local_detail_translate_seq = seq;
+        cx.notify();
+        let exec = cx.background_executor().clone();
+        let task = exec.spawn(async move { crate::backend::translate::translate_markdown(&body) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.local_detail_translate_seq != seq {
+                    return;
+                }
+                this.local_detail_translating = None;
+                let still_same = this.state.detail_target.as_ref() == Some(&target);
+                let mut error = None;
+                if still_same {
+                    match result {
+                        Ok(text) => {
+                            this.local_detail_translations
+                                .insert(cache_key.clone(), text);
+                            this.local_detail_showing_translated = Some(cache_key.clone());
+                        }
+                        Err(e) => {
+                            this.local_detail_translate_failed.insert(cache_key.clone());
+                            error = Some(format!("未能完成翻译：{e}\n请检查网络后重试。"))
+                        }
+                    }
+                }
+                if let Some(message) = error {
+                    this.state.show_error("翻译失败", message);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 打开空洞骑士本地详情或 README 加载完成时按开关自动翻译。
+    pub fn maybe_auto_translate_hollow_local(&mut self, name: &str, cx: &mut Context<Self>) {
+        if !self.state.settings.hollow_detail_auto_translate
+            || self.local_detail_translating.is_some()
+            || !matches!(
+                self.state.detail_target.as_ref(),
+                Some(DetailTarget::HollowLocal(k)) if k == name
+            )
+        {
+            return;
+        }
+        let body = self.hollow_local_readme_body(name);
+        if body.trim().is_empty() {
+            return;
+        }
+        let cache_key = format!("hk:{name}");
+        if self.local_detail_translate_failed.contains(&cache_key) {
+            return;
+        }
+        let already_showing = self.local_detail_showing_translated.as_deref()
+            == Some(cache_key.as_str())
+            && self.local_detail_translations.contains_key(&cache_key);
+        if already_showing {
+            return;
+        }
+        self.toggle_local_detail_translate(
+            cache_key,
+            body,
+            DetailTarget::HollowLocal(name.to_string()),
+            cx,
+        );
+    }
+
+    fn silk_local_readme_body(&self, key: &str) -> String {
+        if let Some(text) = self.silk_local_readmes.get(key) {
+            if !text.trim().is_empty() {
+                return text.clone();
+            }
+        }
+        let Some(record) = self.state.silk.installed.iter().find(|r| r.key == key) else {
+            return String::new();
+        };
+        if !record.readme.trim().is_empty() {
+            return record.readme.clone();
+        }
+        if !record.description.trim().is_empty() {
+            return record.description.clone();
+        }
+        let key_lower = key.to_ascii_lowercase();
+        self.state
+            .silk
+            .mods
+            .iter()
+            .find(|info| info.key().to_ascii_lowercase() == key_lower)
+            .map(|info| info.description.clone())
+            .unwrap_or_default()
+    }
+
+    /// 打开丝之歌本地详情或 README 加载完成时按开关自动翻译。
+    pub fn maybe_auto_translate_silk_local(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.state.settings.silk_detail_auto_translate
+            || self.local_detail_translating.is_some()
+            || !matches!(
+                self.state.detail_target.as_ref(),
+                Some(DetailTarget::SilkLocal(k)) if k == key
+            )
+        {
+            return;
+        }
+        let body = self.silk_local_readme_body(key);
+        if body.trim().is_empty() {
+            return;
+        }
+        let cache_key = format!("ss:{key}");
+        if self.local_detail_translate_failed.contains(&cache_key) {
+            return;
+        }
+        let already_showing = self.local_detail_showing_translated.as_deref()
+            == Some(cache_key.as_str())
+            && self.local_detail_translations.contains_key(&cache_key);
+        if already_showing {
+            return;
+        }
+        self.toggle_local_detail_translate(
+            cache_key,
+            body,
+            DetailTarget::SilkLocal(key.to_string()),
+            cx,
+        );
     }
 
     /// 执行弹窗上确认按钮对应的动作。
@@ -8543,8 +8932,8 @@ mod tests {
     }
 
     #[test]
-    fn app_version_is_2_2_1() {
-        assert_eq!(APP_VERSION, "2.2.1");
+    fn app_version_is_2_2_2() {
+        assert_eq!(APP_VERSION, "2.2.2");
     }
 
     #[test]
@@ -9698,15 +10087,15 @@ mod tests {
 
         let current = APP_VERSION;
         let fake = UpdateInfo {
-            version: "2.2.2".into(),
+            version: "2.2.3".into(),
             changelog: "修好了下载，界面也更好用了。".into(),
             link: "https://example.com/KnightModder.exe".into(),
             release_page: String::new(),
         };
         let (body, url) = AppRoot::startup_update_payload(&fake, current)
             .expect("发现新版本时应生成弹窗内容");
+        assert!(body.contains("v2.2.3"));
         assert!(body.contains("v2.2.2"));
-        assert!(body.contains("v2.2.1"));
         assert!(body.contains("修好了下载"));
         assert!(url.as_ref().unwrap().contains("example.com"));
 
@@ -9715,7 +10104,7 @@ mod tests {
         state.show_update_available(body, url);
         let dialog = state.dialog.as_ref().expect("新版本应自动弹出更新窗口");
         assert_eq!(dialog.title, "发现新版本");
-        assert!(dialog.body.contains("v2.2.1"));
+        assert!(dialog.body.contains("v2.2.2"));
         assert!(matches!(
             dialog.action,
             crate::state::DialogAction::ShowQr(_)

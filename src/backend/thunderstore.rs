@@ -93,13 +93,17 @@ pub struct ThunderMod {
     pub nsfw: bool,
 }
 
+pub fn page_url_for(namespace: &str, name: &str) -> String {
+    format!("{BASE}/c/{COMMUNITY}/p/{namespace}/{name}/")
+}
+
 impl ThunderMod {
     pub fn key(&self) -> String {
         format!("{}-{}", self.namespace, self.name)
     }
 
     pub fn page_url(&self) -> String {
-        format!("{BASE}/c/{COMMUNITY}/p/{}/{}/", self.namespace, self.name)
+        page_url_for(&self.namespace, &self.name)
     }
 
     pub fn size_text(&self) -> String {
@@ -2960,6 +2964,48 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (y + if m <= 2 { 1 } else { 0 }, m, d)
 }
 
+/// 读取安装目录里随包附带的 README（优先安装记录里的文件清单，其次扫描插件目录）。
+pub fn read_installed_readme(game_path: &str, record: &InstalledRecord) -> Option<String> {
+    let root = Path::new(game_path);
+    let mut candidates: Vec<(bool, String)> = record
+        .files
+        .iter()
+        .filter_map(|file| {
+            let name = file.rel.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
+            // 停用 Mod 后包内文件会带 .old 后缀，README 也要能读到。
+            let name = name.strip_suffix(".old").unwrap_or(&name);
+            if !name.starts_with("readme") {
+                return None;
+            }
+            let is_md = name.ends_with(".md") || name.ends_with(".markdown");
+            let is_txt = name.ends_with(".txt") || name.ends_with(".rst");
+            if !is_md && !is_txt {
+                return None;
+            }
+            Some((is_md, file.rel.clone()))
+        })
+        .collect();
+    candidates.sort_by_key(|(is_md, rel)| (!*is_md, rel.clone()));
+    for (_, rel) in candidates {
+        let path = root.join(rel.replace(['/', '\\'], std::path::MAIN_SEPARATOR_STR));
+        if let Ok(bytes) = std::fs::read(&path) {
+            let text = String::from_utf8_lossy(&bytes).to_string();
+            if !text.trim().is_empty() {
+                return Some(text);
+            }
+        }
+    }
+    if record.framework {
+        return None;
+    }
+    let dir = root.join("BepInEx").join("plugins").join(&record.folder);
+    if dir.is_dir() {
+        crate::backend::mods::readme_in_dir(&dir)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4811,6 +4857,72 @@ mod tests {
         assert!(!list.iter().any(|r| r.framework));
         assert!(list.iter().any(|r| r.name == "Solo"));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_installed_readme_prefers_recorded_readme_file() {
+        let root = temp_root("readme-record");
+        let dir = root.join("BepInEx/plugins/Demo");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("README.md"), "# Recorded\n来自安装记录").unwrap();
+        let record = cfg_record(
+            "team-Demo",
+            "Demo",
+            "Demo",
+            vec![InstalledFile {
+                rel: "BepInEx/plugins/Demo/README.md".into(),
+                sha256: String::new(),
+            }],
+            false,
+        );
+        let text = read_installed_readme(root.to_str().unwrap(), &record).unwrap();
+        assert!(text.contains("来自安装记录"), "{text}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_installed_readme_scans_plugin_folder_for_legacy_records() {
+        let root = temp_root("readme-legacy");
+        let dir = root.join("BepInEx/plugins/OldMod");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("README.md"), "# Old\n旧记录也能读到 README").unwrap();
+        let record = cfg_record("team-OldMod", "OldMod", "OldMod", vec![], false);
+        let text = read_installed_readme(root.to_str().unwrap(), &record).unwrap();
+        assert!(text.contains("旧记录也能读到"), "{text}");
+
+        let framework = cfg_record(
+            "team-BepInEx",
+            "BepInEx",
+            "BepInEx",
+            vec![],
+            true,
+        );
+        assert!(read_installed_readme(root.to_str().unwrap(), &framework).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_installed_readme_supports_disabled_old_suffix() {
+        let root = temp_root("readme-old");
+        let dir = root.join("BepInEx/plugins/Disabled");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("README.md.old"), "# Disabled\n停用后仍显示完整说明").unwrap();
+        let record = cfg_record(
+            "team-Disabled",
+            "Disabled",
+            "Disabled",
+            vec![InstalledFile {
+                rel: "BepInEx/plugins/Disabled/README.md.old".into(),
+                sha256: String::new(),
+            }],
+            false,
+        );
+        let text = read_installed_readme(root.to_str().unwrap(), &record).unwrap();
+        assert!(text.contains("停用后仍显示完整说明"), "{text}");
+        let legacy = cfg_record("team-Old", "Old", "Disabled", vec![], false);
+        let text = read_installed_readme(root.to_str().unwrap(), &legacy).unwrap();
+        assert!(text.contains("停用后仍显示完整说明"), "{text}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

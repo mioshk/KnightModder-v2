@@ -1902,6 +1902,17 @@ impl AppState {
             .unwrap_or_default()
     }
 
+    /// 在线目录里同名 Mod 的仓库地址；本地详情缺 README 时用它兜底拉取 GitHub README。
+    pub fn online_repository_for(&self, name: &str) -> String {
+        let key = name_key(name);
+        self.online
+            .mods
+            .iter()
+            .find(|mod_info| name_key(&mod_info.name) == key)
+            .map(|mod_info| mod_info.repository.clone())
+            .unwrap_or_default()
+    }
+
     pub fn has_installed(&self, name: &str) -> bool {
         self.local_mod(name).is_some()
     }

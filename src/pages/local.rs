@@ -177,6 +177,10 @@ impl AppRoot {
                                 || event.modifiers.shift
                                 || this.state.multi_select_mode;
                             this.state.local_dragging = true;
+                            this.local_drag_origin = Some((
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                            ));
                             apply_local_selection(
                                 &mut this.state,
                                 &names_for_click,
@@ -209,6 +213,18 @@ impl AppRoot {
                             if event.pressed_button == Some(gpui::MouseButton::Left)
                                 && this.state.local_dragging
                             {
+                                let reached = match this.local_drag_origin {
+                                    Some((ox, oy)) => {
+                                        let dx = f32::from(event.position.x) - ox;
+                                        let dy = f32::from(event.position.y) - oy;
+                                        dx * dx + dy * dy >= 36.0
+                                    }
+                                    None => true,
+                                };
+                                if !reached {
+                                    return;
+                                }
+                                this.local_drag_origin = None;
                                 this.state.close_detail();
                                 apply_local_selection(
                                     &mut this.state,
@@ -228,6 +244,7 @@ impl AppRoot {
                               _window: &mut Window,
                               cx: &mut Context<AppRoot>| {
                             this.state.local_dragging = false;
+                            this.local_drag_origin = None;
                             cx.notify();
                         },
                     ),
@@ -587,11 +604,82 @@ impl AppRoot {
         let summary_text = if summary.is_empty() {
             "这个 Mod 没有填写简介。".to_string()
         } else {
-            let short: String = summary.chars().take(120).collect();
-            if summary.chars().count() > 120 {
-                format!("{short}…")
+            summary
+        };
+        self.ensure_hollow_local_readme(&name, cx);
+        let local_readme = self
+            .hollow_local_readmes
+            .get(&name)
+            .cloned()
+            .filter(|text| !text.trim().is_empty());
+        let online_readme = self.hollow_online_readmes.get(&name).cloned();
+        let cache_key = format!("hk:{name}");
+        if !self.local_detail_translations.contains_key(&cache_key) {
+            self.maybe_auto_translate_hollow_local(&name, cx);
+        }
+        let readme_translating =
+            self.local_detail_translating.as_deref() == Some(cache_key.as_str());
+        let showing_translated =
+            self.local_detail_showing_translated.as_deref() == Some(cache_key.as_str());
+        let readme_translation = self.local_detail_translations.get(&cache_key).cloned();
+        let image_width = DETAIL_DRAWER_W - 56.0;
+        let online_ok = match &online_readme {
+            Some(Ok((text, base_url))) if !text.trim().is_empty() => {
+                Some((text.clone(), base_url.clone()))
+            }
+            _ => None,
+        };
+        let use_online = match (&local_readme, &online_ok) {
+            (Some(local), Some((online, _))) => online.chars().count() > local.chars().count(),
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        let chosen = if use_online {
+            online_ok
+        } else {
+            local_readme.map(|text| (text, String::new()))
+        };
+        let mut readme_plain = String::new();
+        let readme_body: AnyElement = if let Some((text, base_url)) = chosen {
+            readme_plain = text.clone();
+            let display = if showing_translated {
+                readme_translation.clone().unwrap_or_else(|| text.clone())
             } else {
-                short
+                text
+            };
+            crate::app::markdown_view(&display, &base_url, image_width, cx).into_any_element()
+        } else {
+            match online_readme {
+                Some(Ok(_)) => div()
+                    .w_full()
+                    .text_size(px(FS_SM))
+                    .text_color(rgb(TEXT_MUTED))
+                    .child("这个 Mod 没有提供 README 文档。")
+                    .into_any_element(),
+                Some(Err(error)) => div()
+                    .w_full()
+                    .text_size(px(FS_SM))
+                    .text_color(rgb(DANGER))
+                    .child(format!("README 加载失败：{error}"))
+                    .into_any_element(),
+                None => {
+                    let mut repo = self.state.online_repository_for(&name);
+                    if repo.trim().is_empty() {
+                        repo = mods::metadata_for(&game_path, &name)
+                            .map(|(_, _, _, repo)| repo)
+                            .unwrap_or_default();
+                    }
+                    div()
+                        .w_full()
+                        .text_size(px(FS_SM))
+                        .text_color(rgb(TEXT_MUTED))
+                        .child(if repo.trim().is_empty() {
+                            "本地 Mod 文件夹里没有 README 文档，在线目录也没有它的仓库地址。"
+                        } else {
+                            "README 加载中…"
+                        })
+                        .into_any_element()
+                }
             }
         };
 
@@ -636,11 +724,52 @@ impl AppRoot {
             )
             .child(divider())
             .child(description_box(summary_text))
+            .child(divider())
+            .child(section_head("book", "说明（README）"))
+            .child(readme_body)
             .when(has_note, |d| d.child(card));
 
+        let auto_translate = self.state.settings.hollow_detail_auto_translate;
+        let translate_label = if readme_translating {
+            "翻译中…"
+        } else if showing_translated {
+            "显示原文"
+        } else {
+            "一键翻译"
+        }
+        .to_string();
+        let translate_key = cache_key.clone();
+        let translate_target = DetailTarget::HollowLocal(name.clone());
+        let mut repo = self.state.online_repository_for(&name);
+        if repo.trim().is_empty() {
+            repo = mods::metadata_for(&game_path, &name)
+                .map(|(_, _, _, repo)| repo)
+                .unwrap_or_default();
+        }
         let actions = col()
             .w_full()
             .gap(px(7.))
+            .child(
+                row()
+                    .id("hollow-local-auto-translate")
+                    .h(px(28.))
+                    .gap(px(8.))
+                    .items_center()
+                    .cursor_pointer()
+                    .px(px(2.))
+                    .rounded(px(R_SM))
+                    .hover(|s| s.bg(rgb(RAISED)))
+                    .child(filter_checkbox(auto_translate))
+                    .child(
+                        div()
+                            .text_size(px(FS_SM))
+                            .text_color(rgb(if auto_translate { SUCCESS } else { TEXT_MUTED }))
+                            .child("总是打开一键翻译"),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_hollow_detail_auto_translate(cx);
+                    })),
+            )
             .child({
                 let button = common::open_mod_folder_button("btn-local-folder");
                 if let Some(target) = path.clone() {
@@ -664,6 +793,37 @@ impl AppRoot {
                 "btn-local-config",
                 cx,
             ))
+            .when(!repo.trim().is_empty(), |actions| {
+                let repo = repo.clone();
+                actions.child(
+                    btn_icon("在 GitHub 打开", "external", Btn::Subtle)
+                        .h(px(34.))
+                        .rounded(px(7.))
+                        .w_full()
+                        .id("hollow-local-github")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Err(e) = crate::backend::launch::open_url_direct(&repo) {
+                                this.state.log_error(e);
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(
+                btn_icon(translate_label, "sparkle", Btn::Subtle)
+                    .h(px(34.))
+                    .rounded(px(7.))
+                    .w_full()
+                    .id("hollow-local-translate")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_local_detail_translate(
+                            translate_key.clone(),
+                            readme_plain.clone(),
+                            translate_target.clone(),
+                            cx,
+                        );
+                    })),
+            )
             .child(self.note_edit_button(
                 "btn-local-note",
                 name.clone(),

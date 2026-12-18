@@ -2245,26 +2245,22 @@ a { color: inherit; }
                 <div class="divider"></div>
                 <div class="desc-box">在任意长椅间快速传送。支持自定义快捷键、仅显示已发现长椅，以及按区域筛选传送点。</div>
                 <div class="divider"></div>
-                <div class="section-head"><svg class="ico" aria-hidden="true"><use href="#i-link"/></svg>依赖</div>
-                <div class="dep-row">
-                  <span class="badge badge-accent2 dep-link">MagicUI</span>
-                  <span class="row" style="gap:4px"><span class="badge badge-success">Satchel</span><span class="installed-dot"><svg class="ico s10" aria-hidden="true"><use href="#i-check"/></svg></span></span>
-                  <span class="badge badge-accent2 dep-link">BenchRando</span>
+                <div class="section-head"><svg class="ico" aria-hidden="true"><use href="#i-book"/></svg>说明（README）</div>
+                <div class="col" style="gap:5px;width:100%">
+                  <div style="font-size:14px;font-weight:600;color:var(--text)">Benchwarp</div>
+                  <div style="font-size:12px;line-height:18px;color:var(--text)">在任意长椅间快速传送。靠近长椅按快捷键即可打开传送列表，支持自定义快捷键、仅显示已发现长椅与按区域筛选。</div>
+                  <div class="row" style="gap:6px;align-items:flex-start"><span class="installed-dot"></span><div style="flex:1;font-size:12px;line-height:18px;color:var(--text)">安装前请确认已装好前置依赖，卸载后不会影响原版存档。</div></div>
                 </div>
-                <div class="divider"></div>
-                <div class="section-head"><svg class="ico" aria-hidden="true"><use href="#i-book"/></svg>简介</div>
-                <div style="font-size:12px;line-height:18px;color:var(--text)">这是一个用于快速移动的 Mod：靠近长椅按快捷键即可打开传送列表。安装前请确认已装好前置依赖；卸载后不会影响原版存档。</div>
-                <div class="row wrap" style="gap:6px">
-                  <span class="meta-chip">Benchwarp · 1.8.2</span>
-                  <span class="meta-chip">252,144 下载</span>
-                  <span class="meta-chip">3.1 MB</span>
-                </div>
+                <div style="font-size:11px;color:var(--text-faint)">本地文件夹无 README 时自动回退在线目录仓库</div>
               </div>
               <div class="detail-actions">
+                <div class="filter-row" style="height:28px;gap:8px"><span class="filter-checkbox is-checked"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg></span><span class="fname">总是打开一键翻译</span></div>
                 <button type="button" class="btn btn-warning wfull"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>更新到 v1.8.3</button>
-                <button type="button" class="btn btn-primary wfull"><svg class="ico" aria-hidden="true"><use href="#i-edit"/></svg>为这个Mod编辑笔记</button>
                 <button type="button" class="btn btn-subtle wfull"><svg class="ico" aria-hidden="true"><use href="#i-sliders"/></svg>编辑配置文件</button>
                 <button type="button" class="btn btn-subtle wfull"><svg class="ico" aria-hidden="true"><use href="#i-folder"/></svg>打开 Mod 文件夹</button>
+                <button type="button" class="btn btn-subtle wfull"><svg class="ico" aria-hidden="true"><use href="#i-external"/></svg>在 GitHub 打开</button>
+                <button type="button" class="btn btn-subtle wfull"><svg class="ico" aria-hidden="true"><use href="#i-sparkle"/></svg>一键翻译</button>
+                <button type="button" class="btn btn-primary wfull"><svg class="ico" aria-hidden="true"><use href="#i-edit"/></svg>为这个Mod编辑笔记</button>
               </div>
             </div>
             <div class="stage-col" style="gap:10px;max-width:330px">
@@ -2273,7 +2269,7 @@ a { color: inherit; }
                 · 依赖徽章：未安装 = <b>ACCENT / ACCENT_SOFT</b>；已安装 = badge 改 <b>SUCCESS / SUCCESS_SOFT</b> 并在右侧加 16px <code>installed_dot</code>。<br>
                 · 联动徽章常态与依赖一致（ACCENT / ACCENT_SOFT），悬停底色变为 <code>#20345A</code>（SS 主题 <code>#5A1F24</code>）。<br>
                 · 在线详情头部徽章：版本 <b>ACCENT_HOVER / ACCENT_SOFT</b>、已安装 <b>INSTALLED_FG / INSTALLED_BG</b>、有更新 <b>WARNING / WARNING_SOFT</b>、大小 <b>TEAL / TEAL_SOFT</b>（5px 间距）。<br>
-                · 本地详情：有笔记时在描述框下方追加笔记卡片；操作区通栏按钮统一高 34 / 圆角 7、纵排间距 <b>9px</b>，在线详情同宽通栏；无配置文件的「编辑配置文件」用 Ghost 底 + 文字覆盖 TEXT_FAINT，其余不变。
+                · 本地详情：简介下方固定显示「说明（README）」区（优先读 Mod 文件夹里的 README，缺失时回退在线目录仓库），有笔记时在 README 下方追加笔记卡片；操作区首行「总是打开一键翻译」开关（`filter_checkbox` 16px + 12px 文字，开=SUCCESS / 关=TEXT_MUTED，整行高 28 可点击），末尾为「一键翻译」通栏按钮（sparkle 图标，文案 一键翻译 / 翻译中… / 显示原文）；有仓库地址时在「一键翻译」上方加「在 GitHub 打开」通栏按钮，丝之歌本地包另有「在 Thunderstore 打开」；「为这个Mod编辑笔记」固定在操作区最下面；通栏按钮统一高 34 / 圆角 7、纵排间距 <b>9px</b>，在线详情同宽通栏；无配置文件的「编辑配置文件」用 Ghost 底 + 文字覆盖 TEXT_FAINT，其余不变。
               </div>
               <div class="stage-label">空详情（无数据）</div>
               <div class="card" style="padding:14px">

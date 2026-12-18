@@ -955,6 +955,108 @@ pub fn find_config_file(game_path: &str, name: &str) -> Option<PathBuf> {
     None
 }
 
+/// 从 Mod 文件夹里找 README 文档（优先 README.md，再 README.txt 等），
+/// 供本地详情像在线详情一样展示完整说明。
+pub fn read_local_readme(game_path: &str, name: &str) -> Option<String> {
+    read_local_readme_with_path(game_path, name).map(|(text, _)| text)
+}
+
+/// 同 `read_local_readme`，额外返回 README 所在目录，供本地相对图片按目录解析。
+pub(crate) fn read_local_readme_with_path(game_path: &str, name: &str) -> Option<(String, PathBuf)> {
+    let path = mod_path(game_path, name)?;
+    if path.is_dir() {
+        readme_in_dir_with_path(&path)
+    } else {
+        None
+    }
+}
+
+/// 在目录（最多两层子目录）里查找 README 文本文件并解码成字符串。
+pub(crate) fn readme_in_dir(dir: &Path) -> Option<String> {
+    readme_in_dir_with_path(dir).map(|(text, _)| text)
+}
+
+pub(crate) fn readme_in_dir_with_path(dir: &Path) -> Option<(String, PathBuf)> {
+    let mut candidates: Vec<(usize, bool, PathBuf)> = Vec::new();
+    collect_readme_candidates(dir, 0, &mut candidates);
+    candidates.sort_by_key(|(depth, is_md, path)| (*depth, !*is_md, path.clone()));
+    for (_, _, path) in candidates {
+        if let Some(text) = read_text_file(&path) {
+            if !text.trim().is_empty() {
+                let parent = path
+                    .parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| dir.to_path_buf());
+                return Some((text, parent));
+            }
+        }
+    }
+    None
+}
+
+fn collect_readme_candidates(dir: &Path, depth: usize, out: &mut Vec<(usize, bool, PathBuf)>) {
+    if depth > 2 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if depth < 2 && !entry.file_name().to_string_lossy().starts_with('.') {
+                collect_readme_candidates(&path, depth + 1, out);
+            }
+            continue;
+        }
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower_full = file_name.to_ascii_lowercase();
+        // 丝之歌停用 Mod 时会给包内文件加 .old 后缀，README 也要照常识别。
+        let lower = lower_full.strip_suffix(".old").unwrap_or(&lower_full);
+        if !lower.starts_with("readme") {
+            continue;
+        }
+        let is_md = lower.ends_with(".md") || lower.ends_with(".markdown");
+        let is_txt = lower.ends_with(".txt") || lower.ends_with(".rst");
+        if !is_md && !is_txt {
+            continue;
+        }
+        out.push((depth, is_md, path));
+    }
+}
+
+fn read_text_file(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let text = decode_readme_text(&bytes);
+    // 限制长度，避免异常大的 README 拖慢渲染。
+    if text.chars().count() > 120_000 {
+        Some(text.chars().take(120_000).collect())
+    } else {
+        Some(text)
+    }
+}
+
+fn decode_readme_text(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    String::from_utf8_lossy(body).to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1239,5 +1341,47 @@ mod tests {
         assert_eq!(image_mime_for_path(Path::new("a.jpeg")), Some("image/jpeg"));
         assert_eq!(image_mime_for_path(Path::new("a.webp")), Some("image/webp"));
         assert_eq!(image_mime_for_path(Path::new("a.txt")), None);
+    }
+
+    #[test]
+    fn readme_in_dir_prefers_markdown_and_reads_bom() {
+        let dir = temp_root("readme-pref");
+        std::fs::write(dir.join("README.txt"), "plain readme").unwrap();
+        std::fs::write(dir.join("readme.md"), "\u{feff}# 标题\n正文").unwrap();
+        assert_eq!(
+            readme_in_dir(&dir).as_deref(),
+            Some("# 标题\n正文"),
+            "应优先读取 README.md 并去掉 UTF-8 BOM"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn readme_in_dir_finds_nested_readme_when_root_has_none() {
+        let dir = temp_root("readme-nested");
+        let docs = dir.join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        let utf16: Vec<u8> = [0xFF, 0xFE]
+            .into_iter()
+            .chain("嵌套说明".encode_utf16().flat_map(|u| u.to_le_bytes()))
+            .collect();
+        std::fs::write(docs.join("ReadMe.txt"), utf16).unwrap();
+        assert_eq!(readme_in_dir(&dir).as_deref(), Some("嵌套说明"));
+        assert!(readme_in_dir(&dir.join("missing")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_local_readme_with_path_returns_readme_directory() {
+        let root = temp_root("readme-path");
+        let mod_dir = mods_dir(&root).join("Alpha");
+        let docs = mod_dir.join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(mod_dir.join("Alpha.dll"), b"dll").unwrap();
+        std::fs::write(docs.join("README.md"), "# Alpha\n带图片的说明").unwrap();
+        let (text, dir) = read_local_readme_with_path(root.to_str().unwrap(), "Alpha").unwrap();
+        assert!(text.contains("带图片的说明"));
+        assert_eq!(dir, docs);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

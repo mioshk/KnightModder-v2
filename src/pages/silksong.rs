@@ -504,6 +504,10 @@ impl AppRoot {
                                 || this.state.multi_select_mode;
                             this.focus_local_list(window);
                             this.state.silk.local_dragging = true;
+                            this.local_drag_origin = Some((
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                            ));
                             apply_silk_local_selection(
                                 &mut this.state,
                                 &click_keys,
@@ -537,6 +541,18 @@ impl AppRoot {
                             if event.pressed_button == Some(MouseButton::Left)
                                 && this.state.silk.local_dragging
                             {
+                                let reached = match this.local_drag_origin {
+                                    Some((ox, oy)) => {
+                                        let dx = f32::from(event.position.x) - ox;
+                                        let dy = f32::from(event.position.y) - oy;
+                                        dx * dx + dy * dy >= 36.0
+                                    }
+                                    None => true,
+                                };
+                                if !reached {
+                                    return;
+                                }
+                                this.local_drag_origin = None;
                                 this.state.close_detail();
                                 apply_silk_local_selection(
                                     &mut this.state,
@@ -557,6 +573,7 @@ impl AppRoot {
                               _window: &mut Window,
                               cx: &mut Context<AppRoot>| {
                             this.state.silk.local_dragging = false;
+                            this.local_drag_origin = None;
                             cx.notify();
                         },
                     ),
@@ -938,6 +955,7 @@ impl AppRoot {
         } else {
             summary
         };
+        self.ensure_silk_local_readme_for(&record.key, cx);
         let cached_readme = self
             .silk_local_readmes
             .get(&record.key)
@@ -945,21 +963,37 @@ impl AppRoot {
             .unwrap_or_default();
         let has_full_readme =
             !record.readme.trim().is_empty() || !cached_readme.trim().is_empty();
-        let body_text = if !record.readme.trim().is_empty() {
-            record.readme.clone()
-        } else if !cached_readme.trim().is_empty() {
+        let body_text = if !cached_readme.trim().is_empty() {
             cached_readme
+        } else if !record.readme.trim().is_empty() {
+            record.readme.clone()
         } else {
             summary.clone()
+        };
+        let cache_key = format!("ss:{}", record.key);
+        if !self.local_detail_translations.contains_key(&cache_key) {
+            self.maybe_auto_translate_silk_local(&record.key, cx);
+        }
+        let readme_translating =
+            self.local_detail_translating.as_deref() == Some(cache_key.as_str());
+        let showing_translated =
+            self.local_detail_showing_translated.as_deref() == Some(cache_key.as_str());
+        let readme_translation = self.local_detail_translations.get(&cache_key).cloned();
+        let display_body = if showing_translated {
+            readme_translation
+                .clone()
+                .unwrap_or_else(|| body_text.clone())
+        } else {
+            body_text.clone()
         };
         let readme_loading =
             self.silk_local_readme_loading.as_deref() == Some(record.key.as_str());
         let readme_body: AnyElement = if has_full_readme {
-            readme_view(&body_text).into_any_element()
+            readme_view(&display_body).into_any_element()
         } else {
             col()
                 .gap(px(6.))
-                .child(readme_view(&body_text))
+                .child(readme_view(&display_body))
                 .child(if readme_loading {
                     faint("正在读取完整说明…").into_any_element()
                 } else {
@@ -1058,9 +1092,68 @@ impl AppRoot {
             )))
             .when(has_note, |d| d.child(note_card));
 
+        let auto_translate = self.state.settings.silk_detail_auto_translate;
+        let translate_label = if readme_translating {
+            "翻译中…"
+        } else if showing_translated {
+            "显示原文"
+        } else {
+            "一键翻译"
+        }
+        .to_string();
+        let translate_key = cache_key.clone();
+        let translate_body = body_text.clone();
+        let translate_target = DetailTarget::SilkLocal(record.key.clone());
+        let is_thunderstore_pkg = !record.key.to_ascii_lowercase().starts_with("local-")
+            && !matches!(record.namespace.as_str(), "本地安装" | "手动安装")
+            && !record.namespace.trim().is_empty()
+            && !record.name.trim().is_empty();
+        let page_url = if is_thunderstore_pkg {
+            thunderstore::page_url_for(&record.namespace, &record.name)
+        } else {
+            String::new()
+        };
+        let website = if is_thunderstore_pkg {
+            self.state
+                .silk
+                .mods
+                .iter()
+                .find(|info| info.key().eq_ignore_ascii_case(&record.key))
+                .map(|info| info.website_url.clone())
+                .filter(|url| !url.trim().is_empty())
+                .or_else(|| {
+                    thunderstore::cached_detail(&record.namespace, &record.name)
+                        .map(|detail| detail.website_url)
+                        .filter(|url| !url.trim().is_empty())
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let actions = col()
             .w_full()
             .gap(px(6.))
+            .child(
+                row()
+                    .id("silk-local-auto-translate")
+                    .h(px(28.))
+                    .gap(px(8.))
+                    .items_center()
+                    .cursor_pointer()
+                    .px(px(2.))
+                    .rounded(px(R_SM))
+                    .hover(|s| s.bg(rgb(RAISED)))
+                    .child(filter_checkbox(auto_translate))
+                    .child(
+                        div()
+                            .text_size(px(FS_SM))
+                            .text_color(rgb(if auto_translate { SUCCESS } else { TEXT_MUTED }))
+                            .child("总是打开一键翻译"),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_silk_detail_auto_translate(cx);
+                    })),
+            )
             .child({
                 let target = folder.clone();
                 common::open_mod_folder_button("silk-local-open").on_click(cx.listener(
@@ -1089,6 +1182,53 @@ impl AppRoot {
                     })),
                 )
             })
+            .when(!page_url.is_empty(), |actions| {
+                let url = page_url.clone();
+                actions.child(
+                    btn_icon("在 Thunderstore 打开", "external", Btn::Subtle)
+                        .h(px(34.))
+                        .rounded(px(7.))
+                        .w_full()
+                        .id("silk-local-thunderstore")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Err(e) = launch::open_url(&url) {
+                                this.state.log_error(e);
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(!website.is_empty(), |actions| {
+                let url = website.clone();
+                actions.child(
+                    btn_icon("在 GitHub 打开", "external", Btn::Subtle)
+                        .h(px(34.))
+                        .rounded(px(7.))
+                        .w_full()
+                        .id("silk-local-github")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Err(e) = launch::open_url_direct(&url) {
+                                this.state.log_error(e);
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(
+                btn_icon(translate_label, "sparkle", Btn::Subtle)
+                    .h(px(34.))
+                    .rounded(px(7.))
+                    .w_full()
+                    .id("silk-local-translate")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_local_detail_translate(
+                            translate_key.clone(),
+                            translate_body.clone(),
+                            translate_target.clone(),
+                            cx,
+                        );
+                    })),
+            )
             .child(self.note_edit_button(
                 "btn-silk-note",
                 note_key.clone(),
@@ -2361,5 +2501,50 @@ mod tests {
 
         let state = include_str!("../state.rs");
         assert!(state.contains("silk_detail_auto_translate: config::silk_detail_auto_translate()"));
+    }
+
+    #[test]
+    fn local_detail_readme_and_translate_are_wired() {
+        let local = include_str!("local.rs");
+        let silk = include_str!("silksong.rs");
+        for needle in [
+            "self.ensure_hollow_local_readme(&name, cx)",
+            "说明（README）",
+            "hollow-local-auto-translate",
+            "hollow-local-translate",
+            "toggle_local_detail_translate(",
+            "maybe_auto_translate_hollow_local",
+            "hollow-local-github",
+            "在 GitHub 打开",
+        ] {
+            assert!(local.contains(needle), "空洞本地详情缺少: {needle}");
+        }
+        for needle in [
+            "self.ensure_silk_local_readme_for(&record.key, cx)",
+            "说明（README）",
+            "silk-local-auto-translate",
+            "silk-local-translate",
+            "toggle_local_detail_translate(",
+            "maybe_auto_translate_silk_local",
+            "silk-local-thunderstore",
+            "silk-local-github",
+            "在 Thunderstore 打开",
+            "在 GitHub 打开",
+        ] {
+            assert!(silk.contains(needle), "丝之歌本地详情缺少: {needle}");
+        }
+        let app = include_str!("../app.rs");
+        for needle in [
+            "pub fn ensure_hollow_local_readme",
+            "pub fn ensure_silk_local_readme_for",
+            "pub fn toggle_local_detail_translate",
+            "pub fn maybe_auto_translate_hollow_local",
+            "pub fn maybe_auto_translate_silk_local",
+            "read_local_readme_with_path(&self.state.game_path, name)",
+            "read_installed_readme(&self.state.silksong_game_path, &record)",
+            "translate_markdown(&body)",
+        ] {
+            assert!(app.contains(needle), "app.rs 缺少本地 README/翻译逻辑: {needle}");
+        }
     }
 }
