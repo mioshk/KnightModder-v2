@@ -1,0 +1,28 @@
+{
+  "categories": [
+    "精彩操作",
+    "Mod 使用教程",
+    "速通",
+    "modboss"
+  ],
+  "videos": [
+    {
+      "url": "https://www.bilibili.com/video/BV1mgg462ExG",
+      "category": "速通",
+      "platform": "bilibili",
+      "id": "BV1mgg462ExG"
+    },
+    {
+      "url": "https://www.bilibili.com/video/BV1uU4y1V7Nr",
+      "category": "速通",
+      "platform": "bilibili",
+      "id": "BV1uU4y1V7Nr"
+    }
+  ],
+  "submit_url": "",
+  "issue_repo": "mioshk/KnightModder-v2",
+  "issue_token": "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",
+  "issue_labels": [
+    "video-submission"
+  ]
+}
