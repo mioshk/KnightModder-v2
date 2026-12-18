@@ -17,7 +17,7 @@ use gpui::{
 };
 
 use crate::backend::{
-    api, art, clipboard_image, config, launch, mods, net, online_install, profiles, quark,
+    api, art, clipboard_image, config, launch, mods, net, notices, online_install, profiles, quark,
     quark_login, refs, steam, thunderstore, Msg,
 };
 use crate::backend::mods::ModNote;
@@ -739,6 +739,29 @@ impl AppRoot {
             self.startup_update_checked = true;
             self.check_update_silent(cx);
         }
+        // 通知中心：后台静默拉取公告，失败保留本地缓存、不打扰用户。
+        self.refresh_notices(cx);
+    }
+
+    /// 后台静默拉取通知中心公告；拉取失败保持现状（缓存或空列表）。
+    fn refresh_notices(&mut self, cx: &mut Context<Self>) {
+        let task = cx
+            .background_executor()
+            .spawn(async move { notices::fetch_and_cache() });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(list) = result {
+                    this.state.notices = list;
+                    // 弹窗正开着时，新拉到的公告也视为已查看，避免红点又亮起。
+                    if this.state.notice_open {
+                        this.state.mark_notices_read();
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// 四个搜索框共用的清空按钮：X 始终显示（空框时更淡），点击后走 TextField::clear，
@@ -4634,12 +4657,16 @@ impl AppRoot {
                 Page::Home => self.silk_home_view(cx).into_any_element(),
                 Page::Local => self.silk_local_view(page_width, cx).into_any_element(),
                 Page::Online => self.silk_online_view(cx).into_any_element(),
+                Page::Plugins => self.plugins_view(cx).into_any_element(),
+                Page::Videos => self.videos_view(cx).into_any_element(),
             }
         } else {
             match self.state.page {
                 Page::Home => self.home_view(cx).into_any_element(),
                 Page::Local => self.local_view(page_width, cx).into_any_element(),
                 Page::Online => self.online_view(cx).into_any_element(),
+                Page::Plugins => self.plugins_view(cx).into_any_element(),
+                Page::Videos => self.videos_view(cx).into_any_element(),
             }
         };
 
@@ -4897,10 +4924,14 @@ impl AppRoot {
                 Page::Home => "sliders",
                 Page::Local => "box",
                 Page::Online => "cloud",
+                Page::Plugins => "grid",
+                Page::Videos => "play",
             };
             let mut item = nav_item(icon_name, page.title(), active)
                 .id(("nav", page as usize))
                 .on_click(cx.listener(move |this, _, window, cx| {
+                    this.state.notice_open = false;
+                    this.state.ai_drawer_open = false;
                     if page == Page::Local {
                         // 丝之歌的「本地模组」来自 BepInEx 插件目录，不扫空洞骑士的 Mods。
                         if this.state.is_silksong() {
@@ -5123,6 +5154,98 @@ impl AppRoot {
         (name, count, false)
     }
 
+    /// 侧边栏底部的「游戏实例」入口：58px 渐变卡片，点击打开实例管理（暂为建设中占位）。
+    fn instance_entry(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mode = self
+            .state
+            .mode
+            .map(|mode| mode.name())
+            .unwrap_or(if self.state.is_silksong() { "BepInEx" } else { "Modding API" });
+        let subtitle = format!("默认实例 · {mode}");
+        div()
+            .id("btn-instance-entry")
+            .group("instance-entry")
+            .w_full()
+            .h(px(58.))
+            .px(px(12.))
+            .gap(px(10.))
+            .flex()
+            .items_center()
+            .rounded(px(10.))
+            .cursor_pointer()
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(rgb(PANEL_HOVER), 0.),
+                linear_color_stop(rgb(PANEL), 1.),
+            ))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .hover(|s| {
+                s.bg(rgb(PANEL_HOVER))
+                    .border_color(rgb(ACCENT))
+                    .shadow(vec![BoxShadow {
+                        color: gpui::rgba(0x00000047).into(),
+                        offset: gpui::point(px(0.), px(4.)),
+                        blur_radius: px(14.),
+                        spread_radius: px(0.),
+                    }])
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.state.close_dropdowns();
+                this.state.notice_open = false;
+                this.state.show_info("游戏实例", "游戏实例功能建设中，敬请期待。");
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .size(px(40.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(10.))
+                    .bg(linear_gradient(
+                        140.,
+                        linear_color_stop(rgb(ACCENT_SOFT), 0.),
+                        linear_color_stop(rgb(VIOLET_SOFT), 1.),
+                    ))
+                    .border_1()
+                    .border_color(rgb(BORDER_STRONG))
+                    .group_hover("instance-entry", |s| s.border_color(rgb(ACCENT)))
+                    .child(icon("copy", 20., ACCENT_HOVER)),
+            )
+            .child(
+                col()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child("游戏实例"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(rgb(TEXT_FAINT))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(subtitle),
+                    ),
+            )
+            .child(dot(SUCCESS))
+            .child(
+                icon("chevron", 14., TEXT_FAINT)
+                    .group_hover("instance-entry", |s| s.text_color(rgb(ACCENT_HOVER))),
+            )
+    }
+
     /// 侧边栏底部的「模组预设方案」入口：整块可点，标题在按钮内，
     /// 下方一行小字显示已应用的方案名，右侧圆点表示是否已应用。
     fn profile_entry(&mut self, cx: &mut Context<Self>) -> Div {
@@ -5132,11 +5255,14 @@ impl AppRoot {
             Self::profile_entry_summary(&self.state)
         };
         let open = self.state.profile_modal_open;
+        let instance_entry = self.instance_entry(cx);
 
         col()
             .p(px(10.))
             .border_t_1()
             .border_color(rgb(BORDER))
+            .gap(px(8.))
+            .child(instance_entry)
             .child(
                 div()
                     .id("btn-profile-entry")
@@ -5325,7 +5451,10 @@ impl AppRoot {
             Page::Home => "sliders",
             Page::Local => "box",
             Page::Online => "cloud",
+            Page::Plugins => "grid",
+            Page::Videos => "play",
         };
+        let has_unread_notice = self.state.has_unread_notice();
         let logged = self.state.settings.quark_logged_in;
         let account = self
             .state
@@ -5374,6 +5503,8 @@ impl AppRoot {
                                         Page::Home => "游戏路径与 BepInEx",
                                         Page::Local => unreachable!(),
                                         Page::Online => "从 Thunderstore 挑选 BepInEx Mod",
+                                        Page::Plugins => "更多插件与工具即将上线",
+                                        Page::Videos => "高手操作与视频教程即将上线",
                                     }
                                 } else {
                                     page.subtitle()
@@ -5381,7 +5512,7 @@ impl AppRoot {
                         }
                     }),
             )
-            // 右区固定不收缩：窄宽度下「使用教程…关于/赞赏支持/账号」仍完整可见。
+            // 右区固定不收缩：窄宽度下「使用教程…通知中心/赞赏支持/账号」仍完整可见。
             .child(
                 row()
                     .flex_shrink_0()
@@ -5408,12 +5539,36 @@ impl AppRoot {
                     })),
             )
             .child(
-                btn_icon("关于", "shield", Btn::GhostPlain)
-                    .id("btn-about")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.about(cx);
-                        cx.notify();
-                    })),
+                div()
+                    .relative()
+                    .child(
+                        btn_icon("通知中心", "bell", Btn::GhostPlain)
+                            .id("btn-notice")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let opening = !this.state.notice_open;
+                                this.state.close_dropdowns();
+                                this.state.ai_drawer_open = false;
+                                this.state.notice_open = opening;
+                                if opening {
+                                    this.state.mark_notices_read();
+                                    this.refresh_notices(cx);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .when(has_unread_notice, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(5.))
+                                .right(px(7.))
+                                .size(px(7.))
+                                .rounded_full()
+                                .bg(rgb(DANGER))
+                                .border_1()
+                                .border_color(rgb(BG_SOFT)),
+                        )
+                    }),
             )
             .child(
                 btn_icon("赞赏支持", "coin", Btn::GhostPlain)
@@ -6951,6 +7106,193 @@ impl AppRoot {
         )
     }
 
+    /// 通知中心弹窗：顶栏按钮下方右对齐的 380px 浮层，点外部关闭。
+    fn notice_overlay(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if !self.state.notice_open {
+            return None;
+        }
+        let notices = self.state.notices.clone();
+        let read = self.state.notices_read.clone();
+        let expanded = self.state.notice_expanded.clone();
+        let meta = if notices.is_empty() {
+            "暂无公告".to_string()
+        } else {
+            format!("共 {} 条 · 点击标题展开", notices.len())
+        };
+
+        let mut body_list = col()
+            .id("notice-scroll")
+            .max_h(px(360.))
+            .overflow_y_scroll()
+            .p(px(8.))
+            .gap(px(6.));
+        if notices.is_empty() {
+            body_list = body_list.child(
+                div()
+                    .py(px(18.))
+                    .flex()
+                    .justify_center()
+                    .text_size(px(FS_SM))
+                    .text_color(rgb(TEXT_MUTED))
+                    .child("暂无通知"),
+            );
+        }
+        for (index, notice) in notices.into_iter().enumerate() {
+            let unread = !read.contains(&notice.id);
+            let is_expanded = expanded.contains(&notice.id);
+            let toggle_id = notice.id.clone();
+            let mut head = row().gap(px(7.));
+            if unread {
+                head = head.child(
+                    div()
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(rgb(DANGER))
+                        .flex_shrink_0(),
+                );
+            }
+            head = head
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(TEXT))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(notice.title.clone()),
+                )
+                .when(!notice.date.is_empty(), |r| {
+                    r.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.))
+                            .text_color(rgb(TEXT_FAINT))
+                            .child(notice.date.clone()),
+                    )
+                })
+                .child(icon(
+                    if is_expanded { "chevron-up" } else { "chevron-down" },
+                    12.,
+                    TEXT_FAINT,
+                ));
+            let mut row_card = col()
+                .gap(px(6.))
+                .p(px(10.))
+                .rounded(px(6.))
+                .when(unread, |d| {
+                    d.bg(rgb(ACCENT_SOFT)).border_1().border_color(rgb(ACCENT))
+                })
+                .when(!unread, |d| {
+                    d.bg(rgb(PANEL)).border_1().border_color(rgb(BORDER))
+                })
+                .child(
+                    div()
+                        .id(("notice-head", index))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.state.notice_expanded.contains(&toggle_id) {
+                                this.state.notice_expanded.remove(&toggle_id);
+                            } else {
+                                this.state.notice_expanded.insert(toggle_id.clone());
+                            }
+                            cx.notify();
+                        }))
+                        .child(head),
+                );
+            if is_expanded && !notice.body.trim().is_empty() {
+                // 公告正文按纯文本展示，保留换行，不解析 Markdown / 图片。
+                let mut body_lines = col().w_full().gap(px(2.));
+                for line in notice.body.replace("\r\n", "\n").split('\n') {
+                    if line.trim().is_empty() {
+                        body_lines = body_lines.child(div().h(px(6.)));
+                    } else {
+                        body_lines = body_lines.child(
+                            div()
+                                .w_full()
+                                .child(line.to_string()),
+                        );
+                    }
+                }
+                row_card = row_card.child(
+                    div()
+                        .w_full()
+                        .text_size(px(12.))
+                        .line_height(px(19.8))
+                        .text_color(rgb(TEXT_MUTED))
+                        .child(body_lines),
+                );
+            }
+            body_list = body_list.child(row_card);
+        }
+
+        let popover = col()
+            .w(px(380.))
+            .rounded(px(10.))
+            .bg(rgb(RAISED))
+            .border_1()
+            .border_color(rgb(BORDER_STRONG))
+            .overflow_hidden()
+            .shadow(vec![BoxShadow {
+                color: gpui::rgba(0x00000066).into(),
+                offset: gpui::point(px(0.), px(12.)),
+                blur_radius: px(30.),
+                spread_radius: px(0.),
+            }])
+            .child(
+                row()
+                    .flex_shrink_0()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .bg(rgb(PANEL))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(icon("bell", 14., ACCENT))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT))
+                            .child("通知中心"),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.))
+                            .text_color(rgb(TEXT_FAINT))
+                            .child(meta),
+                    ),
+            )
+            .child(body_list);
+
+        Some(
+            div()
+                .absolute()
+                .top(px(0.))
+                .left(px(0.))
+                .size_full()
+                .on_any_mouse_down(cx.listener(|this, _, _, cx| {
+                    this.state.notice_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(HEADER_H + 6.))
+                        .right(px(18.))
+                        .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                        .child(popover),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// 方案管理弹窗：卡片网格三列单选高亮，编辑 / 删除 / 应用按钮直接显示在选中的卡片上。
     fn profile_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let is_silk = self.state.is_silksong();
@@ -8473,6 +8815,12 @@ impl Render for AppRoot {
 
         if let Some(menu) = self.dropdown_overlay(cx) {
             root = root.child(menu);
+        }
+        if let Some(popover) = self.notice_overlay(cx) {
+            root = root.child(popover);
+        }
+        if self.state.ai_drawer_open {
+            root = root.child(self.ai_drawer_overlay(cx));
         }
         if self.state.note_editor.is_some() {
             root = root.child(self.note_editor_overlay(window, cx));

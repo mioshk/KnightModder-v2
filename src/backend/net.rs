@@ -1004,6 +1004,14 @@ pub(crate) fn fetch_bootstrap_repo(path: &str) -> Result<(String, String), Strin
     fetch_repo_from(bootstrap_sources(path))
 }
 
+/// 拉取通知中心的 `notices.json`：跟随 refs 指定的更新仓库根目录。
+pub fn fetch_notices_repo() -> Result<(String, String), String> {
+    let refs = refs::load();
+    let (owner, repo) = refs.update_owner_repo();
+    let owner_repo = format!("{owner}/{repo}");
+    fetch_repo_from(repo_sources(&owner_repo, "notices.json"))
+}
+
 /// 拉取在线 Mod 目录：所有候选（含 GitHub 代理）并行竞速，先成功先返回。
 pub fn fetch_urls(urls: &[String], timeout: Duration) -> Result<(String, String), String> {
     let expanded = unique_urls(urls.iter().flat_map(|url| proxy_candidates(url)).collect());

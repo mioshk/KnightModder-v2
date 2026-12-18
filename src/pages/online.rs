@@ -315,15 +315,27 @@ impl AppRoot {
                         // 与丝之歌在线页完全同一工具栏：搜索独占首行，按钮放第二行。
                         online_toolbar()
                             .child(
-                                row().child(
-                                    div().flex_1().min_w(px(0.)).child(
-                                        self.search_field_with_clear(
-                                            self.online_search.clone(),
-                                            "online-search-clear",
-                                            cx,
+                                row()
+                                    .gap(px(8.))
+                                    .child(
+                                        div().flex_1().min_w(px(0.)).child(
+                                            self.search_field_with_clear(
+                                                self.online_search.clone(),
+                                                "online-search-clear",
+                                                cx,
+                                            ),
                                         ),
+                                    )
+                                    .child(
+                                        btn_icon("AI 找 Mod", "sparkle", Btn::Primary)
+                                            .id("btn-ai-find")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.state.close_dropdowns();
+                                                this.state.notice_open = false;
+                                                this.state.ai_drawer_open = true;
+                                                cx.notify();
+                                            })),
                                     ),
-                                ),
                             )
                             // 第二行：排序 / 筛选 / 刷新 / 数量（去掉一键翻译）。
                             .child(

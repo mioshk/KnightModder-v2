@@ -1000,6 +1000,79 @@ a { color: inherit; }
 .idx-table code { font-family: "Cascadia Mono", ui-monospace, monospace; font-size: 11px; color: var(--text); }
 .idx-table td.src { color: var(--text-faint); font-family: "Cascadia Mono", ui-monospace, monospace; font-size: 11px; white-space: nowrap; }
 
+/* ============================================================
+   08 功能入口规划（待确认）
+   ============================================================ */
+.profile-entry-wrap { display: flex; flex-direction: column; gap: 8px; }
+.instance-entry {
+  display: flex; align-items: center; width: 100%; height: 58px; padding: 0 12px; gap: 10px;
+  border-radius: 10px; background: linear-gradient(180deg, var(--panel-hover), var(--panel));
+  border: 1px solid var(--border); cursor: pointer;
+}
+.instance-entry:hover, .instance-entry.is-hover { background: var(--panel-hover); border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent-soft), 0 4px 14px rgba(0,0,0,.28); }
+.instance-entry:hover .profile-entry-icon, .instance-entry.is-hover .profile-entry-icon { border-color: var(--accent); }
+.instance-entry:hover > .c-faint, .instance-entry.is-hover > .c-faint { color: var(--accent-hover); }
+.instance-entry.is-open { background: var(--accent-soft); border-color: var(--border-strong); }
+
+.entry-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 12px; width: 100%; }
+.entry-box { display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: 8px; background: var(--bg-soft); border: 1px solid var(--border); min-width: 0; }
+.entry-box.is-wide { grid-column: 1 / -1; }
+.entry-box-title { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--text); line-height: normal; }
+.entry-box-title .ico { color: var(--accent); }
+.entry-box-note { font-size: 11px; line-height: 1.65; color: var(--text-faint); }
+.entry-btn-row { display: flex; align-items: center; gap: 8px; width: 100%; }
+.entry-btn-row .text-field { flex: 1; min-width: 0; }
+.field-hint { font-size: 11px; color: var(--text-faint); line-height: 1.5; }
+
+/* 顶栏通知中心入口与弹窗 */
+.app-header-link.has-red-dot { position: relative; }
+.notice-red-dot { position: absolute; top: 5px; right: 7px; width: 7px; height: 7px; border-radius: 9999px; background: var(--danger); border: 1.5px solid var(--bg-soft); }
+.notice-popover { display: flex; flex-direction: column; width: 380px; max-width: 100%; border-radius: 10px; background: var(--raised); border: 1px solid var(--border-strong); box-shadow: 0 12px 30px rgba(0,0,0,.4); overflow: hidden; }
+.notice-popover-head { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--border); background: var(--panel); flex: none; }
+.notice-popover-head .ico { color: var(--accent); }
+.notice-popover-title { flex: 1; min-width: 0; font-size: 13px; font-weight: 600; color: var(--text); line-height: normal; }
+.notice-popover-meta { flex: none; font-size: 11px; color: var(--text-faint); line-height: normal; }
+.notice-popover-body { max-height: 360px; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+.notice-row { display: flex; flex-direction: column; gap: 6px; padding: 10px; border-radius: 6px; background: var(--panel); border: 1px solid var(--border); }
+.notice-row.is-unread { border-color: var(--accent); background: var(--accent-soft); }
+.notice-row-head { display: flex; align-items: center; gap: 7px; }
+.notice-row-title { flex: 1; min-width: 0; font-size: 13px; font-weight: 500; color: var(--text); line-height: normal; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.notice-row-date { flex: none; font-size: 11px; color: var(--text-faint); line-height: normal; }
+.notice-row-body { font-size: 12px; line-height: 1.65; color: var(--text-muted); }
+.notice-unread-dot { width: 6px; height: 6px; border-radius: 9999px; background: var(--danger); flex: none; }
+
+/* 精彩视频 */
+.video-page { display: flex; flex-direction: column; gap: 10px; width: 100%; }
+.video-page-head { display: flex; align-items: center; gap: 8px; }
+.video-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; width: 100%; }
+.video-card { display: flex; flex-direction: column; overflow: hidden; border-radius: 8px; background: var(--panel); border: 1px solid var(--border); }
+.video-cover { height: 76px; display: flex; align-items: center; justify-content: center; background: linear-gradient(120deg, var(--accent-soft), var(--violet-soft)); color: var(--accent-hover); }
+.video-cover .ico { width: 22px; height: 22px; }
+.video-info { display: flex; flex-direction: column; gap: 3px; padding: 8px 10px; }
+.video-title { font-size: 12px; font-weight: 500; color: var(--text); line-height: normal; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.video-sub { font-size: 11px; color: var(--text-faint); line-height: normal; }
+
+/* AI 助手与设置 */
+.ai-drawer { width: 100%; height: 320px; display: flex; flex-direction: column; border-radius: 8px; background: var(--bg); border: 1px solid var(--border-strong); overflow: hidden; }
+.ai-drawer-head { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--border); background: var(--panel); flex: none; }
+.ai-drawer-head .ico.c-head { color: var(--accent); }
+.ai-drawer-title { flex: 1; font-size: 14px; font-weight: 600; color: var(--text); line-height: normal; }
+.ai-drawer-body { flex: 1; min-height: 0; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; background: var(--bg); }
+.ai-msg { padding: 8px 10px; border-radius: 8px; font-size: 12px; line-height: 1.6; }
+.ai-msg.is-user { align-self: flex-end; max-width: 86%; background: var(--accent-soft); border: 1px solid var(--nav-active-border); color: var(--text); }
+.ai-msg.is-bot { align-self: flex-start; max-width: 92%; background: var(--panel); border: 1px solid var(--border); color: var(--text-muted); }
+.ai-drawer-foot { flex: none; padding: 10px 12px; border-top: 1px solid var(--border); background: var(--panel); display: flex; align-items: center; gap: 8px; }
+.ai-drawer-input { flex: 1; min-width: 0; height: 32px; display: flex; align-items: center; padding: 0 10px; border-radius: 6px; background: var(--bg); border: 1px solid var(--border); font-size: 12px; color: var(--text-faint); }
+.ai-send-btn { width: 32px; height: 32px; padding: 0; flex: none; display: inline-flex; align-items: center; justify-content: center; border-radius: 6px; border: 1px solid var(--accent-soft); background: var(--accent-soft); cursor: pointer; }
+.ai-send-btn .ico { color: var(--accent-hover); }
+.ai-settings-panel { display: flex; flex-direction: column; gap: 11px; width: 100%; max-width: 520px; padding: 14px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border-strong); }
+.ai-settings-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; width: 100%; }
+.ai-settings-grid .field-group { min-width: 0; }
+.ai-settings-panel .text-field { background: var(--bg-soft); }
+.ai-settings-panel .text-area { min-height: 58px; background: var(--bg-soft); font-size: 12px; line-height: 18px; }
+.ai-settings-footer { display: flex; align-items: center; gap: 8px; width: 100%; }
+.ai-test-status { font-size: 11px; color: var(--text-faint); line-height: normal; }
+
 @media (max-width: 1080px) {
   .toc { display: none; }
   .main { padding: 16px 14px 60px; }
@@ -1056,6 +1129,10 @@ a { color: inherit; }
   <symbol id="i-filter" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.6 3.4h10.8L9.4 7.9v4.2l-2.8 1.1V7.9z"/></symbol>
   <symbol id="i-save" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 2.7h8.1L13 4.6v8.7H3z"/><path d="M5.4 2.7v3.4h4.8V2.7"/><path d="M5.4 13.3V9.4h5.2v3.9"/></symbol>
   <symbol id="i-palette" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5a5.5 5.5 0 1 0 0 11c.8 0 1.3-.5 1.3-1.2 0-.4-.2-.8-.2-1.1 0-.7.5-1.2 1.2-1.2h1.5A2.7 2.7 0 0 0 14.5 7 5.6 5.6 0 0 0 8 2.5z"/><path d="M5.2 6.4h.01"/><path d="M7.4 4.9h.01"/><path d="M10.1 5.4h.01"/></symbol>
+  <!-- 入口规划预告图标：实现时补 assets/icons/bell.svg；chevron-down / chevron-up 已存在于 assets/icons -->
+  <symbol id="i-bell" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.2 6.6a3.8 3.8 0 0 1 7.6 0c0 2.1.6 3.1 1.2 3.8H3c.6-.7 1.2-1.7 1.2-3.8z"/><path d="M6.6 12.6a1.5 1.5 0 0 0 2.8 0"/></symbol>
+  <symbol id="i-chevron-down" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m4 6 4 4 4-4"/></symbol>
+  <symbol id="i-chevron-up" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m4 10 4-4 4 4"/></symbol>
 </svg>
 
 <!-- ============ 顶栏（文档外壳） ============ -->
@@ -1087,7 +1164,8 @@ a { color: inherit; }
     <a href="#rows"><b>05</b>列表行 / 工具栏 / 抽屉</a>
     <a href="#chrome"><b>06</b>侧边栏 / 顶栏 / 首页</a>
     <a href="#overlays"><b>07</b>弹窗 / 资料卡 / 笔记</a>
-    <a href="#index"><b>08</b>源文件索引</a>
+    <a href="#entries"><b>08</b>功能入口规划</a>
+    <a href="#index"><b>09</b>源文件索引</a>
     <div class="toc-tip">
       切换右上角 <b>HK-01 / SS-01</b> 可查看同一组件在两套主题下的实际配色。<br><br>
       组件 class 与 CSS 一一对应；颜色全部用 <code>var(--token)</code>，不要写死色值。
@@ -2330,14 +2408,14 @@ a { color: inherit; }
         <div class="spec-head">
           <div>
             <h3>侧边栏 <code>sidebar()</code></h3>
-            <p>宽 226、满高、SIDEBAR 底、右侧 1px BORDER。顶部内边距 10：游戏卡（PANEL 底、BORDER 边、圆角 8、内边距 8、间距 8）内含可点击封面块（高 88 的 120° ACCENT_SOFT→VIOLET_SOFT 渐变或游戏头图、底部 26px ACCENT 切换条 + 白色 12px swap 图标与 11px 白字、整块覆盖 1px BORDER 圆角 8 描边且悬停变 ACCENT）；其下名称 13/600 + 6px 状态点，副标题 11/TEXT_FAINT；两个通栏 42px 圆角 8 鲜艳渐变启动按钮（Mod版 <code>.btn-vivid</code> / 原版 <code>.btn-vivid-alt</code>，均白字 + 常规 400 字重 + 柔和投影）。导航区左右 8、项间距 3。底部方案入口为 58px 渐变卡片 + 40px 渐变图标块，悬停时卡片描边转 ACCENT、图标块描边同步提亮并带柔和投影。</p>
+            <p>宽 226、满高、SIDEBAR 底、右侧 1px BORDER。顶部内边距 10：游戏卡（PANEL 底、BORDER 边、圆角 8、内边距 8、间距 8）内含可点击封面块（高 88 的 120° ACCENT_SOFT→VIOLET_SOFT 渐变或游戏头图、底部 26px ACCENT 切换条 + 白色 12px swap 图标与 11px 白字、整块覆盖 1px BORDER 圆角 8 描边且悬停变 ACCENT）；其下名称 13/600 + 6px 状态点，副标题 11/TEXT_FAINT；两个通栏 42px 圆角 8 鲜艳渐变启动按钮（Mod版 <code>.btn-vivid</code> / 原版 <code>.btn-vivid-alt</code>，均白字 + 常规 400 字重 + 柔和投影）。导航区左右 8、项间距 3。底部入口上下堆叠、间距 8：「游戏实例」入口在「模组预设方案」上方，两者均为 58px 渐变卡片 + 40px 渐变图标块，悬停时卡片描边转 ACCENT、图标块描边同步提亮并带柔和投影。游戏实例入口为本轮新增规划（见 08 节）。</p>
           </div>
           <span class="spec-src">.sidebar / .game-card / .game-switch-card / .game-cover / .game-switch-bar / .nav-item / .profile-entry</span>
         </div>
         <div class="spec-stage">
           <div class="stage-row" style="align-items:flex-start;gap:22px;flex-wrap:nowrap">
             <!-- 侧边栏完整样张 -->
-            <div class="sidebar" style="height:620px;border:1px solid var(--border);border-radius:8px;flex:none">
+            <div class="sidebar" style="height:760px;border:1px solid var(--border);border-radius:8px;flex:none">
               <div class="sidebar-top">
                 <div class="game-card">
                   <div class="game-switch-card">
@@ -2370,10 +2448,6 @@ a { color: inherit; }
               </div>
               <div class="side-nav">
                 <div class="nav-item is-active">
-                  <svg class="ico" aria-hidden="true"><use href="#i-sliders"/></svg>
-                  <span>首页</span>
-                </div>
-                <div class="nav-item">
                   <svg class="ico" aria-hidden="true"><use href="#i-box"/></svg>
                   <span>本地模组</span>
                   <span class="spacer"></span>
@@ -2385,9 +2459,30 @@ a { color: inherit; }
                   <span class="spacer"></span>
                   <span class="badge badge-muted">707</span>
                 </div>
+                <div class="nav-item">
+                  <svg class="ico" aria-hidden="true"><use href="#i-grid"/></svg>
+                  <span>插件中心</span>
+                </div>
+                <div class="nav-item">
+                  <svg class="ico" aria-hidden="true"><use href="#i-play"/></svg>
+                  <span>精彩视频</span>
+                </div>
+                <div class="nav-item">
+                  <svg class="ico" aria-hidden="true"><use href="#i-sliders"/></svg>
+                  <span>设置</span>
+                </div>
               </div>
               <div class="sidebar-spacer"></div>
               <div class="profile-entry-wrap">
+                <div class="instance-entry">
+                  <div class="profile-entry-icon"><svg class="ico s20" aria-hidden="true"><use href="#i-copy"/></svg></div>
+                  <div class="profile-entry-main">
+                    <span class="profile-entry-title">游戏实例</span>
+                    <span class="profile-entry-sub">默认实例 · Modding API</span>
+                  </div>
+                  <span class="dot bg-success"></span>
+                  <svg class="ico s14 c-faint" aria-hidden="true"><use href="#i-chevron"/></svg>
+                </div>
                 <div class="profile-entry">
                   <div class="profile-entry-icon"><svg class="ico s20" aria-hidden="true"><use href="#i-layers"/></svg></div>
                   <div class="profile-entry-main">
@@ -2404,11 +2499,13 @@ a { color: inherit; }
             <div class="stage-col" style="gap:12px;flex:1;min-width:280px">
               <div class="stage-label">导航项状态（选中 / 普通 / 悬停）</div>
               <div class="col" style="width:226px;gap:3px;padding:0 8px;background:var(--sidebar);border-radius:8px;border:1px solid var(--border)">
-                <div class="nav-item is-active"><svg class="ico" aria-hidden="true"><use href="#i-sliders"/></svg><span>首页</span></div>
-                <div class="nav-item is-hover"><svg class="ico" aria-hidden="true"><use href="#i-box"/></svg><span>本地模组</span><span class="spacer"></span><span class="badge badge-muted">42</span></div>
-                <div class="nav-item"><svg class="ico" aria-hidden="true"><use href="#i-cloud"/></svg><span>在线模组</span><span class="spacer"></span><span class="badge badge-muted">707</span></div>
+                <div class="nav-item is-active"><svg class="ico" aria-hidden="true"><use href="#i-box"/></svg><span>本地模组</span><span class="spacer"></span><span class="badge badge-muted">42</span></div>
+                <div class="nav-item is-hover"><svg class="ico" aria-hidden="true"><use href="#i-cloud"/></svg><span>在线模组</span><span class="spacer"></span><span class="badge badge-muted">707</span></div>
+                <div class="nav-item"><svg class="ico" aria-hidden="true"><use href="#i-grid"/></svg><span>插件中心</span></div>
+                <div class="nav-item"><svg class="ico" aria-hidden="true"><use href="#i-play"/></svg><span>精彩视频</span></div>
+                <div class="nav-item"><svg class="ico" aria-hidden="true"><use href="#i-sliders"/></svg><span>设置</span></div>
               </div>
-              <div class="stage-note">选中：ACCENT_SOFT 底 + 1px 选中描边（HK #22324F / SS #5A2730）+ SEMIBOLD TEXT + 图标 ACCENT_HOVER。普通：TEXT_MUTED + 图标 TEXT_FAINT；悬停换 PANEL 底 + TEXT 字，图标保持 TEXT_FAINT。数量徽章：TEXT_MUTED / RAISED。</div>
+              <div class="stage-note">选中：ACCENT_SOFT 底 + 1px 选中描边（HK #22324F / SS #5A2730）+ SEMIBOLD TEXT + 图标 ACCENT_HOVER。普通：TEXT_MUTED + 图标 TEXT_FAINT；悬停换 PANEL 底 + TEXT 字，图标保持 TEXT_FAINT。数量徽章：TEXT_MUTED / RAISED；未读通知红点在顶栏「通知中心」入口（原「关于」位置）。「插件中心 / 精彩视频 / 游戏实例入口」为 08 节规划入口，确认后再进软件。</div>
 
               <div class="stage-label">方案入口状态：已应用（默认）</div>
               <div style="width:226px;padding:10px;background:var(--sidebar);border-radius:8px;border:1px solid var(--border)">
@@ -2446,7 +2543,7 @@ a { color: inherit; }
         <div class="spec-head">
           <div>
             <h3>顶栏 <code>header()</code></h3>
-            <p>高 52、左右 18、间距 10、BG_SOFT 底、下边 1px BORDER。左区：17px ACCENT 页面图标 + 15px / 600 标题 + 1×15px 竖线 + 11px TEXT_FAINT 副标题（本地 / 在线页不显示副标题）。右区固定不收缩：四个无按钮样式操作 <code>.app-header-link</code>（使用教程 book / 检查更新 refresh / 关于 shield / 赞赏支持 coin；去掉底色和描边、背景透明，但保留图标，且尺寸与间距与原按钮完全一致：高 32、左右 14、图文间距 8、图标 16、字号 13、TEXT_MUTED，悬停文字与图标转 TEXT）+ 1×15px 竖线 + 账号胶囊（高 28、左右 10、圆角全、PANEL 底；已登录 BORDER 边 + SUCCESS user 图标 + 11px TEXT 账号名 + “▾”；未登录 BORDER_STRONG 边 + TEXT_FAINT 图标 + TEXT_MUTED「登录夸克」；悬停 PANEL_HOVER）。</p>
+            <p>高 52、左右 18、间距 10、BG_SOFT 底、下边 1px BORDER。左区：17px ACCENT 页面图标 + 15px / 600 标题 + 1×15px 竖线 + 11px TEXT_FAINT 副标题（本地 / 在线页不显示副标题）。右区固定不收缩：四个无按钮样式操作 <code>.app-header-link</code>（使用教程 book / 检查更新 refresh / 通知中心 bell / 赞赏支持 coin；原「关于」入口移除，改为通知中心，有新通知时按钮右上角出现 7px DANGER 红点，查看后消失；去掉底色和描边、背景透明，但保留图标，且尺寸与间距与原按钮完全一致：高 32、左右 14、图文间距 8、图标 16、字号 13、TEXT_MUTED，悬停文字与图标转 TEXT）+ 1×15px 竖线 + 账号胶囊（高 28、左右 10、圆角全、PANEL 底；已登录 BORDER 边 + SUCCESS user 图标 + 11px TEXT 账号名 + “▾”；未登录 BORDER_STRONG 边 + TEXT_FAINT 图标 + TEXT_MUTED「登录夸克」；悬停 PANEL_HOVER）。</p>
           </div>
           <span class="spec-src">.app-header / .app-header-link / .account-pill</span>
         </div>
@@ -2459,7 +2556,7 @@ a { color: inherit; }
             <div class="app-header-right">
               <button type="button" class="app-header-link"><svg class="ico" aria-hidden="true"><use href="#i-book"/></svg>使用教程</button>
               <button type="button" class="app-header-link"><svg class="ico" aria-hidden="true"><use href="#i-refresh"/></svg>检查更新</button>
-              <button type="button" class="app-header-link"><svg class="ico" aria-hidden="true"><use href="#i-shield"/></svg>关于</button>
+              <button type="button" class="app-header-link has-red-dot"><svg class="ico" aria-hidden="true"><use href="#i-bell"/></svg>通知中心<span class="notice-red-dot"></span></button>
               <button type="button" class="app-header-link"><svg class="ico" aria-hidden="true"><use href="#i-coin"/></svg>赞赏支持</button>
               <div class="v-divider"></div>
               <div class="account-pill is-logged">
@@ -2855,11 +2952,325 @@ a { color: inherit; }
     </section>
 
     <!-- ============================================================
-         08 源文件索引
+         08 功能入口规划（待确认）
+         ============================================================ -->
+    <section class="lib-section" id="entries">
+      <div class="lib-sec-head">
+        <span class="lib-sec-no">08</span>
+        <h2>功能入口规划（待确认）</h2>
+        <span class="lib-sec-desc">docs/roadmap-backlog.md · 先定入口位置与样式，暂不实现功能；确认后再改 src/</span>
+      </div>
+
+      <div class="spec">
+        <div class="spec-head">
+          <div>
+            <h3>侧边栏入口布局（本轮先做）</h3>
+            <p>主导航在「在线模组」之后依次加入 <code>插件中心</code>（grid）、<code>精彩视频</code>（play），最后保留「设置」。通知中心不放侧边栏，改为顶栏入口（替换「关于」）。底部入口上下堆叠、间距 8：<b>游戏实例入口放在「模组预设方案」上方</b>，两者均为 58px 渐变卡片 + 40px 渐变图标块。本轮先只做入口，插件中心页与各功能后续实现；完整侧边栏样张见 06 节。</p>
+          </div>
+          <span class="spec-src">.nav-item · .instance-entry · .profile-entry · 插件中心</span>
+        </div>
+        <div class="spec-stage">
+          <div class="stage-row" style="align-items:flex-start;gap:22px">
+            <div class="col" style="width:226px;background:var(--sidebar);border-radius:8px;border:1px solid var(--border);flex:none">
+
+              <div class="side-nav" style="padding-top:8px">
+                <div class="nav-item">
+                  <svg class="ico" aria-hidden="true"><use href="#i-box"/></svg>
+                  <span>本地模组</span>
+                  <span class="spacer"></span>
+                  <span class="badge badge-muted">42</span>
+                </div>
+                <div class="nav-item">
+                  <svg class="ico" aria-hidden="true"><use href="#i-cloud"/></svg>
+                  <span>在线模组</span>
+                  <span class="spacer"></span>
+                  <span class="badge badge-muted">707</span>
+                </div>
+                <div class="nav-item is-hover">
+                  <svg class="ico" aria-hidden="true"><use href="#i-grid"/></svg>
+                  <span>插件中心</span>
+                </div>
+                <div class="nav-item">
+                  <svg class="ico" aria-hidden="true"><use href="#i-play"/></svg>
+                  <span>精彩视频</span>
+                </div>
+                <div class="nav-item">
+                  <svg class="ico" aria-hidden="true"><use href="#i-sliders"/></svg>
+                  <span>设置</span>
+                </div>
+              </div>
+              <div class="sidebar-spacer" style="min-height:18px"></div>
+              <div class="profile-entry-wrap">
+                <div class="instance-entry">
+                  <div class="profile-entry-icon"><svg class="ico s20" aria-hidden="true"><use href="#i-copy"/></svg></div>
+                  <div class="profile-entry-main">
+                    <span class="profile-entry-title">游戏实例</span>
+                    <span class="profile-entry-sub">默认实例 · Modding API</span>
+                  </div>
+                  <span class="dot bg-success"></span>
+                  <svg class="ico s14 c-faint" aria-hidden="true"><use href="#i-chevron"/></svg>
+                </div>
+                <div class="profile-entry">
+                  <div class="profile-entry-icon"><svg class="ico s20" aria-hidden="true"><use href="#i-layers"/></svg></div>
+                  <div class="profile-entry-main">
+                    <span class="profile-entry-title">模组预设方案</span>
+                    <span class="profile-entry-sub">默认方案</span>
+                  </div>
+                  <span class="dot bg-success"></span>
+                  <svg class="ico s14 c-faint" aria-hidden="true"><use href="#i-chevron"/></svg>
+                </div>
+              </div>
+            </div>
+            <div class="stage-col" style="gap:10px;flex:1;min-width:280px">
+              <div class="stage-label">游戏实例入口状态（悬停 .is-hover / 打开 .is-open）</div>
+              <div class="col" style="width:226px;gap:8px;padding:10px;background:var(--sidebar);border-radius:8px;border:1px solid var(--border)">
+                <div class="instance-entry is-hover">
+                  <div class="profile-entry-icon"><svg class="ico s20" aria-hidden="true"><use href="#i-copy"/></svg></div>
+                  <div class="profile-entry-main">
+                    <span class="profile-entry-title">游戏实例</span>
+                    <span class="profile-entry-sub">默认实例 · Modding API</span>
+                  </div>
+                  <span class="dot bg-success"></span>
+                  <svg class="ico s14 c-faint" aria-hidden="true"><use href="#i-chevron"/></svg>
+                </div>
+                <div class="instance-entry is-open">
+                  <div class="profile-entry-icon"><svg class="ico s20" aria-hidden="true"><use href="#i-copy"/></svg></div>
+                  <div class="profile-entry-main">
+                    <span class="profile-entry-title">游戏实例</span>
+                    <span class="profile-entry-sub">1.5.78 纯净版 · Modding API</span>
+                  </div>
+                  <span class="dot bg-success"></span>
+                  <svg class="ico s14 c-faint" aria-hidden="true"><use href="#i-chevron"/></svg>
+                </div>
+              </div>
+              <div class="stage-note">
+                <b>多实例入口（重新设计）：</b>放在侧边栏底部、模组预设方案正上方，尺寸与方案入口一致（高 58 / 左右 12 / 间距 10 / 圆角 10）。图标块 40×40、圆角 10、ACCENT_SOFT→VIOLET_SOFT 渐变底 + BORDER_STRONG 边 + 20px ACCENT_HOVER <code>copy</code> 图标；标题「游戏实例」14/600，副标题显示当前实例名 + 框架 11.5/TEXT_FAINT；右侧 SUCCESS 圆点 + 14px chevron。悬停：PANEL_HOVER 实底 + ACCENT 描边 + ACCENT_SOFT 外圈 + 柔和投影，图标块描边转 ACCENT、chevron 转 ACCENT_HOVER；打开：ACCENT_SOFT 底 + BORDER_STRONG 边。点击后打开实例管理弹窗 / 切换弹层。<br>
+                <b>插件中心 / 精彩视频：</b>均复用现有 <code>.nav-item</code>（高 36 / 左右 10 / 圆角 6 / 字号 13 / 图标 16），普通 / 悬停 / 选中沿用现有令牌。通知中心在顶栏（见下方），不再放侧边栏。
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="spec">
+        <div class="spec-head">
+          <div>
+            <h3>其余入口与 AI 设置（待确认，未进软件）</h3>
+            <p>依据 <code>docs/roadmap-backlog.md</code>：公告列表作为顶栏全局<b>通知中心</b>（替换并移除「关于」）；AI 助手保持在「在线模组」工具栏并补全<b>配置项</b>；「高手骚操作投稿」改为<b>精彩视频</b>，投稿按钮放进功能内部。</p>
+          </div>
+          <span class="spec-src">待确认后接入 src/ · 当前仅组件库预览</span>
+        </div>
+        <div class="spec-stage">
+          <div class="entry-grid">
+
+            <div class="entry-box is-wide">
+              <div class="entry-box-title"><svg class="ico s14" aria-hidden="true"><use href="#i-bell"/></svg>通知中心 · 顶栏入口（替换「关于」）+ 弹窗样式</div>
+              <div class="app-header" style="height:48px;border-radius:8px;border:1px solid var(--border);padding:0 12px">
+                <div class="app-header-left">
+                  <svg class="ico s14 h-title" aria-hidden="true"><use href="#i-cloud"/></svg>
+                  <span class="app-header-title" style="font-size:13px">在线模组</span>
+                </div>
+                <div class="app-header-right">
+                  <button type="button" class="app-header-link"><svg class="ico" aria-hidden="true"><use href="#i-book"/></svg>使用教程</button>
+                  <button type="button" class="app-header-link"><svg class="ico" aria-hidden="true"><use href="#i-refresh"/></svg>检查更新</button>
+                  <button type="button" class="app-header-link has-red-dot"><svg class="ico" aria-hidden="true"><use href="#i-bell"/></svg>通知中心<span class="notice-red-dot"></span></button>
+                  <button type="button" class="app-header-link"><svg class="ico" aria-hidden="true"><use href="#i-coin"/></svg>赞赏支持</button>
+                  <div class="v-divider"></div>
+                  <div class="account-pill is-logged">
+                    <svg class="ico s13" aria-hidden="true"><use href="#i-user"/></svg>
+                    <span>example_user  ▾</span>
+                  </div>
+                </div>
+              </div>
+              <div class="stage-row" style="gap:8px">
+                <span class="stage-label">入口状态：</span>
+                <span class="stage-label" style="color:var(--text-muted)">有未读（红点）</span>
+                <button type="button" class="app-header-link has-red-dot"><svg class="ico" aria-hidden="true"><use href="#i-bell"/></svg>通知中心<span class="notice-red-dot"></span></button>
+                <span class="stage-label" style="color:var(--text-muted)">查看后（红点消失）</span>
+                <button type="button" class="app-header-link"><svg class="ico" aria-hidden="true"><use href="#i-bell"/></svg>通知中心</button>
+              </div>
+              <div class="stage-row" style="align-items:flex-start;gap:14px;flex-wrap:wrap">
+                <div class="notice-popover">
+                  <div class="notice-popover-head">
+                    <svg class="ico s14" aria-hidden="true"><use href="#i-bell"/></svg>
+                    <span class="notice-popover-title">通知中心</span>
+                    <span class="notice-popover-meta">2 条未读 · 点击标题展开</span>
+                  </div>
+                  <div class="notice-popover-body">
+                    <div class="notice-row is-unread">
+                      <div class="notice-row-head">
+                        <span class="notice-unread-dot"></span>
+                        <span class="notice-row-title">v2.2.2 更新说明</span>
+                        <span class="notice-row-date">今天</span>
+                        <svg class="ico s12 c-faint" aria-hidden="true"><use href="#i-chevron-up"/></svg>
+                      </div>
+                      <div class="notice-row-body">本地模组详情支持完整 README 与一键翻译。</div>
+                    </div>
+                    <div class="notice-row is-unread">
+                      <div class="notice-row-head">
+                        <span class="notice-unread-dot"></span>
+                        <span class="notice-row-title">投稿功能开放说明</span>
+                        <span class="notice-row-date">12-17</span>
+                        <svg class="ico s12 c-faint" aria-hidden="true"><use href="#i-chevron-down"/></svg>
+                      </div>
+                    </div>
+                    <div class="notice-row">
+                      <div class="notice-row-head">
+                        <span class="notice-row-title">欢迎使用 KnightModder</span>
+                        <span class="notice-row-date">12-01</span>
+                        <svg class="ico s12 c-faint" aria-hidden="true"><use href="#i-chevron-down"/></svg>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <div class="stage-col" style="flex:1;min-width:300px;gap:8px">
+                  <div class="stage-note">
+                    <b>顶栏入口：</b>移除「关于」（shield）按钮，原位置替换为「通知中心」（bell 图标 + 文字，复用 <code>.app-header-link</code> 的无底无描边样式与尺寸）。有新通知时按钮右上角显示 7px DANGER 红点（<code>.notice-red-dot</code>，1.5px BG_SOFT 描边与背景分离）；查看通知后红点消失。<br>
+                    <b>弹窗：</b>点击「通知中心」在按钮下方右对齐弹出 380px <code>.notice-popover</code>（RAISED 底、BORDER_STRONG 边、圆角 10、投影 0 12px 30px）。头部：bell 图标 + 「通知中心」标题 + 未读计数 / 展开提示；列表区内按条显示公告：未读 = ACCENT 描边 + ACCENT_SOFT 淡底 + 6px 红点；已读 = PANEL 底 + BORDER 边、无红点；标题 13/500 + 日期 11/TEXT_FAINT + 12px chevron，点标题展开 / 收起 Markdown 正文（12px / 1.65 / TEXT_MUTED）。列表最高约 360，超出滚动。<br>
+                    <b>已读规则：</b>打开弹窗查看后，未读公告标记为已读；全部已读时顶栏红点消失，之后打开弹窗条目均为普通样式。
+                  </div>
+                </div>
+              </div>
+              <div class="entry-box-note">实现时需新增 <code>assets/icons/bell.svg</code>；「关于」组件从顶栏删除，不再使用。</div>
+            </div>
+
+            <div class="entry-box">
+              <div class="entry-box-title"><svg class="ico s14" aria-hidden="true"><use href="#i-play"/></svg>精彩视频 · 侧边栏入口 + 页内投稿按钮</div>
+              <div class="video-page">
+                <div class="video-page-head">
+                  <svg class="ico s14" style="color:var(--accent)" aria-hidden="true"><use href="#i-play"/></svg>
+                  <span style="font-size:13px;font-weight:600;color:var(--text);line-height:normal">精彩视频</span>
+                  <span class="grow"></span>
+                  <button type="button" class="btn btn-primary" style="height:28px;padding:0 10px;gap:5px"><svg class="ico s12" aria-hidden="true"><use href="#i-edit"/></svg>投稿</button>
+                </div>
+                <div class="video-grid">
+                  <div class="video-card">
+                    <div class="video-cover"><svg class="ico" aria-hidden="true"><use href="#i-play"/></svg></div>
+                    <div class="video-info">
+                      <span class="video-title">丝之歌 速通路线讲解</span>
+                      <span class="video-sub">高手骚操作 · 03:42</span>
+                    </div>
+                  </div>
+                  <div class="video-card">
+                    <div class="video-cover"><svg class="ico" aria-hidden="true"><use href="#i-play"/></svg></div>
+                    <div class="video-info">
+                      <span class="video-title">空洞骑士 四门速通技巧</span>
+                      <span class="video-sub">高手骚操作 · 05:18</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="entry-box-note">入口：侧边栏主导航「精彩视频」（play 图标），不再使用「高手骚操作投稿」名称，也不在顶栏放按钮。「投稿」按钮是该功能页面右上角的内部操作（<code>.btn.btn-primary</code> + edit 图标），点击打开投稿弹窗 / 表单；视频卡片显示封面、标题、分类与时长，用户投稿审核通过后才展示。</div>
+            </div>
+
+            <div class="entry-box is-wide">
+              <div class="entry-box-title"><svg class="ico s14" aria-hidden="true"><use href="#i-sparkle"/></svg>AI 助手 · 位置不变（在线模组工具栏）+ 配置项设计</div>
+              <div class="stage-row" style="align-items:flex-start;gap:14px;flex-wrap:wrap">
+                <div class="stage-col" style="gap:8px;flex:0 1 360px;min-width:280px">
+                  <div class="stage-label">① 入口：在线模组工具栏点「AI 找 Mod」</div>
+                  <div class="online-toolbar" style="padding:10px;border-radius:8px;border:1px solid var(--border)">
+                    <div class="entry-btn-row">
+                      <div class="text-field">
+                        <svg class="ico s14 c-faint" style="margin-right:6px" aria-hidden="true"><use href="#i-search"/></svg>
+                        <span class="ph">搜索 Mod 名称 / 标签</span>
+                      </div>
+                      <button type="button" class="btn btn-primary"><svg class="ico s14" aria-hidden="true"><use href="#i-sparkle"/></svg>AI 找 Mod</button>
+                    </div>
+                  </div>
+                  <div class="stage-label" style="margin-top:4px">② 点击后从右侧打开这个抽屉；标题栏右上角齿轮打开设置</div>
+                  <div class="ai-drawer">
+                    <div class="ai-drawer-head">
+                      <svg class="ico c-head" aria-hidden="true"><use href="#i-sparkle"/></svg>
+                      <span class="ai-drawer-title">AI 找 Mod</span>
+                      <button type="button" class="icon-btn" style="width:28px;height:28px" aria-label="AI 设置" title="AI 设置"><svg class="ico s14" aria-hidden="true"><use href="#i-sliders"/></svg></button>
+                      <button type="button" class="icon-btn" style="width:28px;height:28px" aria-label="关闭" title="关闭"><svg class="ico s14" aria-hidden="true"><use href="#i-close"/></svg></button>
+                    </div>
+                    <div class="ai-drawer-body">
+                      <div class="ai-msg is-user">想找适合新手的丝之歌 Mod，不要太肝</div>
+                      <div class="ai-msg is-bot">推荐 5 个：……（AI 根据在线目录给出的 Mod 列表与理由）</div>
+                    </div>
+                    <div class="ai-drawer-foot">
+                      <div class="ai-drawer-input">描述你想找的 Mod...</div>
+                      <button type="button" class="ai-send-btn" aria-label="发送"><svg class="ico s14" aria-hidden="true"><use href="#i-chevron"/></svg></button>
+                    </div>
+                  </div>
+                  <div class="stage-note">流程：在线模组工具栏搜索框右侧点「AI 找 Mod」→ 从右侧打开 360px 抽屉（<code>.ai-drawer</code>，标题栏在抽屉最上方）→ 标题栏右上角齿轮按钮（关闭按钮左边，<code>.icon-btn</code> + sliders 图标）打开右侧 AI 设置面板；关闭按钮在最右。</div>
+                </div>
+                <div class="ai-settings-panel" style="flex:1;min-width:300px">
+                  <div class="modal-head">
+                    <svg class="ico c-head" aria-hidden="true"><use href="#i-sliders"/></svg>
+                    <span class="title-text">AI 设置</span>
+                    <span class="grow"></span>
+                    <button type="button" class="icon-btn" style="width:28px;height:28px" aria-label="关闭"><svg class="ico s14" aria-hidden="true"><use href="#i-close"/></svg></button>
+                  </div>
+                  <div class="field-group">
+                    <span class="field-label">推荐模式</span>
+                    <div class="stage-row" style="gap:6px">
+                      <span class="chip is-active">本地关键词推荐（免 Key）</span>
+                      <span class="chip">自定义 API</span>
+                    </div>
+                    <span class="field-hint">免 Key 模式用本地关键词匹配 Mod 名称 / 标签 / 说明；选择自定义 API 后展开下方接口配置。</span>
+                  </div>
+                  <div class="stage-row" style="gap:6px">
+                    <span class="field-label" style="flex:none">服务商预设</span>
+                    <span class="chip is-active">OpenAI</span>
+                    <span class="chip">DeepSeek</span>
+                    <span class="chip">自定义</span>
+                  </div>
+                  <div class="ai-settings-grid">
+                    <div class="field-group">
+                      <span class="field-label">API 地址（Base URL）</span>
+                      <div class="text-field"><span class="ph">https://api.openai.com/v1</span></div>
+                    </div>
+                    <div class="field-group">
+                      <span class="field-label">模型名称（Model）</span>
+                      <div class="text-field"><span class="ph">gpt-4o-mini / deepseek-chat</span></div>
+                    </div>
+                    <div class="field-group">
+                      <span class="field-label">API Key</span>
+                      <div class="text-field">
+                        <svg class="ico s14 c-faint" style="margin-right:6px" aria-hidden="true"><use href="#i-key"/></svg>
+                        <span class="ph">sk-••••••••••••••••••••</span>
+                      </div>
+                      <span class="field-hint">仅保存在本机，不上传云端。</span>
+                    </div>
+                    <div class="field-group">
+                      <span class="field-label">每次推荐数量</span>
+                      <div class="stage-row" style="gap:6px;padding-top:1px">
+                        <span class="chip">3</span>
+                        <span class="chip is-active">5</span>
+                        <span class="chip">10</span>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="field-group">
+                    <span class="field-label">系统提示词（可选）</span>
+                    <div class="text-area">
+                      <span class="ph">例如：优先推荐适合新手、与当前版本兼容的 Mod，并简要说明理由。</span>
+                    </div>
+                  </div>
+                  <div class="ai-settings-footer">
+                    <button type="button" class="btn btn-ghost" style="height:28px;padding:0 10px;gap:5px"><svg class="ico s12" aria-hidden="true"><use href="#i-refresh"/></svg>测试连接</button>
+                    <span class="ai-test-status">尚未测试 · 保存前可先验证 API 可用性</span>
+                    <span class="grow"></span>
+                    <button type="button" class="btn btn-primary" style="height:28px;padding:0 10px;gap:5px"><svg class="ico s12" aria-hidden="true"><use href="#i-save"/></svg>保存设置</button>
+                  </div>
+                </div>
+              </div>
+              <div class="entry-box-note">配置项：推荐模式（本地关键词推荐 / 自定义 API）、服务商预设（OpenAI / DeepSeek / 自定义）、API 地址、API Key、模型名称、每次推荐数量（3 / 5 / 10）、系统提示词；底部提供「测试连接」与「保存设置」。API Key 只保存在本机，界面掩码显示；本地推荐模式不需要 Key。</div>
+            </div>
+
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================
+         09 源文件索引
          ============================================================ -->
     <section class="lib-section" id="index">
       <div class="lib-sec-head">
-        <span class="lib-sec-no">08</span>
+        <span class="lib-sec-no">09</span>
         <h2>源文件索引 · 复用方式</h2>
         <span class="lib-sec-desc">改界面前先查此表：组件 → CSS 类 → 真实 gpui 来源</span>
       </div>
@@ -2892,6 +3303,7 @@ a { color: inherit; }
               <tr><td>底栏</td><td><code>.bottom-bar</code> · <code>.count</code> · <code>.hint</code></td><td class="src">src/pages/local_common.rs · bottom_bar</td></tr>
               <tr><td>详情抽屉</td><td><code>.detail-drawer</code> · <code>.detail-head</code> · <code>.detail-title</code> · <code>.detail-close</code> · <code>.detail-body</code> · <code>.detail-actions</code></td><td class="src">src/pages/detail.rs · detail_drawer · local.rs / online.rs / silksong.rs</td></tr>
               <tr><td>侧边栏 / 游戏卡 / 方案入口</td><td><code>.sidebar</code> · <code>.game-card</code> · <code>.game-cover</code> · <code>.game-switch-bar</code> · <code>.nav-item(.is-active)</code> · <code>.profile-entry(.is-open)</code></td><td class="src">src/app.rs · sidebar / profile_entry · src/widgets.rs · nav_item · cover</td></tr>
+              <tr><td>功能入口规划（待确认）</td><td><code>.nav-item</code>（插件中心 / 精彩视频）· <code>.instance-entry</code> · <code>.notice-red-dot</code> · <code>.notice-popover</code> · <code>.notice-row</code> · <code>.video-card</code> · <code>.ai-drawer</code> · <code>.ai-settings-panel</code> · <code>.chip</code> / <code>.field-group</code> / <code>.text-field</code></td><td class="src">docs/roadmap-backlog.md · 待确认后接入 src/（当前仅组件库预览）</td></tr>
               <tr><td>顶栏 / 账号胶囊</td><td><code>.app-header</code> · <code>.app-header-link</code>（顶栏无按钮样式操作，保留图标与按钮同尺寸间距）· <code>.account-pill(.is-logged)</code></td><td class="src">src/app.rs · header</td></tr>
               <tr><td>日志坞</td><td><code>.log-dock(.is-open / .is-closed)</code> · <code>.log-bar</code> · <code>.btn-log</code> · <code>.log-view</code> · <code>.log-line / .log-time / .log-tag / .log-msg</code></td><td class="src">src/app.rs · log_dock · src/log_view.rs</td></tr>
               <tr><td>首页 HERO / 路径设置</td><td><code>.home-wrap</code> · <code>.hero-card</code>（左色条用 <code>border-left</code>）· <code>.hero-icon</code> · <code>.home-card</code> · <code>.path-setting-row</code> · <code>.section-head</code></td><td class="src">src/pages/home.rs · silk_home_view · src/widgets.rs · card / section_head / path_setting_row</td></tr>

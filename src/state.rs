@@ -122,11 +122,13 @@ pub enum Page {
     Home,
     Local,
     Online,
+    Plugins,
+    Videos,
 }
 
 impl Page {
-    pub fn all() -> [Page; 3] {
-        [Page::Local, Page::Online, Page::Home]
+    pub fn all() -> [Page; 5] {
+        [Page::Local, Page::Online, Page::Plugins, Page::Videos, Page::Home]
     }
 
     pub fn title(self) -> &'static str {
@@ -134,6 +136,8 @@ impl Page {
             Page::Home => "设置",
             Page::Local => "本地模组",
             Page::Online => "在线模组",
+            Page::Plugins => "插件中心",
+            Page::Videos => "精彩视频",
         }
     }
 
@@ -142,6 +146,8 @@ impl Page {
             Page::Home => "游戏路径与 Modding API",
             Page::Local => "管理已安装到 Managed 目录的 Mod",
             Page::Online => "从社区目录挑选 Mod",
+            Page::Plugins => "更多插件与工具即将上线",
+            Page::Videos => "高手操作与视频教程即将上线",
         }
     }
 }
@@ -770,6 +776,13 @@ pub struct AppState {
     pub dialog_seq: u64,
     pub dialog: Option<Dialog>,
     pub doc: Option<DocState>,
+    /// 通知中心：公告列表、本地已读 id 集合、弹窗开关、已展开条目的 id。
+    pub notices: Vec<crate::backend::notices::Notice>,
+    pub notices_read: HashSet<String>,
+    pub notice_open: bool,
+    pub notice_expanded: HashSet<String>,
+    /// 在线模组页「AI 找 Mod」右侧抽屉是否打开。
+    pub ai_drawer_open: bool,
     /// 空洞骑士本地详情页打开的多行笔记编辑器；丝之歌页面不设置这个字段。
     pub note_editor: Option<NoteEditorState>,
     /// 夸克账号昵称（验证通过后才有）
@@ -844,6 +857,35 @@ impl AppState {
             return Err(e);
         }
         Ok(now_favorite)
+    }
+
+    /// 通知中心是否有未读公告（决定顶栏铃铛红点）。
+    pub fn has_unread_notice(&self) -> bool {
+        self.notices
+            .iter()
+            .any(|notice| !self.notices_read.contains(&notice.id))
+    }
+
+    pub fn unread_notice_count(&self) -> usize {
+        self.notices
+            .iter()
+            .filter(|notice| !self.notices_read.contains(&notice.id))
+            .count()
+    }
+
+    /// 把当前公告全部标记为已读并写回 config.json；没有新增已读时不写盘。
+    pub fn mark_notices_read(&mut self) {
+        let mut changed = false;
+        for notice in &self.notices {
+            if self.notices_read.insert(notice.id.clone()) {
+                changed = true;
+            }
+        }
+        if changed {
+            let mut ids: Vec<String> = self.notices_read.iter().cloned().collect();
+            ids.sort();
+            let _ = config::set_notice_read_ids(&ids);
+        }
     }
 
     pub fn load() -> Self {
@@ -963,6 +1005,11 @@ impl AppState {
             dialog_seq: 0,
             dialog: None,
             doc: None,
+            notices: crate::backend::notices::load_cached(),
+            notices_read: config::notice_read_ids().into_iter().collect(),
+            notice_open: false,
+            notice_expanded: HashSet::new(),
+            ai_drawer_open: false,
             note_editor: None,
             quark_account: None,
             login_open: false,
@@ -990,6 +1037,8 @@ impl AppState {
                 "local" => Page::Local,
                 "online" => Page::Online,
                 "silk" => Page::Online,
+                "plugins" => Page::Plugins,
+                "videos" => Page::Videos,
                 _ => Page::Home,
             };
         }

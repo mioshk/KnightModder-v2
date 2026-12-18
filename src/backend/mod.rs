@@ -12,6 +12,7 @@ pub mod fsutil;
 pub mod launch;
 pub mod mods;
 pub mod net;
+pub mod notices;
 pub mod thunderstore;
 pub mod online_install;
 pub mod paths;

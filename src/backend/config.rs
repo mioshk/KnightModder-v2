@@ -139,6 +139,27 @@ pub fn set_hollow_detail_auto_translate(enabled: bool) -> Result<(), String> {
     put("hollow_detail_auto_translate", Value::Bool(enabled))
 }
 
+/// 通知中心已读公告 id 集合（存在本地 config.json，重启后保留）。
+pub fn notice_read_ids() -> Vec<String> {
+    get("notice_read_ids")
+        .and_then(|v| {
+            v.as_array().map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+        })
+        .unwrap_or_default()
+}
+
+pub fn set_notice_read_ids(ids: &[String]) -> Result<(), String> {
+    put(
+        "notice_read_ids",
+        Value::Array(ids.iter().map(|id| Value::String(id.clone())).collect()),
+    )
+}
+
 pub fn quark_cookie() -> String {
     get("quark_cookie")
         .and_then(|v| v.as_str().map(|s| s.to_string()))

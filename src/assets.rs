@@ -18,7 +18,7 @@ macro_rules! icon_set {
 }
 
 const ICONS: &[(&str, &[u8])] = icon_set![
-    "alert", "book", "box", "check", "chevron", "chevron-down", "chevron-up", "clock",
+    "alert", "bell", "book", "box", "check", "chevron", "chevron-down", "chevron-up", "clock",
     "cloud", "code", "close", "coin", "copy", "download", "external", "file", "folder", "grid",
     "home", "image", "install", "key",
     "link", "pause", "pin", "play", "power", "refresh", "save", "shield", "sliders", "sparkle",
@@ -139,6 +139,11 @@ mod tests {
             .unwrap()
             .expect("切换图标缺失");
         assert!(swap.starts_with(b"<svg"));
+        let bell = assets
+            .load("icons/bell.svg")
+            .unwrap()
+            .expect("通知中心铃铛图标缺失");
+        assert!(bell.starts_with(b"<svg"));
         for dead in ["bolt", "github", "search", "upload"] {
             assert!(
                 assets.load(&format!("icons/{dead}.svg")).unwrap().is_none(),
