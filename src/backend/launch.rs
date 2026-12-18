@@ -196,6 +196,26 @@ pub fn open_path(path: &Path) -> Result<(), String> {
     if !path.exists() {
         return Err(format!("路径不存在：{}", path.display()));
     }
+    if path.is_dir() {
+        return open_directory(path);
+    }
+    shell_open(&path.to_string_lossy())
+}
+
+/// 用资源管理器打开目录。直接启动 explorer.exe 并立刻返回，不等待进程退出；
+/// 不走 ShellExecuteW：它在没有消息泵的后台线程里可能一直阻塞，而 UI 线程又在
+/// join 等它，表现为点击「打开 Mod 文件夹」后整个程序卡死。
+#[cfg(target_os = "windows")]
+fn open_directory(path: &Path) -> Result<(), String> {
+    std::process::Command::new("explorer.exe")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("无法打开文件夹：{e}"))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn open_directory(path: &Path) -> Result<(), String> {
     shell_open(&path.to_string_lossy())
 }
 

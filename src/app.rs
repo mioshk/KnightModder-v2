@@ -33,7 +33,7 @@ use crate::text_field::TextField;
 use crate::theme::*;
 use crate::widgets::*;
 
-pub const APP_VERSION: &str = "2.2.4";
+pub const APP_VERSION: &str = "2.2.5";
 
 /// 暂时隐藏所有夸克登录入口；以后需要恢复时改成 `true` 即可，登录实现保持原样。
 const QUARK_LOGIN_UI_ENABLED: bool = false;
@@ -9633,8 +9633,8 @@ mod tests {
     }
 
     #[test]
-    fn app_version_is_2_2_4() {
-        assert_eq!(APP_VERSION, "2.2.4");
+    fn app_version_is_2_2_5() {
+        assert_eq!(APP_VERSION, "2.2.5");
     }
 
     #[test]
@@ -10788,15 +10788,15 @@ mod tests {
 
         let current = APP_VERSION;
         let fake = UpdateInfo {
-            version: "2.2.5".into(),
+            version: "2.2.6".into(),
             changelog: "修好了下载，界面也更好用了。".into(),
             link: "https://example.com/KnightModder.exe".into(),
             release_page: String::new(),
         };
         let (body, url) = AppRoot::startup_update_payload(&fake, current)
             .expect("发现新版本时应生成弹窗内容");
+        assert!(body.contains("v2.2.6"));
         assert!(body.contains("v2.2.5"));
-        assert!(body.contains("v2.2.4"));
         assert!(body.contains("修好了下载"));
         assert!(url.as_ref().unwrap().contains("example.com"));
 
@@ -10805,7 +10805,7 @@ mod tests {
         state.show_update_available(body, url);
         let dialog = state.dialog.as_ref().expect("新版本应自动弹出更新窗口");
         assert_eq!(dialog.title, "发现新版本");
-        assert!(dialog.body.contains("v2.2.4"));
+        assert!(dialog.body.contains("v2.2.5"));
         assert!(matches!(
             dialog.action,
             crate::state::DialogAction::ShowQr(_)
