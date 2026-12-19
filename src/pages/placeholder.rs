@@ -16,13 +16,6 @@ impl AppRoot {
             .gap(px(10.))
             .p(px(18.))
             .child(
-                row()
-                    .gap(px(8.))
-                    .child(icon("grid", 16., ACCENT))
-                    .child(title("插件中心"))
-                    .child(badge("建设中", WARNING, WARNING_SOFT)),
-            )
-            .child(
                 card()
                     .flex_1()
                     .min_h(px(0.))

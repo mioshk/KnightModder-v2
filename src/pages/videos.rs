@@ -253,7 +253,12 @@ impl AppRoot {
             cx,
         );
 
-        let mut chip_row = row().gap(px(6.)).flex_wrap().items_center();
+        let mut chip_row = row()
+            .flex_1()
+            .min_w(px(0.))
+            .gap(px(6.))
+            .flex_wrap()
+            .items_center();
         chip_row = chip_row.child(
             chip("全部", active_category.is_empty())
                 .id("video-cat-all")
@@ -387,46 +392,50 @@ impl AppRoot {
             .gap(px(10.))
             .p(px(18.))
             .child(
-                row()
-                    .w_full()
-                    .gap(px(8.))
-                    .items_center()
-                    .flex_shrink_0()
-                    .child(icon("play", 16., ACCENT))
-                    .child(title("精彩视频"))
-                    .child(
-                        div()
-                            .text_size(px(FS_SM))
-                            .text_color(rgb(TEXT_FAINT))
-                            .child(status),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        icon_button("refresh", TEXT_MUTED)
-                            .id("btn-video-refresh")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if !this.state.video_loading {
-                                    this.refresh_videos(cx);
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    .child(
-                        btn_icon("投稿", "edit", Btn::Primary)
-                            .id("btn-video-submit")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_video_submit(cx);
-                            })),
-                    ),
-            )
-            .child(
                 card()
                     .w_full()
                     .flex_shrink_0()
                     .gap(px(8.))
                     .p(px(10.))
-                    .child(div().w_full().child(search))
-                    .child(chip_row),
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(px(8.))
+                            .items_center()
+                            .child(div().flex_1().min_w(px(0.)).child(search))
+                            .child(
+                                btn_icon("投稿", "edit", Btn::Primary)
+                                    .id("btn-video-submit")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_video_submit(cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(px(8.))
+                            .items_center()
+                            .child(chip_row)
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(FS_SM))
+                                    .text_color(rgb(TEXT_FAINT))
+                                    .child(status),
+                            )
+                            .child(
+                                icon_button("refresh", TEXT_MUTED)
+                                    .flex_shrink_0()
+                                    .id("btn-video-refresh")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if !this.state.video_loading {
+                                            this.refresh_videos(cx);
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    ),
             )
             .child(
                 card()

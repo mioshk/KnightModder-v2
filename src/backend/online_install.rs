@@ -154,11 +154,8 @@ pub fn install(
             )));
         }
 
-        let target_dir = mods_dir.join(package.file_stem().unwrap_or_default());
-        if target_dir.is_dir() {
-            // 在线安装的 Mod 每次都整目录替换，避免旧版本残留 dll 混在里面
-            let _ = crate::backend::fsutil::remove_path(&target_dir);
-        }
+        // 更新时直接解压覆盖同名文件，保留用户在 Mod 文件夹里自己新建的文件和目录，
+        // 不要整目录删除（否则更新一次就把用户的额外文件误删光）。
         mods::install_files(game_path, std::slice::from_ref(&package), report)?;
         mods::record_install(
             game_path,
