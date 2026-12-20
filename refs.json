@@ -32,6 +32,9 @@
     "repo": "https://github.com/mioshk/KnightModder-v2",
     "path": "plugins.json"
   },
+  "share": {
+    "text": "我正在用 KnightModder 管理《空洞骑士》/《丝之歌》Mod，装 Mod、换皮肤都很方便。使用教程：https://www.yuque.com/u56387201/gpl4og/xtet0rs0rpg41tru"
+  },
   "update": {
     "repo": "https://github.com/mioshk/KnightModder-v2",
     "version_path": "version.json",
