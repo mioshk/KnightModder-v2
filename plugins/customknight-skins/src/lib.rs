@@ -791,8 +791,8 @@ fn build_view(ctx: &Context) -> String {
     items.push(']');
 
     format!(
-        r#"{{"title":"空洞骑士皮肤一键安装","sections":[
-            {{"type":"hero","title":"空洞骑士皮肤一键安装","subtitle":{},"status":{},"tone":{},"status_action":{}}},
+        r#"{{"title":"空洞皮肤安装管理器","sections":[
+            {{"type":"hero","title":"空洞皮肤安装管理器","subtitle":{},"status":{},"tone":{},"status_action":{}}},
             {{"type":"action_row","title":"添加新皮肤","subtitle":"选 .zip / .7z / .rar","action":{},"label":{},"file_picker":{},"arg":"",
                 "icon":"upload","prompt":"选择皮肤压缩包（.zip / .7z / .rar）",
                 "extra_button":{{"label":"浏览推荐的公开皮肤","action":"open_skin_index","arg":"","file_picker":false,"icon":"yuque"}}}},
@@ -1257,7 +1257,7 @@ unsafe fn read_json(ptr: *const c_char) -> String {
 #[no_mangle]
 pub extern "C" fn km_plugin_info() -> *mut c_char {
     into_c(
-        r#"{"id":"customknight-skins","name":"空洞骑士皮肤一键安装","version":"2.3.3","game":"hk","description":"选皮肤压缩包，直接装进 Custom Knight 的 Skins 目录；界面在 KnightModder 内显示。"}"#
+        r#"{"id":"customknight-skins","name":"空洞皮肤安装管理器","version":"2.3.3","game":"hk","description":"选皮肤压缩包，直接装进 Custom Knight 的 Skins 目录；界面在 KnightModder 内显示。"}"#
             .to_string(),
     )
 }
@@ -1399,7 +1399,7 @@ mod tests {
             let ptr = into_c(json.clone());
             let value2: serde_json::Value =
                 serde_json::from_str(&read_json(ptr)).unwrap();
-            assert_eq!(value2["title"], "空洞骑士皮肤一键安装");
+            assert_eq!(value2["title"], "空洞皮肤安装管理器");
             km_plugin_free(ptr);
         }
     }

@@ -2,7 +2,7 @@
 name = "customknight-skins"
 version = "2.3.0"
 edition = "2021"
-description = "KnightModder 空洞骑士皮肤一键安装 DLL 插件"
+description = "KnightModder 空洞皮肤安装管理器 DLL 插件"
 
 [lib]
 name = "customknight_skins"
