@@ -1,7 +1,7 @@
 [
   {
     "id": "customknight-skins",
-    "name": "空洞骑士皮肤安装",
+    "name": "空洞骑士皮肤一键安装",
     "version": "2.0.0",
     "game": "hk",
     "description": "选皮肤压缩包，直接装进 Custom Knight 的 Skins 目录；可一键去语雀找皮肤。",
