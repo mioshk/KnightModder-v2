@@ -28,6 +28,10 @@
       "path": "README.md"
     }
   },
+  "plugins": {
+    "repo": "https://github.com/mioshk/KnightModder-v2",
+    "path": "plugins.json"
+  },
   "update": {
     "repo": "https://github.com/mioshk/KnightModder-v2",
     "version_path": "version.json",

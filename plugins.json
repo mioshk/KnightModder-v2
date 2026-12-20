@@ -1,0 +1,46 @@
+[
+  {
+    "id": "quick-web",
+    "name": "快捷网页",
+    "version": "1.0.0",
+    "game": "both",
+    "description": "内置实用网页 + 自定义网址，带前进/后退/刷新，把软件变成专属百宝箱。",
+    "quarkUrl": "https://pan.quark.cn/s/km-demo-4f8a2c",
+    "category": "效率工具",
+    "tags": ["网页", "书签", "通用"],
+    "sizeLabel": "1.2 MB"
+  },
+  {
+    "id": "customknight-skins",
+    "name": "Custom Knight 皮肤安装器",
+    "version": "1.0.0",
+    "game": "hk",
+    "description": "基于 Custom Knight Mod，扫码下载皮肤包、一键套用到空洞骑士，换肤不求人。",
+    "quarkUrl": "https://pan.quark.cn/s/km-demo-4f8a2c",
+    "category": "外观美化",
+    "tags": ["皮肤", "Custom Knight", "HK"],
+    "sizeLabel": "皮肤包由你放夸克"
+  },
+  {
+    "id": "save-editor",
+    "name": "存档编辑器",
+    "version": "0.9.0",
+    "game": "both",
+    "description": "读取两款游戏存档位置，支持复制/转移/备份/编辑，写操作前自动备份。",
+    "quarkUrl": "https://pan.quark.cn/s/km-demo-4f8a2c",
+    "category": "存档管理",
+    "tags": ["存档", "备份", "HK / SS"],
+    "sizeLabel": "2.4 MB"
+  },
+  {
+    "id": "url-install-mod",
+    "name": "URL 一键装 Mod",
+    "version": "1.1.0",
+    "game": "both",
+    "description": "粘贴 GitHub 仓库页或 Thunderstore 详情页，软件自动下载并安装对应 Mod。",
+    "quarkUrl": "https://pan.quark.cn/s/km-demo-4f8a2c",
+    "category": "安装增强",
+    "tags": ["GitHub", "Thunderstore", "通用"],
+    "sizeLabel": "0.8 MB"
+  }
+]
