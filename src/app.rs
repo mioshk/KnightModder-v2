@@ -5940,7 +5940,17 @@ impl AppRoot {
                                 let text = refs::load().share_text();
                                 crate::backend::applog::trace(format!("分享按钮：复制文案 {text}"));
                                 cx.write_to_clipboard(ClipboardItem::new_string(text));
-                                this.show_toast("分享文案已复制到剪贴板", cx);
+                                let id = this.state.next_dialog_id();
+                                this.state.dialog = Some(Dialog {
+                                    id,
+                                    title: "分享文案已复制".to_string(),
+                                    body: "已复制到剪贴板，快分享给好友吧！让更多小伙伴一起愉快地折腾 Mod～".to_string(),
+                                    danger: false,
+                                    confirm_label: None,
+                                    action: DialogAction::Dismiss,
+                                    choices: Vec::new(),
+                                });
+                                cx.notify();
                             })),
                     )
             .child(div().w(px(1.)).h(px(15.)).bg(rgb(BORDER)))
@@ -10780,6 +10790,14 @@ mod tests {
             && header.contains("refs::load().share_text()")
             && header.contains("cx.write_to_clipboard(ClipboardItem::new_string(text))"),
             "分享按钮须用分享箭头图标并复制云端 refs.json 里的分享文案");
+        let share_click = &header[header.find("\"btn-share\"").unwrap()..];
+        let share_click = &share_click[..share_click.find("})),").unwrap_or(share_click.len())];
+        assert!(share_click.contains("this.state.dialog = Some(Dialog")
+            && share_click.contains("分享文案已复制")
+            && share_click.contains("快分享给好友"),
+            "点分享后须弹出已复制提示弹窗");
+        assert!(!share_click.contains("show_toast("),
+            "分享提示走弹窗，不要在日志坞显示绿色 toast 文字");
         let reward_at = header.find("\"btn-reward\"").expect("应有赞赏按钮");
         let share_at = header.find("\"btn-share\"").expect("应有分享按钮");
         let notice_at = header.find("\"btn-notice\"").expect("应有通知按钮");
