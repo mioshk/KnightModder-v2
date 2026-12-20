@@ -50,6 +50,9 @@ struct Request {
     value: String,
     #[serde(default)]
     path: String,
+    /// WebView 界面调用 actions 时携带的原始 payload（多选安装读取 paths）。
+    #[serde(default)]
+    payload: serde_json::Value,
     #[serde(default)]
     game_path: String,
     #[serde(default)]
@@ -628,6 +631,37 @@ fn install_skin(game_path: &str, source: &str) -> Result<String, String> {
     result
 }
 
+/// 依次安装多个皮肤压缩包；单包失败不影响其余压缩包，返回（已安装皮肤名，失败说明）。
+fn install_skins(game_path: &str, paths: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut installed = Vec::new();
+    let mut failures = Vec::new();
+    for raw in paths {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        match install_skin(game_path, raw) {
+            Ok(message) => {
+                let names = message.strip_prefix("皮肤已安装：").unwrap_or(&message);
+                for name in names.split('、') {
+                    let name = name.trim();
+                    if !name.is_empty() {
+                        installed.push(name.to_string());
+                    }
+                }
+            }
+            Err(error) => {
+                let label = Path::new(raw)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(raw);
+                failures.push(format!("{label}：{error}"));
+            }
+        }
+    }
+    (installed, failures)
+}
+
 fn open_skin_folder(game_path: &str, name: &str) -> Result<(), String> {
     if !safe_name(name) {
         return Err("皮肤名不合法".to_string());
@@ -893,7 +927,7 @@ unsafe fn read_json(ptr: *const c_char) -> String {
 #[no_mangle]
 pub extern "C" fn km_plugin_info() -> *mut c_char {
     into_c(
-        r#"{"id":"customknight-skins","name":"空洞骑士皮肤一键安装","version":"2.3.0","game":"hk","description":"选皮肤压缩包，直接装进 Custom Knight 的 Skins 目录；界面在 KnightModder 内显示。"}"#
+        r#"{"id":"customknight-skins","name":"空洞骑士皮肤一键安装","version":"2.3.2","game":"hk","description":"选皮肤压缩包，直接装进 Custom Knight 的 Skins 目录；界面在 KnightModder 内显示。"}"#
             .to_string(),
     )
 }
@@ -925,6 +959,47 @@ pub extern "C" fn km_plugin_action(req_json: *const c_char) -> *mut c_char {
                 match install_skin(&req.game_path, &req.path) {
                     Ok(message) => build_action_result(&message, true, ""),
                     Err(error) => build_action_result("", false, &error),
+                }
+            }
+        }
+        "install_skins" => {
+            if !mods_ready(&req.game_path) {
+                build_action_result("", false, "请先安装 Mod")
+            } else {
+                let mut paths: Vec<String> = req
+                    .payload
+                    .get("paths")
+                    .and_then(|v| v.as_array())
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|v| v.as_str().map(str::trim))
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if paths.is_empty() && !req.path.trim().is_empty() {
+                    paths.push(req.path.trim().to_string());
+                }
+                let (installed, failures) = install_skins(&req.game_path, &paths);
+                if installed.is_empty() && failures.is_empty() {
+                    build_action_result("", false, "请选择皮肤压缩包文件（.zip / .7z / .rar）。")
+                } else if failures.is_empty() {
+                    let message = if installed.len() == 1 {
+                        format!("皮肤已安装：{}", installed.join("、"))
+                    } else {
+                        format!("已安装 {} 个皮肤：{}", installed.len(), installed.join("、"))
+                    };
+                    build_action_result(&message, true, "")
+                } else if installed.is_empty() {
+                    build_action_result("", false, &format!("安装失败：{}", failures.join("；")))
+                } else {
+                    build_action_result(
+                        &format!("已安装 {} 个皮肤：{}", installed.len(), installed.join("、")),
+                        true,
+                        &format!("{} 个失败：{}", failures.len(), failures.join("；")),
+                    )
                 }
             }
         }
@@ -1441,6 +1516,33 @@ mod tests {
         write_test_zip(&custom, &[("包装/自定义皮肤/custom1.png", b"png")]);
         install_skin(&base.to_string_lossy(), &custom.to_string_lossy()).unwrap();
         assert!(skins.join("自定义皮肤").join("custom1.png").is_file());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn install_skins_installs_multiple_archives_and_collects_failures() {
+        let base = std::env::temp_dir().join(format!("km-smart-multi-{}-{}", stamp(), std::process::id()));
+        let skins = skins_dir_for_test(&base);
+        fs::create_dir_all(&base).unwrap();
+        let first = base.join("皮肤甲.zip");
+        let second = base.join("皮肤乙.zip");
+        let bad = base.join("坏包.zip");
+        write_test_zip(&first, &[("皮肤甲/Knight.png", b"png")]);
+        write_test_zip(&second, &[("皮肤乙/Knight.png", b"png")]);
+        write_test_zip(&bad, &[("readme.txt", b"hi")]);
+        let (installed, failures) = install_skins(
+            &base.to_string_lossy(),
+            &[
+                first.to_string_lossy().into_owned(),
+                bad.to_string_lossy().into_owned(),
+                second.to_string_lossy().into_owned(),
+            ],
+        );
+        assert_eq!(installed, vec!["皮肤甲".to_string(), "皮肤乙".to_string()]);
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].contains("坏包.zip"));
+        assert!(skins.join("皮肤甲").join("Knight.png").is_file());
+        assert!(skins.join("皮肤乙").join("Knight.png").is_file());
         let _ = fs::remove_dir_all(&base);
     }
 }

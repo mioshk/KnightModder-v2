@@ -13,6 +13,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/app.rs");
     println!("cargo:rerun-if-env-changed=KM_SKIP_ICON");
     println!("cargo:rerun-if-env-changed=KM_LOG_BUILD");
+    println!("cargo:rerun-if-env-changed=KM_PLUGIN_PREVIEW_UPDATE");
 
     // 仅用于跳过图标资源编译的验证场景，正常构建不会设置这个变量。
     if env::var_os("KM_SKIP_ICON").is_some() {

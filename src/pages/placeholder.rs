@@ -23,12 +23,47 @@ struct PluginCardData {
     id: String,
     name: String,
     description: String,
-    version: String,
+    /// 云端清单里的版本号；已安装但云端清单没有该插件时为空。
+    cloud_version: String,
+    /// 已安装插件自身的版本号；未安装时为空。
+    installed_version: String,
+    has_update: bool,
     game: String,
     tags: Vec<String>,
     installed: bool,
     url: String,
     package: Option<plugins::PluginPackage>,
+}
+
+/// 仅用于临时预览构建（KM_PLUGIN_PREVIEW_UPDATE=1）：把已安装插件的云端版本号伪造为高一级，
+/// 方便查看「有更新」时的版本标记与更新按钮样式；正式构建不会进入这个分支。
+fn preview_newer_version(version: &str) -> String {
+    let mut parts: Vec<u64> = version
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .split(['.', '-', '_'])
+        .map(|part| {
+            part.chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse::<u64>()
+                .unwrap_or(0)
+        })
+        .collect();
+    if parts.is_empty() {
+        return "1.0.1".to_string();
+    }
+    while parts.len() < 3 {
+        parts.push(0);
+    }
+    if let Some(last) = parts.last_mut() {
+        *last += 1;
+    }
+    parts
+        .iter()
+        .map(|part| part.to_string())
+        .collect::<Vec<_>>()
+        .join(".")
 }
 
 fn plugin_game_label(value: &str, current: &str) -> String {
@@ -57,6 +92,7 @@ impl AppRoot {
         let installed = self.state.installed_plugins.clone();
         let catalog_ids: Vec<String> = catalog.iter().map(|entry| entry.id.clone()).collect();
 
+        let preview_update = option_env!("KM_PLUGIN_PREVIEW_UPDATE").is_some();
         let mut cards: Vec<PluginCardData> = Vec::new();
         for entry in catalog {
             let package = installed
@@ -64,11 +100,29 @@ impl AppRoot {
                 .find(|plugin| plugin.info.id == entry.id)
                 .cloned();
             let installed_flag = package.is_some();
+            let installed_version = package
+                .as_ref()
+                .map(|plugin| plugin.info.version.clone())
+                .unwrap_or_default();
+            let mut cloud_version = entry.version.clone();
+            if preview_update && installed_flag {
+                if cloud_version.trim().is_empty()
+                    || !crate::state::version_gt(&cloud_version, &installed_version)
+                {
+                    cloud_version = preview_newer_version(&installed_version);
+                }
+            }
+            let has_update = installed_flag
+                && !cloud_version.trim().is_empty()
+                && !installed_version.trim().is_empty()
+                && crate::state::version_gt(&cloud_version, &installed_version);
             cards.push(PluginCardData {
                 id: entry.id.clone(),
                 name: entry.name.clone(),
                 description: entry.description.clone(),
-                version: entry.version.clone(),
+                cloud_version,
+                installed_version,
+                has_update,
                 game: plugin_game_label(&entry.game, game),
                 tags: entry.tags.clone(),
                 installed: installed_flag,
@@ -83,11 +137,21 @@ impl AppRoot {
             if cards.iter().any(|card| card.id == plugin.info.id) {
                 continue;
             }
+            let installed_version = plugin.info.version.clone();
+            let cloud_version = if preview_update {
+                preview_newer_version(&installed_version)
+            } else {
+                String::new()
+            };
+            let has_update = !cloud_version.is_empty()
+                && crate::state::version_gt(&cloud_version, &installed_version);
             cards.push(PluginCardData {
                 id: plugin.info.id.clone(),
                 name: plugin.info.name.clone(),
                 description: plugin.info.description.clone(),
-                version: plugin.info.version.clone(),
+                cloud_version,
+                installed_version,
+                has_update,
                 game: plugin_game_label(&plugin.info.game, game),
                 tags: Vec::new(),
                 installed: true,
@@ -144,6 +208,33 @@ impl AppRoot {
                                 })),
                         );
                     }
+                    if item.has_update {
+                        let name = item.name.clone();
+                        let url = item.url.clone();
+                        let new_version = item.cloud_version.clone();
+                        actions = actions.child(
+                            btn_icon("更新", "refresh", Btn::Warning)
+                                .id(("plugin-update", index))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if url.trim().is_empty() {
+                                        this.state.show_error(
+                                            "下载链接缺失",
+                                            format!(
+                                                "插件「{}」还没有配置夸克下载链接。",
+                                                name
+                                            ),
+                                        );
+                                    } else {
+                                        this.state.show_link(
+                                            format!("{} · 更新到 v{}", name, new_version),
+                                            "用手机夸克APP扫码转存新版插件包，使用PC端夸克下载，点右上角“安装插件”来更新。",
+                                            url.clone(),
+                                        );
+                                    }
+                                    cx.notify();
+                                })),
+                        );
+                    }
                     let id = item.id.clone();
                     actions = actions.child(
                         btn("卸载", Btn::Ghost)
@@ -196,11 +287,22 @@ impl AppRoot {
                         row()
                             .w_full()
                             .gap(px(6.))
-                            .child(badge(
-                                format!("v{}", item.version),
-                                TEXT_MUTED,
-                                RAISED,
-                            ))
+                            .flex_wrap()
+                            .when(!item.cloud_version.trim().is_empty(), |d| {
+                                let (fg, bg) = if item.has_update {
+                                    (WARNING, WARNING_SOFT)
+                                } else {
+                                    (TEXT_MUTED, RAISED)
+                                };
+                                d.child(badge(format!("云端 v{}", item.cloud_version), fg, bg))
+                            })
+                            .when(!item.installed_version.trim().is_empty(), |d| {
+                                d.child(badge(
+                                    format!("已装 v{}", item.installed_version),
+                                    TEXT_MUTED,
+                                    RAISED,
+                                ))
+                            })
                             .child(badge(item.game.clone(), CYAN, CYAN_SOFT)),
                     )
                     .child(actions);
@@ -488,16 +590,23 @@ impl AppRoot {
                 });
                 let instance = self.plugin_web_instance;
                 cx.spawn(async move |this, cx| {
-                    let path: Option<String> = match receiver.await {
-                        Ok(Ok(Some(paths))) => paths
-                            .into_iter()
-                            .next()
-                            .map(|p| p.to_string_lossy().into_owned()),
-                        _ => None,
+                    let value: Value = match receiver.await {
+                        Ok(Ok(Some(paths))) => {
+                            let list: Vec<String> = paths
+                                .into_iter()
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .collect();
+                            if multiple {
+                                json!(list)
+                            } else {
+                                json!(list.into_iter().next())
+                            }
+                        }
+                        _ => Value::Null,
                     };
                     let _ = this.update(cx, |this, _cx| {
                         if this.plugin_web_instance == instance {
-                            this.resolve_web_message(id, json!(path));
+                            this.resolve_web_message(id, value);
                         }
                     });
                 })

@@ -2,7 +2,7 @@
 //!
 //! 宿主不关心插件界面长什么样，只提供通用能力：
 //!   km.invoke(action, payload) -> 调用 DLL 的 km_plugin_action 并返回 ActionResult
-//!   km.pickFile({ prompt, multiple }) -> 系统文件选择框，返回路径或 null
+//!   km.pickFile({ prompt, multiple }) -> 系统文件选择框：单选返回路径或 null，多选返回路径数组
 //!   km.getOp(opId) -> 查询在线一键安装进度
 //!   km.onEvent(fn) -> 接收宿主推送的事件（refresh / op_done）
 

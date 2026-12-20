@@ -448,31 +448,34 @@
 
   async function pickArchive() {
     if (pickBusy) return;
-    let path = null;
+    let picked = null;
     try {
-      path = await window.km.pickFile({
-        prompt: '选择皮肤压缩包（.zip / .7z / .rar）',
-        multiple: false
+      picked = await window.km.pickFile({
+        prompt: '选择皮肤压缩包（.zip / .7z / .rar，可多选）',
+        multiple: true
       });
     } catch (_) {
-      path = null;
+      picked = null;
     }
-    if (!path) return;
+    const paths = Array.isArray(picked)
+      ? picked.filter((item) => typeof item === 'string' && item)
+      : (picked ? [picked] : []);
+    if (!paths.length) return;
     pickBusy = true;
     btnPick.disabled = true;
-    const res = await invoke('install_skin', { path });
+    const res = await invoke('install_skins', { paths });
     pickBusy = false;
     btnPick.disabled = false;
     if (!res) return;
-    if (res.error) {
+    if (res.error && !res.message) {
       showToast(res.error, true);
       return;
     }
     if (res.message) {
-      showToast(res.message);
+      showToast(res.error ? `${res.message}；${res.error}` : res.message, !!res.error);
       coverCache.clear();
     }
-    scheduleRefresh();
+    if (res.refresh) scheduleRefresh();
   }
 
   function handleEvent(event) {
