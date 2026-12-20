@@ -41,6 +41,9 @@
 
   const state = { ready: false, status: '', tone: '', subtitle: '', skins: [] };
   const coverCache = new Map();
+  const coverInflight = new Set();
+  const coverMissing = new Set();
+  let coverObserver = null;
   let loaded = false;
   let initialScrollSettled = false;
   let editing = null;
@@ -106,6 +109,10 @@
       fallback.className = 'cover-fallback';
       fallback.innerHTML = icon('grid', 34);
       cover.appendChild(fallback);
+      // 只有可显示封面的卡片才进入懒加载观察队列（滚动到哪张取哪张）。
+      if (skin.has_cover && !coverMissing.has(skin.name)) {
+        cover.dataset.coverName = skin.name;
+      }
     }
     return cover;
   }
@@ -216,7 +223,7 @@
         else input.setSelectionRange(input.value.length, input.value.length);
       }
     }
-    loadCovers();
+    observeCovers();
   }
 
   function applyCover(name, url) {
@@ -237,23 +244,52 @@
     }
   }
 
-  function loadCovers() {
-    const skins = state.skins || [];
-    for (const skin of skins) {
-      if (!skin.has_cover) continue;
-      const cached = coverCache.get(skin.name);
-      if (cached === undefined) {
-        coverCache.set(skin.name, null);
-        const name = skin.name;
-        invoke('cover', { arg: name }).then((res) => {
-          const url = res && !res.error && typeof res.data === 'string' ? res.data : '';
-          coverCache.set(name, url);
-          if (url) applyCover(name, url);
-        });
-      } else if (typeof cached === 'string' && cached) {
-        applyCover(skin.name, cached);
+  // 封面懒加载：只给滚动到可视区域的卡片发 cover 请求；
+  // 封面统一由 DLL 从 Knight.png 裁切（同步生成并写盘缓存，结果直接返回）。
+  function ensureCoverObserver() {
+    if (coverObserver || typeof IntersectionObserver === 'undefined') return;
+    coverObserver = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const target = entry.target;
+        coverObserver.unobserve(target);
+        const name = target.dataset.coverName;
+        if (name) requestCover(name);
       }
+    }, { root: content, rootMargin: '120px 0px' });
+  }
+
+  function observeCovers() {
+    if (typeof IntersectionObserver === 'undefined') {
+      for (const skin of state.skins || []) {
+        if (skin.has_cover) requestCover(skin.name);
+      }
+      return;
     }
+    ensureCoverObserver();
+    if (coverObserver) coverObserver.disconnect();
+    for (const cover of grid.querySelectorAll('.cover[data-cover-name]')) {
+      coverObserver.observe(cover);
+    }
+  }
+
+  function requestCover(name) {
+    if (!name || coverCache.has(name) || coverInflight.has(name) || coverMissing.has(name)) return;
+    coverInflight.add(name);
+    invoke('cover', { arg: name }).then((res) => {
+      coverInflight.delete(name);
+      if (!res || res.error) {
+        coverMissing.add(name);
+        return;
+      }
+      const url = typeof res.data === 'string' ? res.data : '';
+      if (url) {
+        coverCache.set(name, url);
+        applyCover(name, url);
+        return;
+      }
+      coverMissing.add(name);
+    });
   }
 
   function render() {
@@ -319,6 +355,8 @@
     refreshBusy = true;
     btnRefresh.disabled = true;
     coverCache.clear();
+    coverInflight.clear();
+    coverMissing.clear();
     const ok = await refresh();
     refreshBusy = false;
     btnRefresh.disabled = false;
@@ -426,6 +464,8 @@
       coverCache.set(next, coverCache.get(oldName));
       coverCache.delete(oldName);
     }
+    coverInflight.delete(oldName);
+    coverMissing.delete(oldName);
     renderGrid(false);
     if (res.message) showToast(res.message);
   }
@@ -474,6 +514,8 @@
     if (res.message) {
       showToast(res.error ? `${res.message}；${res.error}` : res.message, !!res.error);
       coverCache.clear();
+      coverInflight.clear();
+      coverMissing.clear();
     }
     if (res.refresh) scheduleRefresh();
   }

@@ -2,12 +2,11 @@
   {
     "id": "customknight-skins",
     "name": "空洞骑士皮肤一键安装",
-    "version": "2.3.2",
+    "version": "2.3.3",
     "game": "hk",
     "description": "选皮肤压缩包，直接装进 Custom Knight 的 Skins 目录；可一键浏览推荐的公开皮肤。",
-    "quarkUrl": "https://pan.quark.cn/s/f566002fd64c",
+    "quarkUrl": "https://pan.quark.cn/s/9c048675b41c",
     "category": "外观美化",
-    "tags": ["皮肤", "Custom Knight", "HK"],
-    "sizeLabel": "皮肤包由你放夸克"
+    "tags": ["皮肤", "Custom Knight", "HK"]
   }
 ]

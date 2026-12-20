@@ -158,11 +158,11 @@ fn count_png(dir: &Path) -> usize {
         .unwrap_or(0)
 }
 
-/// 一个皮肤条目：名称、PNG 数量、封面（orbicon.png 绝对路径，可为空）。
+/// 一个皮肤条目：名称、PNG 数量、是否有 Knight.png（封面统一从 Knight.png 裁切）。
 struct SkinEntry {
     name: String,
     png_count: usize,
-    cover: String,
+    has_knight: bool,
 }
 
 fn scan_skins(root: &Path) -> Vec<SkinEntry> {
@@ -181,16 +181,12 @@ fn scan_skins(root: &Path) -> Vec<SkinEntry> {
         }
         let png_count = count_png(&path);
         if png_count > 0 {
-            // 封面优先用皮肤自带的 orbicon.png（Custom Knight 的皮肤图标）。
-            let cover = path
-                .join("orbicon.png")
-                .exists()
-                .then(|| path.join("orbicon.png").to_string_lossy().into_owned())
-                .unwrap_or_default();
+            // 封面统一从 Knight.png 图集裁切，不再使用 orbicon.png。
+            let has_knight = path.join("Knight.png").is_file();
             skins.push(SkinEntry {
                 name,
                 png_count,
-                cover,
+                has_knight,
             });
         }
     }
@@ -772,7 +768,7 @@ fn build_view(ctx: &Context) -> String {
         r#"{"label":"未安装皮肤Mod，点击安装","action":"install_mod","arg":"","file_picker":false,"icon":"download"}"#.to_string()
     };
 
-    // 扫描 Skins 目录：插件装的 + 用户手动放的皮肤都显示；封面取各自 orbicon.png。
+    // 扫描 Skins 目录：插件装的 + 用户手动放的皮肤都显示；封面统一从 Knight.png 裁切。
     let skins = root
         .as_ref()
         .map(|dir| scan_skins(dir))
@@ -784,10 +780,9 @@ fn build_view(ctx: &Context) -> String {
         }
         let meta = format!("{} 张 PNG", skin.png_count);
         items.push_str(&format!(
-            r#"{{"name":{},"meta":{},"cover":{},"inline_actions":[{{"label":"重命名","icon":"edit","action":"rename_skin","arg":{},"edit":true}}],"actions":[{{"label":"打开皮肤文件夹","action":"open_skin_folder","arg":{}}},{{"label":"移除皮肤","action":"remove","arg":{}}}]}}"#,
+            r#"{{"name":{},"meta":{},"cover":"","inline_actions":[{{"label":"重命名","icon":"edit","action":"rename_skin","arg":{},"edit":true}}],"actions":[{{"label":"打开皮肤文件夹","action":"open_skin_folder","arg":{}}},{{"label":"移除皮肤","action":"remove","arg":{}}}]}}"#,
             json_str(&skin.name),
             json_str(&meta),
-            json_str(&skin.cover),
             json_str(&skin.name),
             json_str(&skin.name),
             json_str(&skin.name)
@@ -851,11 +846,12 @@ fn build_web_state(game_path: &str) -> String {
             items.push(',');
         }
         let meta = format!("{} 张 PNG", skin.png_count);
+        let has_cover = skin.has_knight;
         items.push_str(&format!(
             r#"{{"name":{},"meta":{},"has_cover":{}}}"#,
             json_str(&skin.name),
             json_str(&meta),
-            if skin.cover.is_empty() { "false" } else { "true" }
+            if has_cover { "true" } else { "false" }
         ));
     }
     items.push(']');
@@ -869,19 +865,353 @@ fn build_web_state(game_path: &str) -> String {
     )
 }
 
-/// 读取某个皮肤的 orbicon.png，返回可直接放进 <img src> 的 data URL；没有封面返回空串。
-fn build_cover_data(game_path: &str, name: &str) -> String {
+// ---------- 封面回退：从 Knight.png 图集裁切 ----------
+
+/// 封面裁切区域（原图像素坐标，左上角为原点）。
+/// 所有皮肤的封面都从各自 Knight.png 里裁这个矩形；想换区域只改这里的常量。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CropRect {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+/// 默认裁切框：Knight.png 图集（4096×4096）里正面的站立小骑士。
+const DEFAULT_COVER_CROP: CropRect = CropRect {
+    x: 2736,
+    y: 1683,
+    w: 80,
+    h: 137,
+};
+
+/// 封面输出最长边（像素）。显示区 80×80，高分屏下 192 足够清晰。
+const COVER_MAX_SIDE: u32 = 192;
+
+enum CoverOutcome {
+    /// 已有可用的 data URL。
+    Ready(String),
+    /// 没有封面可用（无 Knight.png，或裁切失败）。
+    None,
+}
+
+fn covers_cache_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("KnightModder")
+        .join("PluginCache")
+        .join("customknight-skins")
+        .join("covers")
+}
+
+fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
+    for byte in bytes {
+        *hash ^= *byte as u64;
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+}
+
+/// 缓存文件名由 Knight.png 路径、大小、修改时间与裁切参数共同决定：
+/// 换皮肤、改图集或改裁切坐标都会生成新的缓存，不会误用旧图。
+fn cover_cache_path(
+    cache_dir: &Path,
+    source: &Path,
+    meta: &fs::Metadata,
+    crop: CropRect,
+) -> PathBuf {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv1a_update(&mut hash, b"km-skin-cover-v1");
+    fnv1a_update(&mut hash, source.to_string_lossy().as_bytes());
+    fnv1a_update(&mut hash, &meta.len().to_le_bytes());
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    fnv1a_update(&mut hash, &modified.to_le_bytes());
+    for value in [crop.x, crop.y, crop.w, crop.h, COVER_MAX_SIDE] {
+        fnv1a_update(&mut hash, &value.to_le_bytes());
+    }
+    cache_dir.join(format!("{hash:016x}.png"))
+}
+
+fn read_cover_cache(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    if bytes.len() < 8 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    Some(format!("data:image/png;base64,{}", base64_encode(&bytes)))
+}
+
+/// 解析某个皮肤的封面：统一用 Knight.png 裁切图（不再读取 orbicon.png）。
+/// 命中磁盘缓存立即返回，未命中则同步裁切并写盘缓存。
+///
+/// 注意：宿主每次调用插件动作都会临时加载 DLL、调用完就卸载，
+/// 所以 DLL 里不能常驻后台线程（线程还在跑时 DLL 被卸载会导致进程崩溃），
+/// 这里同步生成单张封面（约几十毫秒），由界面的懒加载控制并发数量。
+fn resolve_cover_in(game_path: &str, name: &str, cache_dir: &Path) -> CoverOutcome {
     if !safe_name(name) {
-        return String::new();
+        return CoverOutcome::None;
     }
     let Ok(root) = skins_root(game_path) else {
-        return String::new();
+        return CoverOutcome::None;
     };
-    let bytes = match fs::read(root.join(name.trim()).join("orbicon.png")) {
-        Ok(bytes) => bytes,
-        Err(_) => return String::new(),
+    let knight = root.join(name.trim()).join("Knight.png");
+    let Ok(meta) = fs::metadata(&knight) else {
+        return CoverOutcome::None;
     };
-    format!("data:image/png;base64,{}", base64_encode(&bytes))
+    if !meta.is_file() {
+        return CoverOutcome::None;
+    }
+    let target = cover_cache_path(cache_dir, &knight, &meta, DEFAULT_COVER_CROP);
+    if let Some(url) = read_cover_cache(&target) {
+        return CoverOutcome::Ready(url);
+    }
+    if write_cover_png(&knight, &target, DEFAULT_COVER_CROP).is_err() {
+        return CoverOutcome::None;
+    }
+    match read_cover_cache(&target) {
+        Some(url) => CoverOutcome::Ready(url),
+        None => CoverOutcome::None,
+    }
+}
+
+fn resolve_cover(game_path: &str, name: &str) -> CoverOutcome {
+    resolve_cover_in(game_path, name, &covers_cache_dir())
+}
+
+fn write_cover_png(source: &Path, target: &Path, crop: CropRect) -> Result<(), String> {
+    let bytes = crop_cover_png(source, crop)?;
+    let dir = target
+        .parent()
+        .ok_or_else(|| "封面缓存路径无效".to_string())?;
+    fs::create_dir_all(dir).map_err(|e| format!("创建封面缓存目录失败：{e}"))?;
+    // 先写临时文件再改名，界面不会读到只写了一半的 PNG。
+    let tmp = target.with_extension(format!("tmp{}", std::process::id()));
+    fs::write(&tmp, &bytes).map_err(|e| format!("写封面缓存失败：{e}"))?;
+    fs::rename(&tmp, target).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("保存封面缓存失败：{e}")
+    })
+}
+
+fn rgba_row_into(src: &[u8], channels: usize, dst: &mut [u8]) {
+    let pixels = dst.len() / 4;
+    for i in 0..pixels {
+        let s = i * channels;
+        let d = i * 4;
+        if s + channels > src.len() || d + 4 > dst.len() {
+            break;
+        }
+        match channels {
+            4 => dst[d..d + 4].copy_from_slice(&src[s..s + 4]),
+            3 => {
+                dst[d] = src[s];
+                dst[d + 1] = src[s + 1];
+                dst[d + 2] = src[s + 2];
+                dst[d + 3] = 255;
+            }
+            2 => {
+                let v = src[s];
+                dst[d] = v;
+                dst[d + 1] = v;
+                dst[d + 2] = v;
+                dst[d + 3] = src[s + 1];
+            }
+            _ => {
+                let v = src[s];
+                dst[d] = v;
+                dst[d + 1] = v;
+                dst[d + 2] = v;
+                dst[d + 3] = 255;
+            }
+        }
+    }
+}
+
+/// 缩小到最长边不超过 COVER_MAX_SIDE（只缩不放），按区域平均并做预乘 alpha，避免透明边缘发黑。
+fn scale_cover_fit(rgba: &[u8], width: u32, height: u32) -> (u32, u32, Vec<u8>) {
+    let max_side = width.max(height);
+    if max_side <= COVER_MAX_SIDE {
+        return (width, height, rgba.to_vec());
+    }
+    let scale = COVER_MAX_SIDE as f64 / max_side as f64;
+    let dw = ((width as f64 * scale).round() as u32).max(1);
+    let dh = ((height as f64 * scale).round() as u32).max(1);
+    let sw = width as usize;
+    let sh = height as usize;
+    let mut out = vec![0u8; (dw as usize) * (dh as usize) * 4];
+    for dy in 0..dh as usize {
+        let y0 = dy as f64 * sh as f64 / dh as f64;
+        let y1 = (dy + 1) as f64 * sh as f64 / dh as f64;
+        let sy_start = y0.floor() as usize;
+        let sy_end = (y1.ceil() as usize).min(sh);
+        for dx in 0..dw as usize {
+            let x0 = dx as f64 * sw as f64 / dw as f64;
+            let x1 = (dx + 1) as f64 * sw as f64 / dw as f64;
+            let sx_start = x0.floor() as usize;
+            let sx_end = (x1.ceil() as usize).min(sw);
+            let mut acc = [0.0_f64; 4];
+            let mut total = 0.0_f64;
+            for sy in sy_start..sy_end {
+                let wy = (y1.min((sy + 1) as f64) - y0.max(sy as f64)).max(0.0);
+                if wy <= 0.0 {
+                    continue;
+                }
+                let row = sy * sw;
+                for sx in sx_start..sx_end {
+                    let wx = (x1.min((sx + 1) as f64) - x0.max(sx as f64)).max(0.0);
+                    let weight = wx * wy;
+                    if weight <= 0.0 {
+                        continue;
+                    }
+                    let p = (row + sx) * 4;
+                    if p + 4 > rgba.len() {
+                        continue;
+                    }
+                    let alpha = rgba[p + 3] as f64 / 255.0;
+                    acc[0] += rgba[p] as f64 * alpha * weight;
+                    acc[1] += rgba[p + 1] as f64 * alpha * weight;
+                    acc[2] += rgba[p + 2] as f64 * alpha * weight;
+                    acc[3] += alpha * weight;
+                    total += weight;
+                }
+            }
+            if total > 0.0 && acc[3] > 1e-6 {
+                let o = (dy * dw as usize + dx) * 4;
+                let alpha = acc[3] / total;
+                out[o] = (acc[0] / acc[3]).round().clamp(0.0, 255.0) as u8;
+                out[o + 1] = (acc[1] / acc[3]).round().clamp(0.0, 255.0) as u8;
+                out[o + 2] = (acc[2] / acc[3]).round().clamp(0.0, 255.0) as u8;
+                out[o + 3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    (dw, dh, out)
+}
+
+fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| format!("编码封面失败：{e}"))?;
+        writer
+            .write_image_data(rgba)
+            .map_err(|e| format!("写封面失败：{e}"))?;
+        writer
+            .finish()
+            .map_err(|e| format!("完成封面失败：{e}"))?;
+    }
+    Ok(out)
+}
+
+/// 读取 Knight.png，只保留裁切框所在行（裁切框靠上时无需解完整个图集），
+/// 转成 RGBA 后按需缩小并编码为 PNG。
+fn crop_cover_png(source: &Path, crop: CropRect) -> Result<Vec<u8>, String> {
+    if crop.w == 0 || crop.h == 0 {
+        return Err("裁切区域为空".to_string());
+    }
+    let file = fs::File::open(source).map_err(|e| format!("打开 Knight.png 失败：{e}"))?;
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+    decoder.set_transformations(
+        png::Transformations::EXPAND
+            | png::Transformations::STRIP_16
+            | png::Transformations::ALPHA,
+    );
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| format!("读取 Knight.png 失败：{e}"))?;
+    let (full_w, full_h) = {
+        let info = reader.info();
+        (info.width, info.height)
+    };
+    if full_w == 0 || full_h == 0 {
+        return Err("Knight.png 尺寸无效".to_string());
+    }
+    if crop.x >= full_w || crop.y >= full_h {
+        return Err("裁切区域超出 Knight.png 范围".to_string());
+    }
+    let cw = crop.w.min(full_w - crop.x);
+    let ch = crop.h.min(full_h - crop.y);
+    if cw == 0 || ch == 0 {
+        return Err("裁切区域为空".to_string());
+    }
+
+    let (color_type, bit_depth) = reader.output_color_type();
+    if bit_depth != png::BitDepth::Eight {
+        return Err("不支持的 PNG 位深".to_string());
+    }
+    let channels = match color_type {
+        png::ColorType::Rgba => 4usize,
+        png::ColorType::GrayscaleAlpha => 2usize,
+        png::ColorType::Rgb => 3usize,
+        png::ColorType::Grayscale => 1usize,
+        _ => return Err("不支持的 PNG 颜色类型".to_string()),
+    };
+
+    let interlaced = reader.info().interlaced;
+    let row_bytes = (cw as usize) * 4;
+    let mut crop_rgba = vec![0u8; row_bytes * (ch as usize)];
+    if interlaced {
+        let size = reader
+            .output_buffer_size()
+            .ok_or_else(|| "Knight.png 过大".to_string())?;
+        let mut full = vec![0u8; size];
+        reader
+            .next_frame(&mut full)
+            .map_err(|e| format!("解码 Knight.png 失败：{e}"))?;
+        let line = (full_w as usize) * channels;
+        for y in 0..ch as usize {
+            let src_start = (crop.y as usize + y) * line + (crop.x as usize) * channels;
+            let src_end = src_start + (cw as usize) * channels;
+            if src_end > full.len() {
+                break;
+            }
+            let dst_start = y * row_bytes;
+            rgba_row_into(
+                &full[src_start..src_end],
+                channels,
+                &mut crop_rgba[dst_start..dst_start + row_bytes],
+            );
+        }
+    } else {
+        let mut y = 0u32;
+        let crop_end = crop.y + ch;
+        while let Some(row) = reader
+            .next_row()
+            .map_err(|e| format!("解码 Knight.png 失败：{e}"))?
+        {
+            if y >= crop.y {
+                let data = row.data();
+                let start = (crop.x as usize) * channels;
+                let end = start + (cw as usize) * channels;
+                if end <= data.len() {
+                    let dst_start = ((y - crop.y) as usize) * row_bytes;
+                    rgba_row_into(
+                        &data[start..end],
+                        channels,
+                        &mut crop_rgba[dst_start..dst_start + row_bytes],
+                    );
+                }
+            }
+            y += 1;
+            if y >= crop_end {
+                break;
+            }
+        }
+        if y == 0 {
+            return Err("Knight.png 没有像素数据".to_string());
+        }
+    }
+
+    let (out_w, out_h, scaled) = scale_cover_fit(&crop_rgba, cw, ch);
+    encode_rgba_png(out_w, out_h, &scaled)
 }
 
 fn build_action_result(message: &str, refresh: bool, error: &str) -> String {
@@ -927,7 +1257,7 @@ unsafe fn read_json(ptr: *const c_char) -> String {
 #[no_mangle]
 pub extern "C" fn km_plugin_info() -> *mut c_char {
     into_c(
-        r#"{"id":"customknight-skins","name":"空洞骑士皮肤一键安装","version":"2.3.2","game":"hk","description":"选皮肤压缩包，直接装进 Custom Knight 的 Skins 目录；界面在 KnightModder 内显示。"}"#
+        r#"{"id":"customknight-skins","name":"空洞骑士皮肤一键安装","version":"2.3.3","game":"hk","description":"选皮肤压缩包，直接装进 Custom Knight 的 Skins 目录；界面在 KnightModder 内显示。"}"#
             .to_string(),
     )
 }
@@ -1023,10 +1353,15 @@ pub extern "C" fn km_plugin_action(req_json: *const c_char) -> *mut c_char {
             r#"{{"message":"","refresh":false,"error":"","data":{}}}"#,
             build_web_state(&req.game_path)
         ),
-        "cover" => format!(
-            r#"{{"message":"","refresh":false,"error":"","data":{}}}"#,
-            json_str(&build_cover_data(&req.game_path, &req.arg))
-        ),
+        "cover" => match resolve_cover(&req.game_path, &req.arg) {
+            CoverOutcome::Ready(url) => format!(
+                r#"{{"message":"","refresh":false,"error":"","data":{},"pending":false}}"#,
+                json_str(&url)
+            ),
+            CoverOutcome::None => {
+                r#"{"message":"","refresh":false,"error":"","data":"","pending":false}"#.to_string()
+            }
+        },
         other => build_action_result("", false, &format!("未知动作：{other}")),
     };
     into_c(result)
@@ -1116,7 +1451,7 @@ mod tests {
         assert_eq!(sections[1]["extra_button"]["action"], "open_skin_index");
         let items = sections[2]["items"].as_array().unwrap();
         assert_eq!(items[0]["name"], "Demo Skin");
-        assert!(items[0]["cover"].as_str().unwrap().ends_with("orbicon.png"));
+        assert_eq!(items[0]["cover"], "");
         let inline = items[0]["inline_actions"].as_array().unwrap();
         assert_eq!(inline.len(), 1);
         assert_eq!(inline[0]["label"], "重命名");
@@ -1298,6 +1633,16 @@ mod tests {
         fs::create_dir_all(&skin).unwrap();
         fs::write(skin.join("Knight.png"), b"png").unwrap();
         fs::write(skin.join("orbicon.png"), b"icon").unwrap();
+        let orb_only = game
+            .join("hollow_knight_Data")
+            .join("Managed")
+            .join("Mods")
+            .join("Custom Knight")
+            .join("Skins")
+            .join("Orb Only");
+        fs::create_dir_all(&orb_only).unwrap();
+        fs::write(orb_only.join("HUD.png"), b"png").unwrap();
+        fs::write(orb_only.join("orbicon.png"), b"icon").unwrap();
         let mods = game
             .join("hollow_knight_Data")
             .join("Managed")
@@ -1320,11 +1665,14 @@ mod tests {
         assert_eq!(value["data"]["skins"][0]["name"], "Demo Skin");
         assert_eq!(value["data"]["skins"][0]["meta"], "2 张 PNG");
         assert_eq!(value["data"]["skins"][0]["has_cover"], true);
+        assert_eq!(value["data"]["skins"][1]["name"], "Orb Only");
+        assert_eq!(value["data"]["skins"][1]["has_cover"], false);
         unsafe { km_plugin_free(ptr) };
 
+        // 只有 orbicon.png、没有 Knight.png 的皮肤不再用 orbicon 当封面
         let cover_json = serde_json::json!({
             "action": "cover",
-            "arg": "Demo Skin",
+            "arg": "Orb Only",
             "game_path": game.to_string_lossy()
         })
         .to_string();
@@ -1332,7 +1680,8 @@ mod tests {
         let ptr = km_plugin_action(cover_req.as_ptr());
         let value: serde_json::Value =
             serde_json::from_str(&unsafe { read_json(ptr) }).unwrap();
-        assert_eq!(value["data"], "data:image/png;base64,aWNvbg==");
+        assert_eq!(value["data"], "");
+        assert_eq!(value["pending"], false);
         unsafe { km_plugin_free(ptr) };
 
         let bad_json = serde_json::json!({
@@ -1348,6 +1697,176 @@ mod tests {
         assert_eq!(value["data"], "");
         unsafe { km_plugin_free(ptr) };
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn crop_cover_png_crops_region_and_scales_large_area() {
+        let base = std::env::temp_dir().join(format!(
+            "km-cover-crop-{}-{}",
+            stamp(),
+            std::process::id()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let source = base.join("Knight.png");
+        fs::write(&source, make_test_atlas(400, 300)).unwrap();
+
+        let png_bytes = crop_cover_png(
+            &source,
+            CropRect {
+                x: 250,
+                y: 180,
+                w: 100,
+                h: 80,
+            },
+        )
+        .unwrap();
+        let (w, h, rgba) = decode_png_rgba(&png_bytes);
+        assert_eq!((w, h), (100, 80));
+        assert_eq!(&rgba[0..4], &[255, 255, 0, 128]);
+
+        // 超出右下边界时按图片剩余范围裁剪
+        let edge = crop_cover_png(
+            &source,
+            CropRect {
+                x: 380,
+                y: 280,
+                w: 100,
+                h: 100,
+            },
+        )
+        .unwrap();
+        let (ew, eh, _) = decode_png_rgba(&edge);
+        assert_eq!((ew, eh), (20, 20));
+
+        // 起点越界报错
+        assert!(crop_cover_png(
+            &source,
+            CropRect {
+                x: 400,
+                y: 0,
+                w: 10,
+                h: 10,
+            }
+        )
+        .is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn crop_cover_png_scales_down_to_max_side() {
+        let base = std::env::temp_dir().join(format!(
+            "km-cover-scale-{}-{}",
+            stamp(),
+            std::process::id()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let source = base.join("Big.png");
+        fs::write(&source, make_test_atlas(800, 400)).unwrap();
+        let bytes = crop_cover_png(
+            &source,
+            CropRect {
+                x: 0,
+                y: 0,
+                w: 800,
+                h: 400,
+            },
+        )
+        .unwrap();
+        let (w, h, rgba) = decode_png_rgba(&bytes);
+        assert_eq!((w, h), (192, 96));
+        assert_eq!(rgba.len(), 192 * 96 * 4);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cover_action_falls_back_to_cropped_knight_atlas() {
+        let base = std::env::temp_dir().join(format!(
+            "km-cover-fallback-{}-{}",
+            stamp(),
+            std::process::id()
+        ));
+        let game = base.join("game");
+        let skin = game
+            .join("hollow_knight_Data")
+            .join("Managed")
+            .join("Mods")
+            .join("Custom Knight")
+            .join("Skins")
+            .join("No Icon");
+        fs::create_dir_all(&skin).unwrap();
+        // 造一张刚好覆盖默认裁切框的图集，让回退裁切能裁到。
+        let atlas_w = DEFAULT_COVER_CROP.x + DEFAULT_COVER_CROP.w + 8;
+        let atlas_h = DEFAULT_COVER_CROP.y + DEFAULT_COVER_CROP.h + 8;
+        fs::write(
+            skin.join("Knight.png"),
+            make_test_atlas(atlas_w, atlas_h),
+        )
+        .unwrap();
+        // 即使有 orbicon.png 也不再用它，封面只显示 Knight.png 裁切图
+        fs::write(skin.join("orbicon.png"), b"icon").unwrap();
+
+        let state_json = serde_json::json!({
+            "action": "state",
+            "game_path": game.to_string_lossy()
+        })
+        .to_string();
+        let state_req = CString::new(state_json).unwrap();
+        let ptr = km_plugin_action(state_req.as_ptr());
+        let value: serde_json::Value =
+            serde_json::from_str(&unsafe { read_json(ptr) }).unwrap();
+        assert_eq!(value["data"]["skins"][0]["has_cover"], true);
+        unsafe { km_plugin_free(ptr) };
+
+        let cache_dir = base.join("cover-cache");
+        let game_path = game.to_string_lossy().into_owned();
+        let first = resolve_cover_in(&game_path, "No Icon", &cache_dir);
+        let CoverOutcome::Ready(url) = first else {
+            panic!("同步裁切应直接返回封面");
+        };
+        assert!(url.starts_with("data:image/png;base64,iVBORw0KGgo"));
+        let cached: Vec<_> = fs::read_dir(&cache_dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        assert_eq!(cached.len(), 1);
+        let (w, h, _) = decode_png_rgba(&fs::read(&cached[0]).unwrap());
+        assert_eq!((w, h), (DEFAULT_COVER_CROP.w, DEFAULT_COVER_CROP.h));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn make_test_atlas(width: u32, height: u32) -> Vec<u8> {
+        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        for y in 0..height {
+            for x in 0..width {
+                let i = ((y * width + x) * 4) as usize;
+                let color = if x < width / 2 && y < height / 2 {
+                    [255, 0, 0, 255]
+                } else if x >= width / 2 && y < height / 2 {
+                    [0, 255, 0, 255]
+                } else if x < width / 2 {
+                    [0, 0, 255, 255]
+                } else {
+                    [255, 255, 0, 128]
+                };
+                rgba[i..i + 4].copy_from_slice(&color);
+            }
+        }
+        encode_rgba_png(width, height, &rgba).unwrap()
+    }
+
+    fn decode_png_rgba(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+        decoder.set_transformations(
+            png::Transformations::EXPAND
+                | png::Transformations::STRIP_16
+                | png::Transformations::ALPHA,
+        );
+        let mut reader = decoder.read_info().unwrap();
+        let size = reader.output_buffer_size().unwrap();
+        let mut buf = vec![0u8; size];
+        let info = reader.next_frame(&mut buf).unwrap();
+        (info.width, info.height, buf)
     }
 
     #[test]
