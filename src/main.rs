@@ -19,6 +19,9 @@ use gpui::{
 };
 
 fn main() {
+    // 日志版：初始化日志文件、panic 钩子与原生异常捕获（正常版不落盘）。
+    backend::applog::init();
+
     // 命令行清理开发期跑测试遗留的 km-* 临时目录（不启动 GUI）。
     // 每次 cargo test 后调用，避免测试残留把系统临时目录塞满。
     if std::env::args().any(|a| a == "--cleanup-temp") {
@@ -73,10 +76,17 @@ fn main() {
     // 首帧之前就定好全局色板；圆形揭示窗口再用线程局部覆盖渲染目标主题。
     theme::set_silk_theme(backend::config::last_game().eq_ignore_ascii_case("silksong"));
 
+    // gpui 在 Windows 上默认用 DirectComposition（窗口带 WS_EX_NOREDIRECTIONBITMAP），
+    // 合成层会盖住子 HWND，插件 WebView2 嵌进来后整块空白。改用普通 HWND swapchain，
+    // 子窗口才能正常显示在内容区。
+    #[cfg(windows)]
+    std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "1");
+
     // 后台清理历史遗留的 km-* 临时目录（主要来自 cargo test 的测试残留），
     // 避免系统临时目录越积越多、占满 C 盘。永久删除，不进回收站。
     std::thread::spawn(cleanup_stale_temp_dirs);
 
+    backend::applog::info("创建主窗口…");
     Application::new().with_assets(assets::Assets).run(|cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
         let window = cx
@@ -94,6 +104,7 @@ fn main() {
                 |_, cx| cx.new(|cx| app::AppRoot::new(cx)),
             )
             .expect("failed to open KnightModder window");
+        backend::applog::info("主窗口已创建，开始启动流程");
 
         // 启动就落在「在线模组」页时自动拉目录（建窗之后再触发，实体已就绪）
         window
@@ -104,6 +115,7 @@ fn main() {
         text_area::bind_keys(cx);
         app::bind_ctrl_a(cx, &window);
         cx.activate(true);
+        backend::applog::info("主界面启动完成");
     });
     // 主窗口全部关闭后，把还开着的扫码登录窗口一并收掉
     backend::quark_login::shutdown_all();

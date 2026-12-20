@@ -21,7 +21,7 @@ use crate::state::DownloadTask;
 use crate::theme::*;
 
 /// 描边图标（16×16 SVG，颜色走 `currentColor`）。
-pub fn icon(name: &'static str, size: f32, color: u32) -> Svg {
+pub fn icon(name: &str, size: f32, color: u32) -> Svg {
     gpui::svg()
         .path(format!("icons/{name}.svg"))
         .w(px(size))
@@ -418,6 +418,15 @@ pub fn dot(color: u32) -> Div {
         .flex_shrink_0()
 }
 
+/// 通过 / 已应用状态圆点：固定使用空洞骑士的绿色，丝之歌主题下不映射成莓果粉。
+pub fn ok_dot() -> Div {
+    div()
+        .size(px(6.))
+        .rounded_full()
+        .bg(raw_rgb(SUCCESS))
+        .flex_shrink_0()
+}
+
 /// 彩色首字方块：没有封面图时当占位图标用。
 pub fn icon_tile(text: impl Into<gpui::SharedString>, size: f32) -> Div {
     div()
@@ -513,6 +522,8 @@ pub fn tag(text: impl Into<gpui::SharedString>) -> Div {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Btn {
     Primary,
+    /// 蓝底白字的强主按钮（插件中心「打开插件」）：40px 高、10px 圆角。
+    Open,
     Install,
     Success,
     Subtle,
@@ -555,6 +566,19 @@ fn btn_surface(kind: Btn) -> Div {
                 s.bg(rgb(ACCENT_SOFT_HOVER))
                     .border_color(rgb(ACCENT_SOFT_HOVER))
                     .text_color(rgb(TEXT))
+            }),
+        Btn::Open => base
+            .h(px(40.))
+            .rounded(px(10.))
+            .bg(rgb(INSTALL_BG))
+            .border_1()
+            .border_color(rgb(INSTALL_BG))
+            .text_color(rgb(0xFFFFFF))
+            .font_weight(FontWeight::SEMIBOLD)
+            .hover(|s| {
+                s.bg(rgb(INSTALL_BG_HOVER))
+                    .border_color(rgb(INSTALL_BG_HOVER))
+                    .text_color(rgb(0xFFFFFF))
             }),
         Btn::Install => base
             .bg(rgb(INSTALL_BG))
@@ -648,6 +672,7 @@ pub fn btn(text: impl Into<gpui::SharedString>, kind: Btn) -> Div {
 fn btn_icon_color(kind: Btn) -> u32 {
     match kind {
         Btn::Primary => ACCENT_HOVER,
+        Btn::Open => 0xFFFFFF,
         Btn::Install => 0xFFFFFF,
         Btn::Success => TEXT_FAINT,
         Btn::Warning => 0xFFFFFF,
@@ -662,7 +687,7 @@ fn btn_icon_color(kind: Btn) -> u32 {
 /// 带图标的按钮（图标在左）。
 pub fn btn_icon(
     text: impl Into<gpui::SharedString>,
-    icon_name: &'static str,
+    icon_name: &str,
     kind: Btn,
 ) -> Div {
     let color = btn_icon_color(kind);
@@ -1173,6 +1198,7 @@ mod tests {
         let block = &code[start..end];
         let names = [
             "Btn::Primary",
+            "Btn::Open",
             "Btn::Install",
             "Btn::Success",
             "Btn::Warning",
@@ -1195,7 +1221,7 @@ mod tests {
                 && !block.contains("INSTALLED_FG"),
             "按钮不得使用渐变或旧绿底令牌"
         );
-        for index in 0..9 {
+        for index in 0..names.len() {
             let name = names[index];
             let end_ix = positions.get(index + 1).copied().unwrap_or(block.len());
             let variant = &block[positions[index]..end_ix];
@@ -1204,7 +1230,7 @@ mod tests {
         }
         let dark_semantic = [
             (0usize, "ACCENT_SOFT", "ACCENT_HOVER", "ACCENT_SOFT_HOVER"),
-            (4usize, "DANGER_SOFT", "DANGER", "DANGER_SOFT_HOVER"),
+            (5usize, "DANGER_SOFT", "DANGER", "DANGER_SOFT_HOVER"),
         ];
         for (index, bg, fg, hover_bg) in dark_semantic {
             let name = names[index];
@@ -1222,7 +1248,8 @@ mod tests {
         }
         let solid = [
             (1usize, "INSTALL_BG", "INSTALL_BG_HOVER"),
-            (3usize, "WARNING_BTN_BG", "WARNING_BTN_BG_HOVER"),
+            (2usize, "INSTALL_BG", "INSTALL_BG_HOVER"),
+            (4usize, "WARNING_BTN_BG", "WARNING_BTN_BG_HOVER"),
         ];
         for (index, bg, hover_bg) in solid {
             let name = names[index];
@@ -1238,33 +1265,33 @@ mod tests {
                 "{name} 悬停应提亮实色底"
             );
         }
-        let success = &block[positions[2]..positions[3]];
+        let success = &block[positions[3]..positions[4]];
         assert!(
             success.contains(".bg(rgb(RAISED))")
                 && success.contains(".border_color(rgb(BORDER))")
                 && success.contains(".text_color(rgb(TEXT_FAINT))"),
             "已安装应沿用禁用按钮配色（RAISED 底 + BORDER 边 + TEXT_FAINT 字）"
         );
-        let subtle = &block[positions[5]..positions[6]];
+        let subtle = &block[positions[6]..positions[7]];
         assert!(
             subtle.contains(".bg(rgb(RAISED))") && subtle.contains(".text_color(rgb(TEXT))"),
             "次级按钮应为深色实底 + 亮色文字"
         );
-        let control = &block[positions[6]..positions[7]];
+        let control = &block[positions[7]..positions[8]];
         assert!(
             control.contains(".bg(rgb(ACCENT_SOFT))")
                 && control.contains(".border_color(rgb(ACCENT))")
                 && control.contains(".text_color(rgb(ACCENT_HOVER))"),
             "暂停 / 取消控制按钮应为 ACCENT_SOFT 底 + ACCENT 描边 + ACCENT_HOVER 字，不能和背景同色"
         );
-        let ghost = &block[positions[7]..positions[8]];
+        let ghost = &block[positions[8]..positions[9]];
         assert!(
             ghost.contains(".bg(rgb(PANEL))")
                 && ghost.contains(".border_color(rgb(BORDER_STRONG))")
                 && ghost.contains(".text_color(rgb(TEXT_MUTED))"),
             "取消 / 次要按钮必须有可见的深色底和描边，不能透明融进背景"
         );
-        let ghost_plain = &block[positions[8]..block.len()];
+        let ghost_plain = &block[positions[9]..block.len()];
         assert!(
             ghost_plain.contains(".bg(rgb(PANEL))")
                 && ghost_plain.contains(".border_color(rgb(PANEL))")
@@ -1286,6 +1313,7 @@ mod tests {
         let icon_block = &code[icon_start..icon_end];
         for needle in [
             "Btn::Primary => ACCENT_HOVER",
+            "Btn::Open => 0xFFFFFF",
             "Btn::Install => 0xFFFFFF",
             "Btn::Success => TEXT_FAINT",
             "Btn::Warning => 0xFFFFFF",

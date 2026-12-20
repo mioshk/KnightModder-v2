@@ -8,8 +8,8 @@ use std::path::Path;
 
 use crate::backend::net::DownloadControl;
 use crate::backend::{
-    api, config, favorites, mods, net, online_install, paths, profile_store, profiles, thunderstore,
-    version, videos,
+    api, config, favorites, mods, net, online_install, paths, plugins, profile_store, profiles,
+    thunderstore, version, videos,
 };
 use crate::backend::{MsgLevel, Msg};
 
@@ -160,6 +160,32 @@ pub enum Filter {
     Noted,
     /// 本地模组筛选：在线目录里有新版本（追加在末尾，避免改动前四档的 chip id）。
     Outdated,
+}
+
+/// 插件中心的两个独立页面：商店（可扫码下载）与我的插件（已安装）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[repr(usize)]
+pub enum PluginTab {
+    #[default]
+    Store,
+    Installed,
+}
+
+/// DLL 插件通过通用 install_mods 发起的一次批量安装；宿主只按 op_id 跟踪，不认识具体插件。
+#[derive(Clone, Debug, Default)]
+pub struct PluginOp {
+    pub plugin_id: String,
+    pub op_id: String,
+    pub task_keys: Vec<String>,
+    pub done: u64,
+    pub total: u64,
+    pub stage: String,
+}
+
+impl PluginOp {
+    pub fn is_active(&self) -> bool {
+        !self.task_keys.is_empty()
+    }
 }
 
 /// 两个在线模组页共用的“安装状态”筛选：全部 / 已安装 / 未安装 / 有更新。
@@ -597,6 +623,28 @@ impl SilkState {
         pending
     }
 
+    /// 把本地缓存里原文仍一致的列表译文灌回内存：重启或刷新后打开翻译模式直接有译文。
+    pub fn hydrate_list_translations(&mut self) {
+        let cache = crate::backend::translate_cache::load_list_cache();
+        for m in &self.mods {
+            let key = m.key();
+            let Some(entry) = cache.entries.get(&key) else {
+                continue;
+            };
+            if let Some(name) = &entry.name {
+                if name.src == m.name {
+                    self.translated_names.insert(key.clone(), name.text.clone());
+                }
+            }
+            if let Some(description) = &entry.description {
+                if description.src == m.description {
+                    self.translated_descriptions
+                        .insert(key.clone(), description.text.clone());
+                }
+            }
+        }
+    }
+
     fn matches_query(&self, m: &thunderstore::ThunderMod, query: &str) -> bool {
         m.name.to_ascii_lowercase().contains(query)
             || m.namespace.to_ascii_lowercase().contains(query)
@@ -770,7 +818,7 @@ pub struct AppState {
     pub log: Vec<LogLine>,
     /// 底部日志坞是否展开（所有页面共用）
     pub log_open: bool,
-    /// 短暂提示（例如日志已复制），2 秒后自动清除
+    /// 短暂提示（例如皮肤已安装、日志已复制），3 秒后自动清除
     pub toast: Option<String>,
     /// 弹窗 id 序列，保证异步结果不会替换后来的弹窗。
     pub dialog_seq: u64,
@@ -783,6 +831,15 @@ pub struct AppState {
     pub notice_expanded: HashSet<String>,
     /// 在线模组页「AI 找 Mod」右侧抽屉是否打开。
     pub ai_drawer_open: bool,
+    /// 外置 DLL 插件宿主：扫描到的插件与商店清单。
+    pub installed_plugins: Vec<plugins::PluginPackage>,
+    pub plugin_catalog: Vec<plugins::CatalogEntry>,
+    pub plugin_tab: PluginTab,
+    /// 当前在软件窗口内打开的 DLL 插件，以及它返回的界面描述与操作反馈。
+    pub active_plugin: Option<plugins::PluginPackage>,
+    pub plugin_view: Option<plugins::PluginView>,
+    /// 通用插件操作进度：key 为 plugin_id + op_id，宿主不认识任何具体插件。
+    pub plugin_ops: HashMap<String, PluginOp>,
     /// 精彩视频：云端视频列表、分类、搜索词、分类筛选与已展示数量（无限滚动）。
     pub videos: Vec<videos::Video>,
     pub video_categories: Vec<String>,
@@ -1062,6 +1119,12 @@ impl AppState {
             notice_open: false,
             notice_expanded: HashSet::new(),
             ai_drawer_open: false,
+            installed_plugins: Vec::new(),
+            plugin_catalog: Vec::new(),
+            plugin_tab: PluginTab::Store,
+            active_plugin: None,
+            plugin_view: None,
+            plugin_ops: HashMap::new(),
             videos: video_board.videos,
             video_categories: video_board.categories,
             video_submit_url: video_board.submit_url,
@@ -1115,10 +1178,18 @@ impl AppState {
     }
 
     pub fn log(&mut self, level: LogLevel, text: impl Into<String>) {
+        let text = text.into();
+        let level_tag = match level {
+            LogLevel::Info => "信息",
+            LogLevel::Success => "完成",
+            LogLevel::Warning => "提示",
+            LogLevel::Error => "失败",
+        };
+        crate::backend::applog::ui_log(level_tag, &text);
         self.log.push(LogLine {
             time: crate::backend::now_hms(),
             level,
-            text: text.into(),
+            text,
         });
         if self.log.len() > 200 {
             self.log.remove(0);
@@ -1157,6 +1228,7 @@ impl AppState {
     pub fn refresh(&mut self) {
         self.game_path = config::game_path();
         self.silksong_game_path = config::silksong_game_path();
+        self.refresh_plugins();
         if self.is_silksong() {
             self.refresh_silk_installed();
             return;
@@ -1165,6 +1237,13 @@ impl AppState {
         let api_enabled = api::is_enabled(&self.game_path);
         self.set_api_enabled(api_enabled);
         self.refresh_mods();
+    }
+
+    /// 重新扫描 KnightModder.exe 所在目录下的 Plugins，插件与游戏目录无关。
+    pub fn refresh_plugins(&mut self) {
+        let game = if self.is_silksong() { "ss" } else { "hk" };
+        self.installed_plugins = plugins::load_installed(game);
+        self.plugin_catalog = plugins::load_catalog();
     }
 
     pub fn refresh_silk_installed(&mut self) {
@@ -1313,6 +1392,11 @@ impl AppState {
     /// 不再有普通模式，失败时返回错误由调用方记日志。
     pub fn ensure_hollow_profile_layout(&mut self) -> Result<(), String> {
         if self.game_path.trim().is_empty() {
+            return Ok(());
+        }
+        // 路径不是有效的 1.5.78 游戏目录时绝不创建方案目录，避免在错误路径下留下
+        // 空的 hollow_knight_Data/Managed 诱饵，反过来干扰后续版本校验。
+        if !version::check(&self.game_path).ok {
             return Ok(());
         }
         if self.hollow_profiles.is_empty() {

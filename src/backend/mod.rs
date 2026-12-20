@@ -4,6 +4,7 @@
 //! 界面层拿到 `Result` 后自己决定怎么写日志、怎么弹提示。
 
 pub mod api;
+pub mod applog;
 pub mod art;
 pub mod clipboard_image;
 pub mod config;
@@ -16,6 +17,8 @@ pub mod notices;
 pub mod thunderstore;
 pub mod online_install;
 pub mod paths;
+pub mod plugins;
+pub mod plugin_web;
 pub mod profile_store;
 pub mod profiles;
 pub mod quark;
@@ -23,6 +26,7 @@ pub mod refs;
 pub mod quark_login;
 pub mod steam;
 pub mod translate;
+pub mod translate_cache;
 pub mod version;
 pub mod videos;
 

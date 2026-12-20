@@ -76,7 +76,9 @@ pub fn check(game_path: &str) -> Check {
     if !game_exe(root).is_file() {
         return Check::fail(
             "路径不是游戏目录",
-            format!("在 {game_path} 下没找到 hollow_knight.exe，请选择游戏根目录。"),
+            format!(
+                "在 {game_path} 下没找到游戏主程序（hollow_knight.exe 或 Hollow Knight.exe），请选择游戏根目录。"
+            ),
         );
     }
 
@@ -84,7 +86,7 @@ pub fn check(game_path: &str) -> Check {
     if !marker.is_file() {
         return Check::fail(
             "无法确认游戏版本",
-            "未找到 hollow_knight_Data/globalgamemanagers，无法确认游戏版本。请确认游戏路径指向完整的《空洞骑士》安装目录。",
+            "未找到 hollow_knight_Data/globalgamemanagers（GOG 版为 Hollow Knight_Data/globalgamemanagers），无法确认游戏版本。请确认游戏路径指向完整的《空洞骑士》安装目录。",
         );
     }
 
@@ -126,5 +128,28 @@ mod tests {
             assert_ne!(result.message, FAIL_HINT);
             assert_ne!(result.detail, FAIL_HINT);
         }
+    }
+
+    #[test]
+    fn gog_layout_passes_directory_check() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "km-version-gog-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("Hollow Knight_Data")).unwrap();
+        std::fs::write(root.join("Hollow Knight.exe"), b"exe").unwrap();
+        std::fs::write(root.join("Hollow Knight_Data/globalgamemanagers"), b"data").unwrap();
+        let result = check(&root.to_string_lossy());
+        assert_ne!(result.message, "路径不是游戏目录");
+        assert!(
+            !result.detail.contains("没找到游戏主程序"),
+            "GOG 版 Hollow Knight.exe 不能被当成非游戏目录: {}",
+            result.detail
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

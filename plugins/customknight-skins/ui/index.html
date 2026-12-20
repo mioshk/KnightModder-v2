@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>空洞骑士皮肤一键安装</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="page">
+    <div class="content" id="content">
+      <div class="hero">
+        <div class="hero-glow"></div>
+        <div class="hero-row">
+          <span class="hero-icon" id="hero-icon"></span>
+          <div class="hero-text">
+            <div class="hero-title">空洞骑士皮肤一键安装</div>
+            <div class="hero-subtitle" id="hero-subtitle"></div>
+          </div>
+          <div class="hero-trailing" id="hero-trailing"></div>
+        </div>
+      </div>
+
+      <div class="action-card">
+        <div class="action-icon" id="action-icon"></div>
+        <div class="action-text">
+          <div class="action-title">添加新皮肤</div>
+          <div class="action-subtitle">选 .zip / .7z / .rar</div>
+        </div>
+        <div class="action-buttons">
+          <button type="button" class="btn btn-subtle" id="btn-index"></button>
+          <button type="button" class="btn btn-install btn-pick" id="btn-pick">选择压缩包…</button>
+        </div>
+      </div>
+
+      <div class="list">
+        <div class="list-head">
+          <span>我的皮肤</span>
+          <button type="button" class="btn btn-ghost btn-refresh" id="btn-refresh" title="刷新皮肤列表">刷新</button>
+        </div>
+        <div class="grid" id="grid"></div>
+        <div class="empty" id="empty" hidden>暂无内容</div>
+      </div>
+    </div>
+
+    <div class="toast" id="toast" hidden></div>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>

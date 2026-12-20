@@ -21,8 +21,9 @@ const ICONS: &[(&str, &[u8])] = icon_set![
     "alert", "bell", "book", "box", "check", "chevron", "chevron-down", "chevron-up", "clock",
     "cloud", "code", "close", "coin", "copy", "download", "external", "file", "folder", "grid",
     "home", "image", "install", "key",
-    "link", "pause", "pin", "play", "power", "refresh", "save", "shield", "sliders", "sparkle",
-    "star", "star-fill", "swap", "trash", "user", "plus", "edit", "layers",
+    "link", "pause", "pin", "play", "power", "refresh", "save", "share", "shield", "sliders", "sparkle",
+    "star", "star-fill", "swap", "trash", "user", "plus", "edit", "layers", "upload", "yuque",
+    "arrow-left",
 ];
 
 const ART: &[(&str, &[u8])] = &[
@@ -144,7 +145,12 @@ mod tests {
             .unwrap()
             .expect("通知中心铃铛图标缺失");
         assert!(bell.starts_with(b"<svg"));
-        for dead in ["bolt", "github", "search", "upload"] {
+        let upload = assets
+            .load("icons/upload.svg")
+            .unwrap()
+            .expect("上传图标缺失");
+        assert!(upload.starts_with(b"<svg"));
+        for dead in ["bolt", "github", "search"] {
             assert!(
                 assets.load(&format!("icons/{dead}.svg")).unwrap().is_none(),
                 "已废弃图标 {dead} 不应再注册"

@@ -36,7 +36,7 @@ pub fn launch(game_path: &str) -> Result<String, String> {
 
     let exe = game_exe(root);
     if !exe.is_file() {
-        return Err("未找到 hollow_knight.exe，请确认游戏路径设置正确".to_string());
+        return Err("未找到 hollow_knight.exe / Hollow Knight.exe，请确认游戏路径设置正确".to_string());
     }
     // 启动前先体检 UnityPlayer.dll：损坏或被替换成非法映像时，Windows 只会弹
     // 「0xc000012f / 没有被指定在 Windows 上运行」的天书错误。这里提前拦截并给出

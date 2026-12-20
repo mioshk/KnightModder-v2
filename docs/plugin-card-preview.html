@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>KnightModder · 插件中心 UI 预览（单卡片页 / 弹窗插件 / 皮肤安装器）</title>
+<style>
+/* ============================================================
+   KnightModder 插件中心 UI 预览（v3）
+   ① 单卡片页：商店与已装合并，未装=扫码+安装，已装=打开+卸载
+   ② 打开插件 = 弹窗（在软件窗口内，不是独立程序）
+   ③ 皮肤安装器界面：hero 横幅 + 左文右按钮安装条 + 三列皮肤卡片网格
+   颜色全部走 CSS 变量，对应 src/theme.rs 的 HK-01 / SS-01。
+   ============================================================ */
+:root, body[data-theme="hk"]{
+  --bg:#0A0C12; --bg-soft:#0D1018; --sidebar:#0C0F17;
+  --panel:#121722; --panel-hover:#18202E; --raised:#1B2333;
+  --border:#1F2836; --border-strong:#2E3A4E;
+  --text:#E9EEF8; --muted:#9AA7BF; --faint:#5F6C84;
+  --accent:#5B8CFF; --accent-hover:#7CA2FF; --accent-soft:#17243C; --accent-soft-h:#2B4376;
+  --success:#45C98C; --success-soft:#12291F; --success-soft-h:#215940;
+  --warning:#E9B04C; --warning-soft:#2B2314; --warning-btn:#E07B1F; --warning-btn-h:#F08E2E;
+  --violet:#9C7BFF; --violet-soft:#241C3D;
+  --cyan:#43D3E8; --cyan-soft:#102B33;
+  --orange:#F2995A; --orange-soft:#2C1E12;
+  --pink:#F07FB4; --pink-soft:#2C1624;
+  --teal:#3FD3C4; --teal-soft:#0F2A29;
+  --shadow:rgba(0,0,0,.28);
+}
+body[data-theme="ss"]{
+  --bg:#120B0E; --bg-soft:#170D11; --sidebar:#140B0F;
+  --panel:#1D1014; --panel-hover:#27151A; --raised:#2A171C;
+  --border:#341B21; --border-strong:#4A2830;
+  --text:#F7EDF0; --muted:#BCA4AB; --faint:#8C6E76;
+  --accent:#F2544E; --accent-hover:#FF746E; --accent-soft:#3A181D; --accent-soft-h:#712A2C;
+  --success:#EC6F8E; --success-soft:#2A1019; --success-soft-h:#5A2334;
+  --warning:#FF9A6B; --warning-soft:#2B1712; --warning-btn:#E0642F; --warning-btn-h:#F07B44;
+  --violet:#FF8A5B; --violet-soft:#331812;
+  --cyan:#72C6F2; --cyan-soft:#102331;
+  --orange:#FF9A6B; --orange-soft:#331912;
+  --pink:#EC6F8E; --pink-soft:#33131E;
+  --teal:#6FD6C6; --teal-soft:#112A27;
+  --shadow:rgba(0,0,0,.32);
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0}
+body{background:var(--bg);color:var(--text);font-family:"Microsoft YaHei UI","Segoe UI",sans-serif;font-size:13px;line-height:1.55;min-height:100vh;transition:background .25s,color .25s}
+
+.top{display:flex;align-items:center;justify-content:space-between;padding:16px 26px;border-bottom:1px solid var(--border);background:var(--bg-soft);position:sticky;top:0;z-index:20;gap:16px}
+.top h1{font-size:16px;margin:0;font-weight:600}
+.top .sub{color:var(--muted);font-size:11.5px;margin-top:2px}
+.switch{display:flex;gap:8px;flex-shrink:0}
+.switch button{font:inherit;font-size:12px;cursor:pointer;padding:6px 13px;border-radius:6px;border:1px solid var(--border-strong);background:var(--panel);color:var(--muted)}
+.switch button.on{background:var(--accent-soft);border-color:var(--accent);color:var(--text)}
+.wrap{max-width:1160px;margin:0 auto;padding:22px 26px 60px}
+
+/* 说明区 */
+.spec{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:16px 20px;margin-bottom:20px}
+.spec h2{font-size:13.5px;margin:0 0 10px;font-weight:600}
+.spec h2 .tag{font-size:10.5px;color:var(--accent);background:var(--accent-soft);padding:1px 8px;border-radius:4px;margin-left:8px;font-weight:400}
+table{width:100%;border-collapse:collapse;font-size:12px}
+th,td{text-align:left;padding:6px 10px;border-bottom:1px solid var(--border)}
+th{color:var(--muted);font-weight:500;width:120px;vertical-align:top}
+td code{color:var(--cyan);font-size:11.5px}
+.note{margin-top:11px;font-size:11.5px;color:var(--muted);border-left:2px solid var(--accent);padding-left:10px}
+.note strong{color:var(--text)}
+
+.sec-head{display:flex;align-items:baseline;gap:10px;margin:22px 0 13px}
+.sec-head h2{font-size:14px;margin:0;font-weight:600}
+.sec-head span{color:var(--faint);font-size:11.5px}
+
+/* ===== ① 单卡片页 ===== */
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:15px}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:13px;padding:17px;display:flex;flex-direction:column;gap:10px;transition:border-color .18s,background .18s,transform .18s,box-shadow .18s;position:relative}
+.card:hover{border-color:var(--accent);background:var(--panel-hover);transform:translateY(-2px);box-shadow:0 8px 22px var(--shadow)}
+.card-top{display:flex;align-items:flex-start;justify-content:space-between}
+.tile{width:46px;height:46px;border-radius:12px;background:var(--accent-soft);border:1px solid var(--border-strong);display:flex;align-items:center;justify-content:center}
+.tile svg{width:24px;height:24px;stroke:var(--accent-hover)}
+.badge{font-size:10.5px;padding:2px 8px;border-radius:4px;font-family:"Cascadia Mono",monospace;white-space:nowrap}
+.installed-flag{position:absolute;top:0;right:0;background:var(--success);color:#fff;font-size:10px;font-weight:600;padding:3px 10px;border-radius:0 12px 0 8px}
+.name{font-size:15px;font-weight:600;line-height:1.3}
+.desc{font-size:12px;color:var(--muted);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;min-height:36px}
+.tags{display:flex;flex-wrap:wrap;gap:6px}
+.chip{font-size:10.5px;padding:2px 8px;border-radius:10px;border:1px solid var(--border-strong);color:var(--muted);background:var(--raised)}
+.meta{display:flex;gap:11px;font-size:10.5px;color:var(--faint);font-family:"Cascadia Mono",monospace;border-top:1px solid var(--border);padding-top:10px}
+.meta .dot{opacity:.5}
+.card-actions{display:flex;gap:8px;margin-top:2px}
+
+/* 按钮 */
+.btn{display:flex;align-items:center;justify-content:center;gap:7px;height:36px;border-radius:8px;font-size:12.5px;font-weight:600;border:1px solid transparent;transition:filter .15s;cursor:pointer;font-family:inherit;white-space:nowrap}
+.btn svg{width:15px;height:15px}
+.btn.primary{background:var(--accent);color:#fff;flex:1}
+.btn.primary:hover{background:var(--accent-hover)}
+.btn.subtle{background:var(--accent-soft);color:var(--accent-hover);border-color:var(--accent);flex:1}
+.btn.subtle:hover{background:var(--accent-soft-h)}
+.btn.danger{background:var(--raised);color:var(--muted);border-color:var(--border-strong)}
+.btn.danger:hover{color:var(--pink);border-color:var(--pink)}
+.btn.small{height:28px;font-size:11px;padding:0 10px;flex:initial;border-radius:6px}
+
+.page-actions{display:flex;justify-content:flex-end;margin:-6px 0 16px}
+
+/* ===== ② 弹窗 ===== */
+.mask{display:none;position:fixed;inset:0;background:rgba(0,0,0,.66);z-index:50;align-items:center;justify-content:center;padding:24px;backdrop-filter:blur(3px)}
+.mask.on{display:flex}
+.modal{background:var(--panel);border:1px solid var(--border-strong);border-radius:15px;width:min(760px,100%);max-height:86vh;box-shadow:0 24px 64px rgba(0,0,0,.55);overflow:hidden;display:flex;flex-direction:column;animation:pop .2s ease}
+@keyframes pop{from{transform:translateY(10px) scale(.98);opacity:0}to{transform:none;opacity:1}}
+.modal-h{display:flex;align-items:center;gap:11px;padding:14px 18px;border-bottom:1px solid var(--border);background:var(--bg-soft);flex-shrink:0}
+.modal-h .tile{width:38px;height:38px;border-radius:10px}
+.modal-h .tile svg{width:20px;height:20px}
+.modal-h .t{flex:1}
+.modal-h .t b{font-size:14px}
+.modal-h .t span{display:block;color:var(--faint);font-size:10.5px;margin-top:1px}
+.modal-b{padding:18px;overflow-y:auto}
+
+/* 弹窗内的皮肤安装器 —— 有创意的排版 */
+.hero{margin-bottom:15px;padding:18px 20px;border-radius:13px;background:linear-gradient(120deg,var(--accent-soft),var(--violet-soft) 60%,var(--pink-soft));border:1px solid var(--accent);display:flex;align-items:center;gap:15px;position:relative;overflow:hidden}
+.hero:after{content:"";position:absolute;right:-30px;top:-40px;width:140px;height:140px;border-radius:50%;background:rgba(255,255,255,.05)}
+.hero .big{font-size:30px;line-height:1;z-index:1}
+.hero .tx{flex:1;z-index:1}
+.hero .tx b{font-size:15px}
+.hero .tx span{display:block;color:var(--muted);font-size:11.5px;margin-top:3px}
+.hero .stat{font-size:10.5px;padding:3px 9px;border-radius:5px;background:var(--success);color:#fff;white-space:nowrap;z-index:1}
+
+.install-row{display:flex;align-items:center;gap:13px;background:var(--bg-soft);border:1px dashed var(--border-strong);border-radius:11px;padding:14px 16px;margin-bottom:15px}
+.install-row .ic{width:42px;height:42px;border-radius:11px;background:var(--accent-soft);display:flex;align-items:center;justify-content:center;flex-shrink:0}
+.install-row .ic svg{width:22px;height:22px;stroke:var(--accent-hover)}
+.install-row .t{flex:1;min-width:0}
+.install-row .t b{font-size:13px;display:block}
+.install-row .t span{display:block;color:var(--muted);font-size:11.5px;margin-top:2px}
+.install-row .btn{flex-shrink:0}
+
+.skin-head{display:flex;align-items:center;justify-content:space-between;margin:4px 0 11px}
+.skin-head b{font-size:13.5px}
+.skin-head span{font-size:11px;color:var(--faint)}
+.skin-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+.skin{background:var(--bg-soft);border:1px solid var(--border);border-radius:11px;overflow:hidden;transition:border-color .18s,transform .18s}
+.skin:hover{border-color:var(--accent);transform:translateY(-2px)}
+.skin .cover{height:96px;display:flex;align-items:center;justify-content:center;position:relative}
+.skin .cover img{width:72px;height:72px;object-fit:contain;border-radius:14px;filter:drop-shadow(0 2px 6px rgba(0,0,0,.35))}
+.skin .cover .cnt{position:absolute;bottom:7px;right:8px;font-size:10px;color:#fff;background:rgba(0,0,0,.5);padding:1px 7px;border-radius:4px}
+.skin .m{padding:10px 11px;display:flex;flex-direction:column;gap:7px}
+.skin .m .sn{font-size:12.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.skin .m .btn{width:100%}
+
+.howto{margin-top:15px;background:var(--accent-soft);border:1px solid var(--accent);border-radius:8px;padding:10px 13px;font-size:11.5px;color:var(--muted);line-height:1.7}
+.howto b{color:var(--accent-hover)}
+
+/* 二维码弹窗 */
+.qr-mask{display:none;position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:60;align-items:center;justify-content:center;padding:20px}
+.qr-mask.on{display:flex}
+.qr-modal{background:var(--panel);border:1px solid var(--border-strong);border-radius:14px;width:min(400px,100%);box-shadow:0 24px 64px rgba(0,0,0,.5);overflow:hidden}
+.qr-modal-h{display:flex;align-items:center;justify-content:space-between;padding:13px 17px;border-bottom:1px solid var(--border)}
+.qr-modal-h b{font-size:14px}
+.qr-modal-b{padding:18px;display:flex;flex-direction:column;align-items:center;gap:11px;text-align:center}
+.qr-box{background:#fff;padding:10px;border-radius:10px;line-height:0}
+.qr-box img{width:180px;height:180px;display:block}
+.qr-modal-b .hint2{font-size:11.5px;color:var(--muted);line-height:1.7}
+
+.foot{margin-top:30px;font-size:11px;color:var(--faint);line-height:1.8}
+</style>
+</head>
+<body data-theme="hk">
+<div class="top">
+  <div>
+    <h1>插件中心 · UI 预览（v3）</h1>
+    <div class="sub">单卡片页（安装 / 打开 / 卸载）· 插件以弹窗打开 · 皮肤安装器全新排版</div>
+  </div>
+  <div class="switch">
+    <button id="hk" class="on" onclick="setTheme('hk')">空洞骑士（冷蓝）</button>
+    <button id="ss" onclick="setTheme('ss')">丝之歌（深红）</button>
+  </div>
+</div>
+
+<div class="wrap">
+<div class="spec">
+  <h2>本次改动<span class="tag">v3</span></h2>
+  <table>
+    <tr><th>单卡片页</th><td>去掉「插件商店 / 我的插件」两个 tab，只保留一个卡片网格；未装卡片只有<b>扫码下载</b>，已装卡片显示<b>打开插件 + 卸载</b>，右上角统一一个<b>+ 安装插件</b>入口。</td></tr>
+    <tr><th>统一安装</th><td>只有右上角的「+ 安装插件」会弹系统文件框选 <code>.dll</code> 或含 dll 的 <code>.zip</code>（已修正 <code>directories=false</code>，zip 不再被过滤）。卡片上不放安装按钮，装完卡片即时变已装态。</td></tr>
+    <tr><th>去掉角标</th><td>卡片右上角不再显示「效率工具 / 外观美化 / 存档管理」这类分类标签，卡片更干净。</td></tr>
+    <tr><th>弹窗打开</th><td>点「打开插件」在软件窗口内弹窗显示插件界面（不是独立程序、不切页），DLL 返回界面描述，宿主渲染。</td></tr>
+    <tr><th>皮肤排版</th><td>不再是通长文字/按钮堆一列：<b>hero 横幅</b>（标题+状态）+ <b>左文右按钮安装条</b>（只写「选 .zip / .7z / .rar」）+ <b>三列皮肤卡片网格</b>。封面用每个皮肤文件夹自带的 <code>orbicon.png</code>（Custom Knight 的皮肤图标，最有辨识度）；没有 orbicon 的回退成固定小骑士帧。列表直接扫描 <code>Custom Knight/Skins</code> 目录，<b>插件装的 + 用户手动放的皮肤都会显示</b>。</td></tr>
+  </table>
+  <div class="note"><strong>提示：</strong>下面第一块是卡片页（中间那张卡是已装态，可点「打开插件」看弹窗效果），第二块是点开后皮肤插件的弹窗排版示意。二维码按钮可点。</div>
+</div>
+
+<!-- ===== ① 单卡片页 ===== -->
+<div class="page-actions"><button class="btn primary small" onclick="alertDemo()">+ 安装插件（选 zip/dll）</button></div>
+<div class="grid">
+
+  <div class="card">
+    <div class="card-top">
+      <div class="tile"><svg viewBox="0 0 24 24" fill="none" stroke-width="1.6" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.6 2.7 2.6 15.3 0 18M12 3c-2.6 2.7-2.6 15.3 0 18"/></svg></div>
+    </div>
+    <div class="name">快捷网页</div>
+    <div class="desc">内置实用网页 + 自定义网址，带前进/后退/刷新，把软件变成专属百宝箱。</div>
+    <div class="tags"><span class="chip">网页</span><span class="chip">书签</span><span class="chip">通用</span></div>
+    <div class="meta"><span>v1.0.0</span><span class="dot">·</span><span>通用</span></div>
+    <div class="card-actions">
+      <button class="btn subtle" onclick="openQR('快捷网页')">扫码下载</button>
+    </div>
+  </div>
+
+  <div class="card" id="skinCard">
+    <span class="installed-flag" id="skinFlag">✓ 已安装</span>
+    <div class="card-top">
+      <div class="tile"><svg viewBox="0 0 24 24" fill="none" stroke-width="1.6" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6 5.6 18.4"/></svg></div>
+    </div>
+    <div class="name">Custom Knight 皮肤安装器</div>
+    <div class="desc">选皮肤 zip 直接装进 Custom Knight 的 Skins 目录，换肤不求人。</div>
+    <div class="tags"><span class="chip">皮肤</span><span class="chip">Custom Knight</span><span class="chip">HK</span></div>
+    <div class="meta"><span>v2.0.0</span><span class="dot">·</span><span>HK</span></div>
+    <div class="card-actions" id="skinActions">
+      <button class="btn primary" onclick="openPlugin()">打开插件</button>
+      <button class="btn danger" onclick="uninstallDemo()">卸载</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-top">
+      <div class="tile"><svg viewBox="0 0 24 24" fill="none" stroke-width="1.6" stroke-linecap="round"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v7c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12v7c0 1.7 3.6 3 8 3s8-1.3 8-3v-7"/></svg></div>
+    </div>
+    <div class="name">存档编辑器</div>
+    <div class="desc">读取两款游戏存档位置，支持复制/转移/备份/编辑，写操作前自动备份。</div>
+    <div class="tags"><span class="chip">存档</span><span class="chip">备份</span><span class="chip">HK / SS</span></div>
+    <div class="meta"><span>v0.9.0</span><span class="dot">·</span><span>HK / SS</span></div>
+    <div class="card-actions">
+      <button class="btn subtle" onclick="openQR('存档编辑器')">扫码下载</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-top">
+      <div class="tile"><svg viewBox="0 0 24 24" fill="none" stroke-width="1.6" stroke-linecap="round"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg></div>
+    </div>
+    <div class="name">URL 一键装 Mod</div>
+    <div class="desc">粘贴 GitHub 仓库页或 Thunderstore 详情页，软件自动下载并安装对应 Mod。</div>
+    <div class="tags"><span class="chip">GitHub</span><span class="chip">Thunderstore</span></div>
+    <div class="meta"><span>v1.1.0</span><span class="dot">·</span><span>通用</span></div>
+    <div class="card-actions">
+      <button class="btn subtle" onclick="openQR('URL 一键装 Mod')">扫码下载</button>
+    </div>
+  </div>
+
+</div>
+
+<div class="foot">
+  对应源码：Page::Plugins / plugins_view（state.rs、pages/placeholder.rs）· DLL 宿主 plugins.rs（libloading）· 卡片 card()（widgets.rs）· 弹窗 overlay 范式（app.rs）· 主题色（theme.rs）。<br>
+  本页确认：单卡片页 + 卡片内安装/打开/卸载 + 插件弹窗 + 皮肤安装器新排版。确认后再落地 gpui 并打包。
+</div>
+</div>
+
+<!-- ===== ② 插件弹窗 ===== -->
+<div class="mask" id="pluginMask" onclick="if(event.target===this)closePlugin()">
+  <div class="modal">
+    <div class="modal-h">
+      <div class="tile"><svg viewBox="0 0 24 24" fill="none" stroke-width="1.6" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6 5.6 18.4"/></svg></div>
+      <div class="t"><b>Custom Knight 皮肤安装器</b><span>DLL 插件 · 界面在 KnightModder 窗口内渲染</span></div>
+      <span class="badge" style="color:var(--success);background:var(--success-soft)">DLL 插件</span>
+      <button class="x" onclick="closePlugin()" style="cursor:pointer;color:var(--faint);font-size:20px;line-height:1;background:none;border:0;font-family:inherit">×</button>
+    </div>
+    <div class="modal-b">
+      <!-- hero 横幅 -->
+      <div class="hero">
+        <div class="big">🎨</div>
+        <div class="tx"><b>Custom Knight 皮肤安装器</b><span>选一个皮肤压缩包，直接装进游戏 Skins 目录</span></div>
+        <div class="stat">✓ 已就绪</div>
+      </div>
+
+      <!-- 左文右按钮安装条 -->
+      <div class="install-row">
+        <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke-width="1.6" stroke-linecap="round"><path d="M12 16V4m0 0L8 8m4-4 4 4M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg></div>
+        <div class="t"><b>添加新皮肤</b><span>选 .zip / .7z / .rar</span></div>
+        <button class="btn primary small" onclick="pickDemo()">选择压缩包…</button>
+      </div>
+      <div class="note" id="pickNote" style="display:none;margin:0 0 14px">✓ 已装进 Skins 目录…</div>
+
+      <!-- 三列皮肤卡片网格 -->
+      <div class="skin-head"><b>我的皮肤</b><span>自动扫描 Skins 目录 · 插件装的 + 手动放的都显示</span></div>
+      <div class="skin-grid">
+        <div class="skin">
+          <div class="cover" style="background:linear-gradient(135deg,#3a2a6d,#6d3a8f)"><img src="../dist/SkinLibrary/03. 蝶展 by 薇洛薇洛薇/orbicon.png" alt="皮肤图标"><span class="cnt">12 张 PNG</span></div>
+          <div class="m"><div class="sn">蝶展 by 薇洛薇洛薇</div><button class="btn danger small" onclick="removeDemo(this)">移除皮肤</button></div>
+        </div>
+        <div class="skin">
+          <div class="cover" style="background:linear-gradient(135deg,#1f4d6d,#2a7a8f)"><img src="../dist/SkinLibrary/68. 小丑骑士 by Oscar/orbicon.png" alt="皮肤图标"><span class="cnt">8 张 PNG</span></div>
+          <div class="m"><div class="sn">小丑骑士 by Oscar</div><button class="btn danger small" onclick="removeDemo(this)">移除皮肤</button></div>
+        </div>
+        <div class="skin">
+          <div class="cover" style="background:linear-gradient(135deg,#6d3a4a,#a85a6a)"><img src="../dist/SkinLibrary/03. 蝶展 by 薇洛薇洛薇/orbicon.png" alt="皮肤图标"><span class="cnt">手动放入</span></div>
+          <div class="m"><div class="sn">手动放的皮肤（无 orbicon 时回退）</div><button class="btn danger small" onclick="removeDemo(this)">移除皮肤</button></div>
+        </div>
+      </div>
+
+      <div class="howto"><b>提示：</b>皮肤装进 <code>Custom Knight/Skins</code> 后，进游戏在 Mods → CustomKnight 里选中即可生效。移除会先备份为 <code>.bak-时间戳</code>，不会丢。</div>
+    </div>
+  </div>
+</div>
+
+<!-- 二维码弹窗 -->
+<div class="qr-mask" id="qrMask" onclick="if(event.target===this)closeQR()">
+  <div class="qr-modal">
+    <div class="qr-modal-h"><b id="qrTitle">扫码下载</b><button class="x" onclick="closeQR()" style="cursor:pointer;color:var(--faint);font-size:20px;line-height:1;background:none;border:0">×</button></div>
+    <div class="qr-modal-b">
+      <div class="qr-box"><img id="qrImg" alt="二维码"></div>
+      <div class="hint2">用手机夸克 App 扫码 → 转存 → 下载插件包，传回电脑后点卡片上的「安装」。</div>
+    </div>
+  </div>
+</div>
+
+<script>
+var QR_B64 = "iVBORw0KGgoAAAANSUhEUgAAASgAAAEoCAIAAABkZftOAAAFhklEQVR4nO3dMY4jNxBA0R1jL6DAge9/OAcO+gjyCTogQO4nu9+LF5JGOx8coFDsn+/3+wv4s/76w+8HCA8aTjwICA8CwoOA8CAgPAgIDwLCg4DwICA8CAgPAsKDgPAgIDwICA8CwoOA8CAgPAsKDgPAgIDwLCg4DwICA8CAgPAsKDgPAj8Xv0Gn7//+XWC679/p3z+0deZ9b6rPfXnunP3+Wdx4kFAeBAQHgSEBwHhQUB4EBAePHGOV81J7syay42+/uo52G6f86m/D7M48SAgPAgIDwLCg4DwICA8CAgP3jTHWz1XWT0XWj3Xqr7P3fblPof8Poxy4kFAeBAQHgSEBwHhQUB4EBAeBLab4+1mtz20t+3pPZUTDwLCg4DwICA8CAgPAsKDgPAgYI432eq51qz9tKfuuZ3CiQcB4UFAeBAQHgSEBwHhQUB4ENhujnfKXGjWfZWz9vFG33dUtXd3HfL7MMqJBwHhQUB4EBAeBIQHAeFBQHjwpjnebs9hGzXrnsnqHsvdPs/n8N+HUU48CAgPAsKDgPAgIDwICA8CwoPAz/f7Ld73GLvNqUbnaZWn7tHN4sSDgPAgIDwICA8CwoOA8CAgPHjiHK96Xlw171o936u+t9HXqVyTPv/qOaQTDwLCg4DwICA8CAgPAsKDgPAgsN3z8e5U90nu9jqr52bVXGuW3eaKd5x4EBAeBIQHAeFBQHgQEB4EhAdPnOOt3o86ZR9v9d5dNb/a7XseVX1vTjwICA8CwoOA8CAgPAgIDwLCg8B2z8db/Ry50/fWTtk3q+auVzRHHeXEg4DwICA8CAgPAsKDgPAgIDx40/Pxdtvv2u15d7vN606Zj51yX6gTDwLCg4DwICA8CAgPAsKDgPDgTft4u+3d7bYnVt1Heudt88zLPh48jz81ISA8CAgPAsKDgPAgIDwIHDPHWz3nOeX5e5XTv59r8Rx1lBMPAsKDgPAgIDwICA8CwoOA8CDwe/UbVHOS6r7E1fOu1fuHo/9+1ue5on3FihMPAsKDgPAgIDwICA8CwoOA8OCJc7zV+3ir758ctdu8aPU8bfX9nNdD571OPAgIDwLCg4DwICA8CAgPAsKDN83xZqmeU1ftGe52j+huc85rs7nuHSceBIQHAeFBQHgQEB4EhAcB4cGbno93521zqrfNx2a9/p1T5rFOPAgIDwLCg4DwICA8CAgPAsKDwPH7eKc/N+/0/cNZ7/uZNE+b9flXc+JBQHgQEB4EhAcB4UFAeBAQHjxxH6/aE1s9dzpln231Xtxu87HLvZrAHX9qQkB4EBAeBIQHAeFBQHgQ2O5ezd1Ue2ujZu2zVXPLO9U9qO7VhAfypyYEhAcB4UFAeBAQHgSEB0+8V3O3fa1qj2v0e1j9vVX/L9W88YruU73jxIOA8CAgPAgIDwLCg4DwICA8eNPz8aq5yinPeZv1eWbZbf/w2mwuN8qJBwHhQUB4EBAeCA/ewYkHAeHBm+Z4p9/rOPq+1f2No07fJ7wO+f6deBAQHgSEBwHhQUB4EBAeBIQHge3meLup9tCqvbvV915Wc7Nrs/meEw8CwoOA8CAgPAgIDwLCg4DwIGCO95C5UKX6eT+HPHfxjhMPAsKDgPAgIDwICA8CwoOA8CCw3RzvqfOu1XOw3b636n7UK9pjHOXEg4DwICA8CAgPAsKDgPAgIDx40xxvt7lKdc/kbnuAs+aBsz7nZ/G+n+fjwYv4UxMCwoOA8CAgPAgIDwLCg8DP9/st3hdezYkHAeFBQHgQEB4EhAcB4UFAeBAQHgSEBwHhQUB4EBAeBIQHAeFBQHgQEB4EhAcB4UFAeBAQHgSEBwHhQUB4EBAeBIQHAeFBQHgQEB4EhAcB4YHw4Ncr/A8SwS6y+cCqZgAAAABJRU5ErkJggg==";
+function setTheme(t){
+  document.body.setAttribute('data-theme', t);
+  document.getElementById('hk').classList.toggle('on', t==='hk');
+  document.getElementById('ss').classList.toggle('on', t==='ss');
+}
+function openQR(name){
+  document.getElementById('qrTitle').textContent = name + ' · 扫码下载';
+  document.getElementById('qrImg').src = 'data:image/png;base64,' + QR_B64;
+  document.getElementById('qrMask').classList.add('on');
+}
+function closeQR(){ document.getElementById('qrMask').classList.remove('on'); }
+function alertDemo(){ alert('预览：这里弹出系统文件选择框，选 .dll 或含 dll 的 .zip（已修正 zip 可见）。'); }
+function openPlugin(){ document.getElementById('pluginMask').classList.add('on'); }
+function closePlugin(){ document.getElementById('pluginMask').classList.remove('on'); }
+function pickDemo(){
+  var n=document.getElementById('pickNote'); n.style.display='block';
+  n.textContent='✓ 已识别皮肤文件夹，正在装进 Skins 目录…';
+  setTimeout(function(){ n.textContent='✓ 安装完成：皮肤已直接装进 Skins 卡片已刷新。'; },700);
+}
+function removeDemo(btn){
+  var card=btn.closest('.skin'); card.style.opacity='.4'; card.style.transform='scale(.96)';
+  setTimeout(function(){ card.style.display='none'; },300);
+}
+function uninstallDemo(){
+  document.getElementById('skinFlag').style.display='none';
+  document.getElementById('skinActions').innerHTML='<button class="btn subtle" onclick="openQR(\'Custom Knight 皮肤安装器\')">扫码下载</button>';
+}
+document.addEventListener('keydown', function(e){ if(e.key==='Escape'){ closeQR(); closePlugin(); } });
+</script>
+</body>
+</html>

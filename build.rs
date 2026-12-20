@@ -12,6 +12,7 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/modlinks_upstream.json");
     println!("cargo:rerun-if-changed=src/app.rs");
     println!("cargo:rerun-if-env-changed=KM_SKIP_ICON");
+    println!("cargo:rerun-if-env-changed=KM_LOG_BUILD");
 
     // 仅用于跳过图标资源编译的验证场景，正常构建不会设置这个变量。
     if env::var_os("KM_SKIP_ICON").is_some() {
@@ -95,7 +96,11 @@ END
     }
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
-    println!("cargo:rustc-link-lib=dylib=resource");
+    // 直接把 rc.exe 生成的 COFF 资源对象作为链接输入传给 bin，确保图标/版本嵌入 exe。
+    println!(
+        "cargo:rustc-link-arg-bins={}",
+        rc_output.display()
+    );
 }
 
 #[cfg(windows)]

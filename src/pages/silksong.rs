@@ -2553,7 +2553,7 @@ mod tests {
             "pub fn maybe_auto_translate_silk_local",
             "read_local_readme_with_path(&self.state.game_path, name)",
             "read_installed_readme(&self.state.silksong_game_path, &record)",
-            "translate_markdown(&body)",
+            "translate_markdown_cached(&body)",
         ] {
             assert!(app.contains(needle), "app.rs 缺少本地 README/翻译逻辑: {needle}");
         }

@@ -176,7 +176,7 @@ fn ensure_mods_dir(game_path: &str) -> Result<PathBuf, String> {
     let root = Path::new(game_path);
     if !crate::backend::steam::is_hollow_root(root) {
         return Err(format!(
-            "游戏目录无效：没有找到 hollow_knight.exe（{}）。请重新选择《空洞骑士》根目录。",
+            "游戏目录无效：没有找到 hollow_knight.exe / Hollow Knight.exe（{}）。请重新选择《空洞骑士》根目录。",
             root.display()
         ));
     }

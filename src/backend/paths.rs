@@ -32,8 +32,53 @@ pub fn same_path(a: &str, b: &str) -> bool {
     normalize(trim_tail(a)).to_lowercase() == normalize(trim_tail(b)).to_lowercase()
 }
 
+fn normalized_name(name: &str) -> String {
+    name.chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect()
+}
+
+/// 真正的 Unity 数据目录必须至少有一个标志性文件；只有空 Managed 的诱饵目录不算。
+fn looks_like_unity_data_dir(path: &Path) -> bool {
+    path.join("globalgamemanagers").is_file()
+        || path.join("Managed").join("Assembly-CSharp.dll").is_file()
+}
+
+/// `.data` 目录：Steam 版叫 `hollow_knight_Data`，GOG 版叫 `Hollow Knight_Data`。
+/// 优先选真正包含游戏数据的目录：之前误建的空 `hollow_knight_Data` 不能再抢占
+/// GOG 的 `Hollow Knight_Data`，否则版本校验会去空目录找 globalgamemanagers。
 pub fn data_dir(game: &Path) -> PathBuf {
-    game.join("hollow_knight_Data")
+    let standard = game.join("hollow_knight_Data");
+    let alt = game.join("Hollow Knight_Data");
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for path in [standard.clone(), alt.clone()] {
+        if path.is_dir() && !candidates.iter().any(|p| p == &path) {
+            candidates.push(path);
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(game) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if normalized_name(&name) == "hollowknightdata"
+                && !candidates.iter().any(|p| p == &path)
+            {
+                candidates.push(path);
+            }
+        }
+    }
+    if let Some(real) = candidates.iter().find(|p| looks_like_unity_data_dir(p)) {
+        return real.clone();
+    }
+    if let Some(first) = candidates.first() {
+        return first.clone();
+    }
+    standard
 }
 
 pub fn managed_dir(game: &Path) -> PathBuf {
@@ -214,7 +259,37 @@ pub fn migrate_game_data_files(game: &Path) {
     }
 }
 
+/// 游戏主程序：Steam 版是 `hollow_knight.exe`，GOG 版是 `Hollow Knight.exe`（带空格）。
+/// 按大小写/空格/下划线不敏感匹配，找不到时退回标准名。
 pub fn game_exe(game: &Path) -> PathBuf {
+    for name in ["hollow_knight.exe", "Hollow Knight.exe"] {
+        let candidate = game.join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(game) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let is_exe = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+            if !is_exe {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            // 只认空洞骑士主程序，排除 Hollow Knight Silksong.exe 等。
+            if normalized_name(stem) == "hollowknight" {
+                return path;
+            }
+        }
+    }
     game.join("hollow_knight.exe")
 }
 
@@ -227,4 +302,57 @@ pub fn builtin(name: &str) -> Option<PathBuf> {
         root.join("_internal").join("assets").join("builtin").join(name),
     ];
     candidates.into_iter().find(|p| p.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_game(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "km-paths-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn finds_gog_hollow_knight_exe_and_data_dir() {
+        let root = temp_game("gog");
+        std::fs::create_dir_all(root.join("Hollow Knight_Data/Managed")).unwrap();
+        std::fs::write(root.join("Hollow Knight.exe"), b"exe").unwrap();
+        assert_eq!(game_exe(&root), root.join("Hollow Knight.exe"));
+        assert_eq!(data_dir(&root), root.join("Hollow Knight_Data"));
+        assert_eq!(managed_dir(&root), root.join("Hollow Knight_Data/Managed"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ignores_stray_empty_data_dir_when_gog_data_exists() {
+        let root = temp_game("gog-decoy");
+        std::fs::create_dir_all(root.join("Hollow Knight_Data/Managed")).unwrap();
+        std::fs::write(root.join("Hollow Knight_Data/globalgamemanagers"), b"data").unwrap();
+        // 之前误建的空 hollow_knight_Data 只有 Managed/Mods，不能抢占 GOG 的真实数据目录。
+        std::fs::create_dir_all(root.join("hollow_knight_Data/Managed/Mods")).unwrap();
+        std::fs::write(root.join("Hollow Knight.exe"), b"exe").unwrap();
+        assert_eq!(data_dir(&root), root.join("Hollow Knight_Data"));
+        assert_eq!(managed_dir(&root), root.join("Hollow Knight_Data/Managed"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prefers_steam_names_when_present() {
+        let root = temp_game("steam");
+        std::fs::create_dir_all(root.join("hollow_knight_Data")).unwrap();
+        std::fs::write(root.join("hollow_knight.exe"), b"exe").unwrap();
+        assert_eq!(game_exe(&root), root.join("hollow_knight.exe"));
+        assert_eq!(data_dir(&root), root.join("hollow_knight_Data"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

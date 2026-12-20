@@ -6,6 +6,7 @@
 //! 轻则样式丢失，重则链接和图片全部失效。
 
 use std::collections::HashMap;
+use std::io::Read;
 
 use regex::{Captures, Regex};
 use serde_json::Value;
@@ -13,6 +14,11 @@ use serde_json::Value;
 const TRANSLATE_URL: &str = "https://edge.microsoft.com/translate/translatetext";
 const MAX_CHARS: usize = 4000;
 const MAX_BATCH: usize = 20;
+/// Edge 翻译接口单次请求总字符上限约 5 万，超出直接返回 400
+/// （Request exceeds the maximum allowed translation size）。
+/// 这里按 2 万字符 / 50 条分段，给占位符和 JSON 留足余量。
+const MAX_REQUEST_CHARS: usize = 20_000;
+const MAX_REQUEST_ITEMS: usize = 50;
 const TARGET: &str = "zh-Hans";
 
 /// 翻译 Markdown；失败时返回错误，调用方负责保留原文并提示用户。
@@ -33,38 +39,115 @@ pub fn translate_markdown(markdown: &str) -> Result<String, String> {
         }
     }
 
-    let mut out = Vec::new();
+    let chunks = chunk_lines(&lines);
+    let mut starts = Vec::with_capacity(chunks.len());
     let mut consumed = 0;
-    for chunk in chunk_lines(&lines) {
-        let start = consumed;
+    for chunk in &chunks {
+        starts.push(consumed);
         consumed += chunk.len();
-        if !chunk.iter().any(|line| !line.trim().is_empty()) {
-            out.extend(chunk);
-            continue;
-        }
-        let translated = post_batch(&[chunk.join("\n")])?
-            .into_iter()
-            .next()
-            .unwrap_or_default();
-        let mut parts: Vec<String> = translated.split('\n').map(str::to_string).collect();
-        if parts.len() == chunk.len() {
-            for (offset, part) in parts.iter_mut().enumerate() {
-                if let Some(mark) = wraps.get(&(start + offset)) {
-                    let inner: String = part
-                        .chars()
-                        .filter(|ch| *ch != '*' && *ch != '_')
-                        .collect();
-                    let inner = inner.trim();
-                    if !inner.is_empty() {
-                        *part = format!("{mark}{inner}{mark}");
-                    }
+    }
+    let chunk_results = if chunks.len() <= 1 {
+        chunks
+            .iter()
+            .enumerate()
+            .map(|(index, chunk)| translate_markdown_chunk(chunk, starts[index], &wraps))
+            .collect::<Vec<_>>()
+    } else {
+        translate_chunks_parallel(&chunks, &starts, &wraps)
+    };
+    let mut out = Vec::new();
+    for part in chunk_results {
+        out.extend(part?);
+    }
+    Ok(finalize_translation(out.join("\n"), &store))
+}
+
+/// 把一个 Markdown 行块送译并还原整行强调标记。
+fn translate_markdown_chunk(
+    chunk: &[String],
+    start: usize,
+    wraps: &HashMap<usize, String>,
+) -> Result<Vec<String>, String> {
+    if !chunk.iter().any(|line| !line.trim().is_empty()) {
+        return Ok(chunk.to_vec());
+    }
+    let translated = post_batch(&[chunk.join("\n")])?
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    let mut parts: Vec<String> = translated.split('\n').map(str::to_string).collect();
+    if parts.len() == chunk.len() {
+        for (offset, part) in parts.iter_mut().enumerate() {
+            if let Some(mark) = wraps.get(&(start + offset)) {
+                let inner: String = part
+                    .chars()
+                    .filter(|ch| *ch != '*' && *ch != '_')
+                    .collect();
+                let inner = inner.trim();
+                if !inner.is_empty() {
+                    *part = format!("{mark}{inner}{mark}");
                 }
             }
         }
-        out.extend(parts);
     }
+    Ok(parts)
+}
 
-    Ok(finalize_translation(out.join("\n"), &store))
+/// 长文分段并发请求（最多 4 路），按原顺序拼回，比逐段串行快数倍。
+fn translate_chunks_parallel(
+    chunks: &[Vec<String>],
+    starts: &[usize],
+    wraps: &HashMap<usize, String>,
+) -> Vec<Result<Vec<String>, String>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const WORKERS: usize = 4;
+    let next = AtomicUsize::new(0);
+    let results: Vec<Result<Vec<String>, String>> = std::thread::scope(|scope| {
+        let workers = chunks.len().min(WORKERS);
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(scope.spawn(|| {
+                let mut local = Vec::new();
+                loop {
+                    let index = next.fetch_add(1, Ordering::SeqCst);
+                    if index >= chunks.len() {
+                        break;
+                    }
+                    let result =
+                        translate_markdown_chunk(&chunks[index], starts[index], wraps);
+                    local.push((index, result));
+                }
+                local
+            }));
+        }
+        let mut ordered: Vec<Option<Result<Vec<String>, String>>> =
+            (0..chunks.len()).map(|_| None).collect();
+        for handle in handles {
+            if let Ok(items) = handle.join() {
+                for (index, result) in items {
+                    ordered[index] = Some(result);
+                }
+            }
+        }
+        ordered
+            .into_iter()
+            .map(|item| item.unwrap_or_else(|| Err("翻译线程异常退出".to_string())))
+            .collect()
+    });
+    results
+}
+
+/// 带本地缓存的 Markdown 翻译：相同原文命中缓存时直接返回，翻译成功后落盘。
+pub fn translate_markdown_cached(markdown: &str) -> Result<String, String> {
+    if markdown.trim().is_empty() {
+        return Ok(markdown.to_string());
+    }
+    if let Some(cached) = crate::backend::translate_cache::cached_markdown(markdown) {
+        return Ok(cached);
+    }
+    let translated = translate_markdown(markdown)?;
+    crate::backend::translate_cache::store_markdown(markdown, &translated);
+    Ok(translated)
 }
 
 /// 批量翻译短文本（列表简介等）。一次请求送多条，返回顺序与入参一致。
@@ -93,7 +176,54 @@ fn prepare_batch(texts: &[String]) -> (Vec<String>, Vec<Vec<String>>) {
     (prepared, stores)
 }
 
+fn split_long_text(text: &str, max_chars: usize) -> (&str, &str) {
+    let mut split = text.len();
+    for (count, (index, _)) in text.char_indices().enumerate() {
+        if count >= max_chars {
+            split = index;
+            break;
+        }
+    }
+    if split < text.len() {
+        let window = max_chars / 5;
+        let window_start = text[..split]
+            .char_indices()
+            .rev()
+            .take(window)
+            .last()
+            .map(|(index, _)| index)
+            .unwrap_or(0);
+        if let Some(offset) = text[window_start..split].rfind(['\n', ' ']) {
+            split = window_start + offset + 1;
+        }
+    }
+    (&text[..split], &text[split..])
+}
+
 fn post_batch(texts: &[String]) -> Result<Vec<String>, String> {
+    if texts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let total_chars: usize = texts.iter().map(|text| text.chars().count()).sum();
+    if total_chars > MAX_REQUEST_CHARS || texts.len() > MAX_REQUEST_ITEMS {
+        if texts.len() == 1 {
+            let (head, tail) = split_long_text(&texts[0], MAX_REQUEST_CHARS);
+            if !head.is_empty() && !tail.is_empty() {
+                let first = post_batch(&[head.to_string()])?.into_iter().next().unwrap_or_default();
+                let rest = post_batch(&[tail.to_string()])?.into_iter().next().unwrap_or_default();
+                return Ok(vec![format!("{first}{rest}")]);
+            }
+        } else {
+            let mid = texts.len() / 2;
+            let mut out = post_batch(&texts[..mid])?;
+            out.extend(post_batch(&texts[mid..])?);
+            return Ok(out);
+        }
+    }
+    post_batch_once(texts)
+}
+
+fn post_batch_once(texts: &[String]) -> Result<Vec<String>, String> {
     let url = format!(
         "{TRANSLATE_URL}?from=&to={TARGET}&isEnterpriseClient=false"
     );
@@ -113,6 +243,22 @@ fn post_batch(texts: &[String]) -> Result<Vec<String>, String> {
                     continue;
                 }
             },
+            Err(ureq::Error::Status(code, response)) => {
+                let mut detail = String::new();
+                let _ = response.into_reader().take(256).read_to_string(&mut detail);
+                let detail = detail.trim();
+                let message = if detail.is_empty() {
+                    format!("翻译接口返回 HTTP {code}")
+                } else {
+                    format!("翻译接口返回 HTTP {code}：{detail}")
+                };
+                // 400 是请求本身被拒（例如内容过长），重试没有意义，直接报出服务端原因。
+                if code == 400 || code == 413 {
+                    return Err(message);
+                }
+                last_error = message;
+                continue;
+            }
             Err(e) => {
                 last_error = e.to_string();
                 continue;
@@ -483,6 +629,24 @@ mod tests {
     #[test]
     fn translate_texts_empty_is_noop() {
         assert!(translate_texts(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn long_text_splits_within_character_budget() {
+        let text = "word ".repeat(MAX_REQUEST_CHARS / 4);
+        let (head, tail) = split_long_text(&text, MAX_REQUEST_CHARS);
+        assert!(!head.is_empty() && !tail.is_empty());
+        assert!(head.chars().count() <= MAX_REQUEST_CHARS);
+        assert_eq!(format!("{head}{tail}"), text);
+    }
+
+    #[test]
+    fn long_chinese_text_splits_on_char_boundary() {
+        let text = "好".repeat(MAX_REQUEST_CHARS + 123);
+        let (head, tail) = split_long_text(&text, MAX_REQUEST_CHARS);
+        assert!(head.chars().count() <= MAX_REQUEST_CHARS);
+        assert_eq!(head.chars().count() + tail.chars().count(), text.chars().count());
+        assert_eq!(format!("{head}{tail}"), text);
     }
 
     #[test]

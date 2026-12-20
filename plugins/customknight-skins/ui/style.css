@@ -1,0 +1,688 @@
+:root {
+  --bg: #0a0c12;
+  --panel: #121722;
+  --panel-hover: #18202e;
+  --raised: #1b2333;
+  --border: #1f2836;
+  --border-strong: #2e3a4e;
+  --field: #0a0c12;
+  --text: #e9eef8;
+  --text-muted: #9aa7bf;
+  --accent: #5b8cff;
+  --accent-hover: #7ca2ff;
+  --accent-deep: #3c67de;
+  --accent-soft: #17243c;
+  --violet: #9c7bff;
+  --violet-soft: #241c3d;
+  --success: #45c98c;
+  --success-soft: #12291f;
+  --warning: #e9b04c;
+  --warning-soft: #2b2314;
+  --danger: #f0616a;
+  --danger-soft: #2e181c;
+  --install-bg: #2e7dff;
+  --install-bg-hover: #4a91ff;
+  --r-sm: 4px;
+  --r-md: 6px;
+  --r-lg: 8px;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html, body {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", sans-serif;
+  font-size: 13px;
+  line-height: 1.4;
+  overflow: hidden;
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+button {
+  font-family: inherit;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+.page {
+  position: relative;
+  height: 100vh;
+  width: 100%;
+  overflow: hidden;
+}
+
+.content {
+  position: absolute;
+  inset: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  /* 顶部内边距；与宿主返回按钮之间的固定 16px 间距由宿主返回栏提供 */
+  padding: 18px 18px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.content::-webkit-scrollbar {
+  width: 10px;
+}
+
+.content::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.content::-webkit-scrollbar-thumb {
+  background: rgba(154, 180, 255, 0.28);
+  border-radius: 5px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+.content::-webkit-scrollbar-thumb:hover {
+  background: rgba(154, 180, 255, 0.45);
+  background-clip: padding-box;
+  border: 2px solid transparent;
+}
+
+/* ---------- HERO ---------- */
+
+.hero {
+  position: relative;
+  width: 100%;
+  flex-shrink: 0;
+  padding: 16px;
+  overflow: hidden;
+  border-radius: var(--r-lg);
+  background: linear-gradient(120deg, var(--accent-soft) 0%, var(--violet-soft) 100%);
+  border: 1px solid var(--accent);
+}
+
+.hero-glow {
+  position: absolute;
+  top: -40px;
+  right: -30px;
+  width: 140px;
+  height: 140px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.07);
+  pointer-events: none;
+}
+
+.hero-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  gap: 11px;
+}
+
+.hero-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--accent-hover);
+}
+
+.hero-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hero-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.hero-subtitle {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-height: 15px;
+}
+
+.hero-trailing {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+}
+
+.badge {
+  padding: 1px 6px;
+  border-radius: var(--r-sm);
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.badge.tone-success {
+  color: var(--success);
+  background: var(--success-soft);
+}
+
+.badge.tone-warning {
+  color: var(--warning);
+  background: var(--warning-soft);
+}
+
+.badge.tone-accent {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.badge.tone-default {
+  color: var(--text-muted);
+  background: var(--raised);
+}
+
+/* 状态下的一键安装按钮 / 安装进度 */
+.status-install {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 14px;
+  flex-shrink: 0;
+  border-radius: var(--r-md);
+  border: 1px solid var(--install-bg);
+  background: var(--install-bg);
+  color: #ffffff;
+  font-size: 13px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.status-install:hover {
+  background: var(--install-bg-hover);
+  border-color: var(--install-bg-hover);
+}
+
+.status-progress {
+  position: relative;
+  height: 32px;
+  min-width: 150px;
+  flex-shrink: 0;
+  border-radius: var(--r-md);
+  border: 1px solid var(--install-bg);
+  background: var(--install-bg);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.status-progress-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  border-radius: var(--r-md) 0 0 var(--r-md);
+  background: linear-gradient(90deg, var(--accent-deep) 0%, var(--violet) 100%);
+  opacity: 0.55;
+  transition: width 0.2s ease;
+}
+
+.status-progress-label {
+  position: relative;
+  color: #ffffff;
+  font-size: 13px;
+  padding: 0 14px;
+  white-space: nowrap;
+}
+
+/* ---------- 按钮 ---------- */
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: var(--r-md);
+  font-size: 13px;
+  font-weight: 400;
+  white-space: nowrap;
+  cursor: pointer;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  outline: none;
+}
+
+.btn:focus-visible {
+  box-shadow: 0 0 0 2px rgba(91, 140, 255, 0.5);
+}
+
+.btn-subtle {
+  background: var(--raised);
+  border-color: var(--raised);
+  color: var(--text);
+}
+
+.btn-subtle:hover {
+  background: var(--panel-hover);
+  border-color: var(--panel-hover);
+}
+
+.btn-install {
+  background: var(--install-bg);
+  border-color: var(--install-bg);
+  color: #ffffff;
+}
+
+.btn-install:hover {
+  background: var(--install-bg-hover);
+  border-color: var(--install-bg-hover);
+}
+
+.btn-ghost {
+  background: var(--panel);
+  border-color: var(--border-strong);
+  color: var(--text-muted);
+}
+
+.btn-ghost:hover {
+  background: var(--panel-hover);
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.btn-extra {
+  padding: 0 12px;
+  flex-shrink: 0;
+}
+
+.btn-extra svg {
+  color: var(--text);
+}
+
+.btn-pick {
+  width: 140px;
+  padding: 0;
+  flex-shrink: 0;
+}
+
+.btn:disabled {
+  cursor: default;
+  opacity: 0.75;
+}
+
+/* ---------- 添加新皮肤 ---------- */
+
+.action-card {
+  width: 100%;
+  flex-shrink: 0;
+  padding: 14px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  border-radius: var(--r-lg);
+  background: var(--bg);
+  border: 1px solid var(--border-strong);
+}
+
+.action-icon {
+  width: 40px;
+  height: 40px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+}
+
+.action-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.action-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.action-subtitle {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.action-buttons {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* ---------- 我的皮肤 ---------- */
+
+.list {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.btn-refresh {
+  height: 28px;
+  padding: 0 10px;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 400;
+}
+
+/* 自适应卡片列表：列宽随容器伸缩并铺满整行，两侧不留空白 */
+.grid {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(324px, 1fr));
+  gap: 12px;
+}
+
+.empty {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* 横向皮肤卡片：左侧正方形封面 + 右侧名称/信息/操作 */
+.skin-card {
+  position: relative;
+  min-width: 0;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 12px;
+  padding: 10px;
+  overflow: hidden;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.065);
+  background:
+    radial-gradient(120% 140% at 0% 0%, rgba(91, 140, 255, 0.10), transparent 55%),
+    linear-gradient(180deg, #151c29 0%, #111723 100%);
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.04) inset,
+    0 6px 18px rgba(0, 0, 0, 0.22);
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease;
+}
+
+.skin-card:hover {
+  border-color: rgba(91, 140, 255, 0.45);
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.06) inset,
+    0 10px 26px rgba(0, 0, 0, 0.34),
+    0 0 0 1px rgba(91, 140, 255, 0.10);
+  transform: translateY(-1px);
+}
+
+.cover {
+  position: relative;
+  width: 104px;
+  height: 104px;
+  flex: 0 0 104px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-radius: 10px;
+  border: 1px solid rgba(124, 162, 255, 0.22);
+  background:
+    radial-gradient(circle at 28% 22%, rgba(124, 162, 255, 0.30), transparent 58%),
+    radial-gradient(circle at 82% 88%, rgba(156, 123, 255, 0.28), transparent 55%),
+    linear-gradient(135deg, #182544 0%, #211c3a 100%);
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.09) inset,
+    0 8px 18px rgba(0, 0, 0, 0.28);
+}
+
+.cover-img {
+  width: 80px;
+  height: 80px;
+  object-fit: contain;
+  -webkit-user-drag: none;
+  filter: drop-shadow(0 6px 12px rgba(0, 0, 0, 0.42));
+  transition: transform 0.18s ease;
+}
+
+.skin-card:hover .cover-img {
+  transform: scale(1.05);
+}
+
+.cover-fallback {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent-hover);
+  opacity: 0.85;
+}
+
+.card-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 7px;
+}
+
+.name-row {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  gap: 4px;
+  min-height: 28px;
+}
+
+.skin-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0.2px;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.inline-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  opacity: 0.6;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, opacity 0.15s ease;
+}
+
+.skin-card:hover .inline-icon {
+  opacity: 1;
+}
+
+.inline-icon:hover {
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text);
+}
+
+.inline-icon.edit-confirm {
+  width: 26px;
+  height: 26px;
+  color: var(--accent-hover);
+  opacity: 1;
+}
+
+.inline-icon.edit-cancel {
+  width: 26px;
+  height: 26px;
+  color: var(--text-muted);
+  opacity: 1;
+}
+
+.rename-input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--accent);
+  background: var(--field);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  outline: none;
+  box-shadow: 0 0 0 3px rgba(91, 140, 255, 0.16);
+  user-select: text;
+}
+
+.rename-input::selection {
+  background: rgba(91, 140, 255, 0.45);
+}
+
+.card-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-left: 1px;
+  font-size: 11px;
+  line-height: 1.2;
+  color: var(--text-muted);
+}
+
+.card-meta::before {
+  content: "";
+  flex-shrink: 0;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 8px rgba(91, 140, 255, 0.8);
+}
+
+.card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  margin-top: 2px;
+}
+
+.card-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.card-icon-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(91, 140, 255, 0.5);
+}
+
+.card-icon-btn svg {
+  display: block;
+}
+
+.card-icon-open {
+  background: rgba(91, 140, 255, 0.12);
+  border-color: rgba(91, 140, 255, 0.28);
+  color: #cfe0ff;
+}
+
+.card-icon-open:hover {
+  background: rgba(91, 140, 255, 0.22);
+  border-color: rgba(124, 162, 255, 0.55);
+  color: #ffffff;
+}
+
+.card-icon-remove {
+  background: rgba(240, 97, 106, 0.12);
+  border-color: rgba(240, 97, 106, 0.36);
+  color: var(--danger);
+}
+
+.card-icon-remove:hover {
+  background: rgba(240, 97, 106, 0.24);
+  border-color: rgba(240, 97, 106, 0.65);
+  color: #ff8a90;
+}
+
+/* ---------- 页面内 toast ---------- */
+
+.toast {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 26px;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+  z-index: 10;
+}
+
+.toast-inner {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  padding: 6px 10px;
+  border-radius: var(--r-sm);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  border: 1px solid var(--success);
+  background: var(--success-soft);
+  color: var(--success);
+}
+
+.toast.error .toast-inner {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+  color: var(--danger);
+}

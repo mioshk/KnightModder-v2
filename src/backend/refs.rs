@@ -21,6 +21,9 @@ const DEFAULT_UPDATE_REPO: &str = "https://github.com/mioshk/KnightModder-v2";
 /// `version.json` 的完整地址直接写进 refs，避免再拼 repo + path。
 const DEFAULT_VERSION_URL: &str =
     "https://raw.githubusercontent.com/mioshk/KnightModder-v2/main/version.json";
+/// 插件中心目录跟随 v2 仓库根目录，所有用户读同一份云端清单。
+const DEFAULT_PLUGIN_REPO: &str = "https://github.com/mioshk/KnightModder-v2";
+const DEFAULT_PLUGIN_PATH: &str = "plugins.json";
 /// `refs.json` 自身的引导源，固定指向 v2 源码仓库。
 pub(crate) const DEFAULT_BOOTSTRAP_REPO: &str =
     "https://github.com/mioshk/KnightModder-v2";
@@ -96,6 +99,23 @@ pub struct UpdateRefs {
     pub version_url: String,
 }
 
+/// 插件中心清单：仓库 + 文件名，走和更新检查同一套国内代理。
+#[derive(Clone, Debug, Deserialize)]
+pub struct PluginRefs {
+    #[serde(default = "default_plugin_repo")]
+    pub repo: String,
+    #[serde(default = "default_plugin_path")]
+    pub path: String,
+}
+
+/// 顶栏「分享」按钮复制到剪贴板的文案。
+/// 放在云端 refs.json 里，改分享语不需要重新发版；缺失时用内置默认值。
+#[derive(Clone, Debug, Deserialize)]
+pub struct ShareRefs {
+    #[serde(default = "default_share_text")]
+    pub text: String,
+}
+
 /// 云端引用清单。`schema` 不同或字段缺失时按默认值兜底。
 #[derive(Clone, Debug, Deserialize)]
 pub struct Refs {
@@ -109,6 +129,10 @@ pub struct Refs {
     pub docs: DocsRefs,
     #[serde(default)]
     pub update: UpdateRefs,
+    #[serde(default)]
+    pub plugins: PluginRefs,
+    #[serde(default)]
+    pub share: ShareRefs,
 }
 
 fn default_schema() -> u32 {
@@ -149,6 +173,15 @@ fn default_update_repo() -> String {
 }
 fn default_version_url() -> String {
     DEFAULT_VERSION_URL.to_string()
+}
+fn default_plugin_repo() -> String {
+    DEFAULT_PLUGIN_REPO.to_string()
+}
+fn default_plugin_path() -> String {
+    DEFAULT_PLUGIN_PATH.to_string()
+}
+fn default_share_text() -> String {
+    "我正在用 KnightModder 管理《空洞骑士》/《丝之歌》Mod，装 Mod、换皮肤都很方便。使用教程：https://www.yuque.com/u56387201/gpl4og/xtet0rs0rpg41tru".to_string()
 }
 fn default_usage_doc() -> DocRef {
     DocRef {
@@ -219,6 +252,21 @@ impl Default for UpdateRefs {
     }
 }
 
+impl Default for PluginRefs {
+    fn default() -> Self {
+        Self {
+            repo: default_plugin_repo(),
+            path: default_plugin_path(),
+        }
+    }
+}
+
+impl Default for ShareRefs {
+    fn default() -> Self {
+        Self { text: default_share_text() }
+    }
+}
+
 impl Default for Refs {
     fn default() -> Self {
         Self {
@@ -227,6 +275,8 @@ impl Default for Refs {
             online_mods: OnlineRefs::default(),
             docs: DocsRefs::default(),
             update: UpdateRefs::default(),
+            plugins: PluginRefs::default(),
+            share: ShareRefs::default(),
         }
     }
 }
@@ -294,6 +344,8 @@ impl Refs {
             && !self.docs.about.path.trim().is_empty()
             && !self.update.repo.trim().is_empty()
             && !self.update.version_path.trim().is_empty()
+            && !self.plugins.repo.trim().is_empty()
+            && !self.plugins.path.trim().is_empty()
     }
 
     /// 在线目录仓库的 owner/repo，用于拼 ghproxy / raw / jsDelivr 多源。
@@ -344,6 +396,16 @@ impl Refs {
             default_translations_path()
         } else {
             path.to_string()
+        }
+    }
+
+    /// 分享文案：云端 refs.json 的 share.text 优先；留空或缺失时用内置默认文案。
+    pub fn share_text(&self) -> String {
+        let text = self.share.text.trim();
+        if text.is_empty() {
+            default_share_text()
+        } else {
+            text.to_string()
         }
     }
 }
@@ -441,5 +503,22 @@ mod tests {
         let body = r#"{"schema": 99}"#;
         let refs: Refs = serde_json::from_str(body).unwrap();
         assert!(!refs.is_valid());
+    }
+
+    #[test]
+    fn share_text_comes_from_cloud_refs_with_old_cache_fallback() {
+        let refs = Refs::default();
+        assert!(refs.share_text().contains("https://www.yuque.com/u56387201/gpl4og/xtet0rs0rpg41tru"));
+
+        // 旧缓存没有 share 字段时仍有效，并用默认文案。
+        let legacy = r#"{"schema": 3}"#;
+        let parsed: Refs = serde_json::from_str(legacy).unwrap();
+        assert!(parsed.is_valid());
+        assert_eq!(parsed.share_text(), refs.share_text());
+
+        let custom = r#"{"schema": 3, "share": {"text": "  自定义分享语  "}}"#;
+        let parsed: Refs = serde_json::from_str(custom).unwrap();
+        assert!(parsed.is_valid());
+        assert_eq!(parsed.share_text(), "自定义分享语");
     }
 }

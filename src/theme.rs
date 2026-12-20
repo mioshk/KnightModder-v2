@@ -100,6 +100,9 @@ pub const HEADER_H: f32 = 52.0;
 /// 本地 / 在线模组页共用：详情卡宽度与列表间距，保证切页时宽度不跳。
 /// 右侧详情抽屉：占满整列高度，宽度收窄后把空间还给列表。
 pub const DETAIL_DRAWER_W: f32 = 360.0;
+/// 插件独立页面顶部宿主返回栏高度（WebView 从它下方开始覆盖内容区）。
+/// 按钮 pt(14) + 高 32 = 46，余下 16px 作为按钮与插件内容之间的固定间距。
+pub const PLUGIN_WEB_BACK_H: f32 = 62.0;
 /// 自定义滚动条画在滚动容器右侧 10px 内，列表必须多留 6px，避免行尾状态/箭头贴住滚动条。
 pub const SCROLL_GUTTER: f32 = 16.0;
 
@@ -238,6 +241,11 @@ pub fn color_for(hex: u32, silk: bool) -> u32 {
 /// 主题感知的 rgb：丝之歌主题下把冷蓝色板映射为深红。
 pub fn rgb(hex: u32) -> gpui::Rgba {
     gpui::rgb(if active_is_silk() { silk_color(hex) } else { hex })
+}
+
+/// 不随丝之歌主题映射的原始颜色：用于“通过/已应用”状态点等必须保持空洞骑士绿的元素。
+pub fn raw_rgb(hex: u32) -> gpui::Rgba {
+    gpui::rgb(hex)
 }
 
 /// 主题感知的 rgba：只映射 RGB 部分，保留 alpha 字节。

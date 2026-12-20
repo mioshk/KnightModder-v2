@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,8 +18,8 @@ use gpui::{
 };
 
 use crate::backend::{
-    api, art, clipboard_image, config, launch, mods, net, notices, online_install, profiles, quark,
-    quark_login, refs, steam, thunderstore, Msg,
+    api, art, clipboard_image, config, launch, mods, net, notices, online_install, plugin_web,
+    profiles, quark, quark_login, refs, steam, thunderstore, translate_cache, Msg,
 };
 use crate::backend::mods::ModNote;
 use crate::log_view::{LogLineData, LogView};
@@ -33,10 +33,10 @@ use crate::text_field::TextField;
 use crate::theme::*;
 use crate::widgets::*;
 
-pub const APP_VERSION: &str = "2.2.6";
+pub const APP_VERSION: &str = "2.3.0";
 
 /// 暂时隐藏所有夸克登录入口；以后需要恢复时改成 `true` 即可，登录实现保持原样。
-const QUARK_LOGIN_UI_ENABLED: bool = false;
+pub(crate) const QUARK_LOGIN_UI_ENABLED: bool = false;
 
 const LOCAL_WATCH_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -218,6 +218,19 @@ pub fn bind_ctrl_a(cx: &mut App, window: &WindowHandle<AppRoot>) {
             return;
         }
         let stroke = &event.keystroke;
+        // 插件列表项行内编辑：Enter 提交、Esc 取消，不把按键继续传给页面。
+        if root.read(cx).plugin_inline_edit.is_some() {
+            if stroke.key.eq_ignore_ascii_case("enter") {
+                let _ = root.update(cx, |this, cx| this.commit_plugin_inline_edit(cx));
+                cx.stop_propagation();
+                return;
+            }
+            if stroke.key.eq_ignore_ascii_case("escape") {
+                let _ = root.update(cx, |this, cx| this.cancel_plugin_inline_edit(cx));
+                cx.stop_propagation();
+                return;
+            }
+        }
         // 编辑器打开时，所有按键已由上面的拦截器处理，这里不再碰底下列表。
         if root.read(cx).state.note_editor.is_some() {
             if !stroke.key.eq_ignore_ascii_case("escape")
@@ -357,6 +370,16 @@ impl ProfileEditor {
     }
 }
 
+/// DLL 插件列表项的行内编辑状态：宿主只按插件给的 edit 动作在名称处就地输入，
+/// 提交时把输入内容作为通用 `value` 字段传回 DLL。
+pub struct PluginInlineEdit {
+    pub section_index: usize,
+    pub item_index: usize,
+    pub action: String,
+    pub arg: String,
+    pub field: Entity<TextField>,
+}
+
 pub struct AppRoot {
     pub state: AppState,
     pub local_search: Entity<TextField>,
@@ -394,6 +417,18 @@ pub struct AppRoot {
     pub note_image_assets: HashMap<String, Arc<gpui::Image>>,
     /// data URL → 图片原始宽高，用于按原始比例显示，不必每次重绘重新解码。
     pub note_image_sizes: HashMap<String, (u32, u32)>,
+    /// DLL 插件返回的本地图片（皮肤 orbicon.png）路径 → 可渲染图片，避免每次重绘重新解码。
+    pub plugin_covers: HashMap<String, Arc<gpui::Image>>,
+    /// 插件页面内容区的滚动位置与自绘滚动条状态。
+    pub plugin_page_scroll: ScrollHandle,
+    pub plugin_page_scroll_bounds: ScrollHandle,
+    pub plugin_page_scrollbar_drag: Arc<Mutex<Option<ScrollbarDrag>>>,
+    /// 插件列表项当前正在行内编辑（重命名等）；None 表示没有打开的输入框。
+    pub plugin_inline_edit: Option<PluginInlineEdit>,
+    /// 当前插件包的 WebView2 子窗口（仅带 ui 的插件包使用）。
+    pub plugin_webview: Option<plugin_web::PluginWebView>,
+    /// WebView 实例序号：关闭/重开插件后旧的轮询任务据此自动退出。
+    pub plugin_web_instance: u64,
     /// 点击笔记图片后打开的原图查看器：(data URL, 原始宽高)。
     pub note_image_viewer: Option<(String, (u32, u32))>,
     /// 笔记编辑弹窗图片单行横向滚动的位置。
@@ -636,6 +671,13 @@ impl AppRoot {
             note_loaded_key: None,
             note_image_assets: HashMap::new(),
             note_image_sizes: HashMap::new(),
+            plugin_covers: HashMap::new(),
+            plugin_page_scroll: ScrollHandle::default(),
+            plugin_page_scroll_bounds: ScrollHandle::default(),
+            plugin_page_scrollbar_drag: Arc::new(Mutex::new(None)),
+            plugin_inline_edit: None,
+            plugin_webview: None,
+            plugin_web_instance: 0,
             note_image_viewer: None,
             note_image_scroll: ScrollHandle::default(),
             note_viewer_is_reward: false,
@@ -715,6 +757,12 @@ impl AppRoot {
     /// 永远不会跑）。启动时并行：清残留浏览器配置、预热 Thunderstore 包索引、
     /// 拉在线目录、取 Steam 封面、校验夸克账号。
     pub fn boot(&mut self, cx: &mut Context<Self>) {
+        crate::backend::applog::trace(format!(
+            "boot: page={} game_path={:?} silksong_path={:?}",
+            self.state.page.title(),
+            self.state.game_path,
+            self.state.silksong_game_path
+        ));
         // 不再有普通模式：进入管理器就启用方案。没有方案记录时自动创建并应用
         // 「默认方案」接管现有 Mods，之后按已应用方案校正联接指向（首次会做一次性迁移）。
         if !self.state.game_path.trim().is_empty() {
@@ -755,9 +803,17 @@ impl AppRoot {
         cx.spawn(async move |this, cx| {
             let result = refs_task.await;
             let _ = this.update(cx, |this, cx| {
-                if let Err(e) = result {
-                    this.state.log_warning(format!("引用清单刷新失败，使用本地缓存：{e}"));
+                match &result {
+                    Ok(refs) => crate::backend::applog::info(format!(
+                        "refs.json 云端刷新成功：share={:?}",
+                        refs.share_text()
+                    )),
+                    Err(e) => this
+                        .state
+                        .log_warning(format!("引用清单刷新失败，使用本地缓存：{e}")),
                 }
+                // 插件中心清单同样云端优先；失败时保留上次缓存。
+                this.refresh_plugins_from_cloud(cx);
                 // 启动时始终静默核对一次在线目录；旧 ETag 的 304 会把缓存锁在旧版本，
                 // 所以这里也走强制拉取，不用条件请求。
                 this.refresh_online(cx);
@@ -931,6 +987,12 @@ impl AppRoot {
     /// 淡出期间界面仍是旧游戏，切换本身不会被看见。
     fn apply_game_switch(&mut self, next: Game, cx: &mut Context<Self>) {
         self.state.switch_game(next);
+        // 插件页面绑定切换前的游戏上下文，切游戏时回到普通页面。
+        self.state.active_plugin = None;
+        self.state.plugin_view = None;
+        self.plugin_inline_edit = None;
+        self.plugin_webview = None;
+        self.plugin_web_instance = self.plugin_web_instance.wrapping_add(1);
         let _ = config::set_last_game(next.config_key());
         self.theme_silk = self.state.is_silksong();
         cx.notify();
@@ -1824,6 +1886,7 @@ impl AppRoot {
                         let keep_detail = selected == previous_selection
                             && this.state.silk.detail.is_some();
                         this.state.silk.mods = data.mods;
+                        this.state.silk.hydrate_list_translations();
                         this.state.silk.selected = selected;
                         if !keep_detail {
                             this.state.silk.detail = None;
@@ -3517,6 +3580,13 @@ impl AppRoot {
                                     task.stage = msg.text.clone();
                                 }
                             }
+                            if msg.level == crate::backend::MsgLevel::Info {
+                                for op in this.state.plugin_ops.values_mut() {
+                                    if op.task_keys.iter().any(|key| key == &task_key) {
+                                        op.stage = msg.text.clone();
+                                    }
+                                }
+                            }
                             this.state.push_msg(msg);
                         }
                         InstallEvent::Progress(task_key, done, total) => {
@@ -3534,6 +3604,27 @@ impl AppRoot {
                                 this.state.online.progress = Some((done, total));
                                 this.state.online.stage = "下载中".to_string();
                             }
+                            let mut plugin_progress = Vec::new();
+                            for (op_key, op) in &this.state.plugin_ops {
+                                if op.task_keys.iter().any(|key| key == &task_key) {
+                                    let mut op_done = 0;
+                                    let mut op_total = 0;
+                                    for key in &op.task_keys {
+                                        if let Some(task) = this.state.online.tasks.get(key) {
+                                            op_done += task.done;
+                                            op_total += task.total;
+                                        }
+                                    }
+                                    plugin_progress.push((op_key.clone(), op_done, op_total));
+                                }
+                            }
+                            for (op_key, op_done, op_total) in plugin_progress {
+                                if let Some(op) = this.state.plugin_ops.get_mut(&op_key) {
+                                    op.done = op_done;
+                                    op.total = op_total;
+                                    op.stage = "下载中".to_string();
+                                }
+                            }
                         }
                         InstallEvent::Done(task_key, result) => {
                             let label = this.state.online.tasks.remove(&task_key).map(|t| t.label);
@@ -3544,6 +3635,52 @@ impl AppRoot {
                             } else if this.state.online.installing == label {
                                 this.state.online.installing = None;
                                 this.state.online.progress = None;
+                            }
+                            let mut finished_op: Option<(String, crate::state::PluginOp)> = None;
+                            for (op_key, op) in this.state.plugin_ops.iter_mut() {
+                                if let Some(pos) = op.task_keys.iter().position(|key| key == &task_key) {
+                                    op.task_keys.remove(pos);
+                                    if op.task_keys.is_empty() {
+                                        finished_op = Some((op_key.clone(), op.clone()));
+                                    }
+                                    break;
+                                }
+                            }
+                            if let Some((op_key, op)) = finished_op {
+                                this.state.plugin_ops.remove(&op_key);
+                                let active_plugin = this.state.active_plugin.clone();
+                                let is_active = active_plugin
+                                    .as_ref()
+                                    .map(|p| p.info.id == op.plugin_id)
+                                    .unwrap_or(false);
+                                let is_web =
+                                    is_active && active_plugin.as_ref().map(|p| p.is_web()).unwrap_or(false);
+                                if is_web {
+                                    let (ok, message) = match &result {
+                                        Ok(_) => (true, String::new()),
+                                        Err(e) if net::is_cancelled(e) => {
+                                            (false, "插件安装已取消".to_string())
+                                        }
+                                        Err(e) => (false, format!("插件安装失败：{e}")),
+                                    };
+                                    this.emit_plugin_web_event(serde_json::json!({
+                                        "type": "op_done",
+                                        "ok": ok,
+                                        "op_id": op.op_id,
+                                        "message": message,
+                                    }));
+                                } else {
+                                    match &result {
+                                        Ok(_) if is_active => this.refresh_active_plugin_view(cx),
+                                        Err(e) if net::is_cancelled(e) => {
+                                            this.show_toast("插件安装已取消", cx);
+                                        }
+                                        Err(e) => {
+                                            this.show_toast(format!("插件安装失败：{e}"), cx);
+                                        }
+                                        _ => {}
+                                    }
+                                }
                             }
                             match result {
                                 Ok(installed) => {
@@ -3946,7 +4083,7 @@ impl AppRoot {
 
         let exec = cx.background_executor().clone();
         let task = exec.spawn(async move {
-            crate::backend::translate::translate_markdown(&original)
+            crate::backend::translate::translate_markdown_cached(&original)
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -3979,8 +4116,20 @@ impl AppRoot {
         .detach();
     }
 
-    /// 丝之歌在线列表 Mod 名和简介一键翻译：当前筛选下的短文本一次性批量翻译，结果按包键缓存。
+    /// 丝之歌在线列表 Mod 名和简介一键翻译：按小批次并发翻译，每批完成立即回填并刷新界面，
+    /// 译文同时写入本地缓存，下次打开直接命中。
     pub fn toggle_silk_list_translate(&mut self, cx: &mut Context<Self>) {
+        const WORKERS: usize = 4;
+        const BATCH_GROUPS: usize = 12;
+        const BATCH_CHARS: usize = 2400;
+
+        #[derive(Default)]
+        struct ListTranslateBatch {
+            keys: Vec<String>,
+            fields: Vec<(String, SilkTranslateField, String)>,
+            texts: Vec<String>,
+        }
+
         if self.state.silk.listing_translated {
             self.state.silk.listing_translated = false;
             cx.notify();
@@ -4004,52 +4153,167 @@ impl AppRoot {
             return;
         }
 
-        let texts: Vec<String> = pending.iter().map(|(_, _, text)| text.clone()).collect();
-        let exec = cx.background_executor().clone();
-        let task = exec.spawn(async move {
-            crate::backend::translate::translate_texts(&texts)
-        });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |this, cx| {
-                let (log, error) = {
-                    let silk = &mut this.state.silk;
-                    for key in &keys {
-                        silk.translating_descriptions.remove(key);
-                    }
-                    let mut log = None;
-                    let mut error = None;
-                    match result {
-                        Ok(values) => {
-                            for ((key, field, _), text) in pending.into_iter().zip(values) {
-                                match field {
-                                    SilkTranslateField::Name => {
-                                        silk.translated_names.insert(key, text);
+        // 同一个包的名称+简介归为一组，避免拆到不同批次导致状态错位。
+        let mut groups: Vec<(String, Vec<(SilkTranslateField, String)>)> = Vec::new();
+        for (key, field, text) in pending {
+            if let Some((last_key, fields)) = groups.last_mut() {
+                if last_key == &key {
+                    fields.push((field, text));
+                    continue;
+                }
+            }
+            groups.push((key, vec![(field, text)]));
+        }
+
+        let mut batches: Vec<ListTranslateBatch> = Vec::new();
+        let mut current = ListTranslateBatch::default();
+        let mut current_chars = 0usize;
+        let mut current_groups = 0usize;
+        for (key, fields) in groups {
+            let group_chars: usize = fields
+                .iter()
+                .map(|(_, text)| text.chars().count())
+                .sum::<usize>()
+                + fields.len() * 24;
+            if current_groups > 0
+                && (current_groups >= BATCH_GROUPS || current_chars + group_chars > BATCH_CHARS)
+            {
+                batches.push(std::mem::take(&mut current));
+                current_chars = 0;
+                current_groups = 0;
+            }
+            current.keys.push(key.clone());
+            for (field, text) in fields {
+                current.fields.push((key.clone(), field, text.clone()));
+                current.texts.push(text);
+            }
+            current_chars += group_chars;
+            current_groups += 1;
+        }
+        if !current.texts.is_empty() {
+            batches.push(current);
+        }
+        if batches.is_empty() {
+            return;
+        }
+
+        let total_batches = batches.len();
+        let queue = Arc::new(Mutex::new(
+            batches.into_iter().collect::<VecDeque<ListTranslateBatch>>(),
+        ));
+        let remaining = Arc::new(AtomicUsize::new(total_batches));
+        let failed = Arc::new(AtomicUsize::new(0));
+        let translated = Arc::new(AtomicUsize::new(0));
+        let first_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let workers = total_batches.min(WORKERS);
+        for _ in 0..workers {
+            let queue = Arc::clone(&queue);
+            let remaining = Arc::clone(&remaining);
+            let failed = Arc::clone(&failed);
+            let translated = Arc::clone(&translated);
+            let first_error = Arc::clone(&first_error);
+            let exec = cx.background_executor().clone();
+            cx.spawn(async move |this, cx| loop {
+                let batch = match queue.lock().ok().and_then(|mut q| q.pop_front()) {
+                    Some(batch) => batch,
+                    None => break,
+                };
+                let texts = batch.texts.clone();
+                let task = exec.spawn(async move {
+                    crate::backend::translate::translate_texts(&texts)
+                });
+                let result = task.await;
+                let updated = this.update(cx, |this, cx| {
+                    let mut cache_updates: Vec<(
+                        String,
+                        crate::backend::translate_cache::ListField,
+                        String,
+                        String,
+                    )> = Vec::new();
+                    {
+                        let silk = &mut this.state.silk;
+                        for key in &batch.keys {
+                            silk.translating_descriptions.remove(key);
+                        }
+                        match result {
+                            Ok(values) => {
+                                for ((key, field, source), text) in
+                                    batch.fields.iter().zip(values.into_iter())
+                                {
+                                    match field {
+                                        SilkTranslateField::Name => {
+                                            silk.translated_names.insert(key.clone(), text.clone());
+                                            cache_updates.push((
+                                                key.clone(),
+                                                translate_cache::ListField::Name,
+                                                source.clone(),
+                                                text,
+                                            ));
+                                        }
+                                        SilkTranslateField::Description => {
+                                            silk.translated_descriptions
+                                                .insert(key.clone(), text.clone());
+                                            cache_updates.push((
+                                                key.clone(),
+                                                translate_cache::ListField::Description,
+                                                source.clone(),
+                                                text,
+                                            ));
+                                        }
                                     }
-                                    SilkTranslateField::Description => {
-                                        silk.translated_descriptions.insert(key, text);
+                                    translated.fetch_add(1, Ordering::SeqCst);
+                                }
+                            }
+                            Err(e) => {
+                                failed.fetch_add(1, Ordering::SeqCst);
+                                if let Ok(mut slot) = first_error.lock() {
+                                    if slot.is_none() {
+                                        *slot = Some(e);
                                     }
                                 }
                             }
-                            log = Some("列表 Mod 名和简介已翻译成中文".to_string());
-                        }
-                        Err(e) => {
-                            silk.listing_translated = false;
-                            error = Some(format!("未能完成列表翻译：{e}\n请检查网络后重试。"));
                         }
                     }
-                    (log, error)
-                };
-                if let Some(message) = log {
-                    this.state.log_info(message);
+                    if !cache_updates.is_empty() {
+                        translate_cache::merge_list_translations(&cache_updates);
+                    }
+                    let left = remaining.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
+                    if left == 0 {
+                        translate_cache::flush_list_cache();
+                        let failed_count = failed.load(Ordering::SeqCst);
+                        let done = translated.load(Ordering::SeqCst);
+                        if failed_count == 0 {
+                            this.state.log_info(format!(
+                                "列表 Mod 名和简介已翻译成中文（{done} 条）"
+                            ));
+                        } else if done == 0 {
+                            this.state.silk.listing_translated = false;
+                            let message = first_error
+                                .lock()
+                                .ok()
+                                .and_then(|slot| slot.clone())
+                                .unwrap_or_default();
+                            this.state.show_error(
+                                "翻译失败",
+                                format!("未能完成列表翻译：{message}\n请检查网络后重试。"),
+                            );
+                        } else {
+                            let message = first_error
+                                .lock()
+                                .ok()
+                                .and_then(|slot| slot.clone())
+                                .unwrap_or_default();
+                            this.state.log_warning(format!("部分列表条目翻译失败：{message}"));
+                        }
+                    }
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
                 }
-                if let Some(message) = error {
-                    this.state.show_error("翻译失败", message);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+            })
+            .detach();
+        }
     }
 
     /// 丝之歌详情说明一键翻译：README（或简短描述）译中/原文切换，按包键缓存。
@@ -4091,7 +4355,7 @@ impl AppRoot {
         cx.notify();
         let exec = cx.background_executor().clone();
         let task = exec.spawn(async move {
-            crate::backend::translate::translate_markdown(&body)
+            crate::backend::translate::translate_markdown_cached(&body)
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -4284,7 +4548,7 @@ impl AppRoot {
         self.hollow_detail_translating = Some(name.clone());
         cx.notify();
         let exec = cx.background_executor().clone();
-        let task = exec.spawn(async move { crate::backend::translate::translate_markdown(&body) });
+        let task = exec.spawn(async move { crate::backend::translate::translate_markdown_cached(&body) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -4502,7 +4766,7 @@ impl AppRoot {
         self.local_detail_translate_seq = seq;
         cx.notify();
         let exec = cx.background_executor().clone();
-        let task = exec.spawn(async move { crate::backend::translate::translate_markdown(&body) });
+        let task = exec.spawn(async move { crate::backend::translate::translate_markdown_cached(&body) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -4709,7 +4973,12 @@ impl AppRoot {
             self.detail_scroll_bounds = ScrollHandle::default();
         }
         let page_width = (f32::from(window.viewport_size().width) - SIDEBAR_W).max(0.);
-        let body = if self.state.is_silksong() {
+        // 打开的插件占用整个内容区成为独立页面，而不是覆盖在插件中心上的弹窗。
+        let plugin_page_open =
+            self.state.active_plugin.is_some() && self.state.plugin_view.is_some();
+        let body = if plugin_page_open {
+            self.plugin_page_view(page_width, cx).into_any_element()
+        } else if self.state.is_silksong() {
             match self.state.page {
                 Page::Home => self.silk_home_view(cx).into_any_element(),
                 Page::Local => self.silk_local_view(page_width, cx).into_any_element(),
@@ -4997,6 +5266,9 @@ impl AppRoot {
                             this.state.refresh_mods();
                         }
                     }
+                    if page == Page::Plugins {
+                        this.state.refresh_plugins();
+                    }
                     if page == Page::Online && this.state.is_silksong() {
                         // 用户在文件夹里增删 Mod 后，回到在线页也要及时更新“已安装”标记。
                         this.state.refresh_silk_installed();
@@ -5012,7 +5284,11 @@ impl AppRoot {
                     this.state.close_detail();
                     this.video_title_hovered = None;
                     this.video_title_hover_pos = None;
+                    if this.state.active_plugin.is_some() || this.state.plugin_view.is_some() {
+                        this.close_plugin(cx);
+                    }
                     this.state.page = page;
+                    crate::backend::applog::trace(format!("切换页面：{}", page.title()));
                     if page == Page::Local {
                         this.focus_local_list(window);
                     }
@@ -5129,7 +5405,7 @@ impl AppRoot {
                                                 .child(game.name()),
                                         )
                                         .child(div().flex_1())
-                                        .child(dot(if version_ok { SUCCESS } else { DANGER })),
+                                        .child(if version_ok { ok_dot() } else { dot(DANGER) }),
                                 )
                                 .child(faint(subtitle.clone())),
                         )
@@ -5298,7 +5574,7 @@ impl AppRoot {
                             .child(subtitle),
                     ),
             )
-            .child(dot(SUCCESS))
+            .child(ok_dot())
             .child(
                 icon("chevron", 14., TEXT_FAINT)
                     .group_hover("instance-entry", |s| s.text_color(rgb(ACCENT_HOVER))),
@@ -5410,7 +5686,7 @@ impl AppRoot {
                                     .child(name),
                             ),
                     )
-                    .child(dot(if is_applied { SUCCESS } else { WARNING }))
+                    .child(if is_applied { ok_dot() } else { dot(WARNING) })
                     .child(
                         icon("chevron", 14., TEXT_FAINT)
                             .group_hover("profile-entry", |s| s.text_color(rgb(ACCENT_HOVER))),
@@ -5513,6 +5789,35 @@ impl AppRoot {
             Page::Plugins => "grid",
             Page::Videos => "play",
         };
+        // 插件页面打开时，顶栏显示当前插件名称与简介。
+        let plugin_page = if self.state.active_plugin.is_some() && self.state.plugin_view.is_some() {
+            self.state.active_plugin.clone()
+        } else {
+            None
+        };
+        let header_title = plugin_page
+            .as_ref()
+            .map(|p| p.info.name.clone())
+            .unwrap_or_else(|| page.title().to_string());
+        let header_subtitle = if let Some(plugin) = plugin_page.as_ref() {
+            let desc = plugin.info.description.trim();
+            if desc.is_empty() {
+                "插件".to_string()
+            } else {
+                desc.to_string()
+            }
+        } else if self.state.is_silksong() {
+            match page {
+                Page::Home => "游戏路径与 BepInEx",
+                Page::Local => "管理已安装到 BepInEx 的 Mod",
+                Page::Online => "从 Thunderstore 挑选 BepInEx Mod",
+                Page::Plugins => "更多插件与工具即将上线",
+                Page::Videos => "高手操作与视频教程即将上线",
+            }
+            .to_string()
+        } else {
+            page.subtitle().to_string()
+        };
         let has_unread_notice = self.state.has_unread_notice();
         let logged = self.state.settings.quark_logged_in;
         let account = self
@@ -5549,7 +5854,7 @@ impl AppRoot {
                             .text_size(px(FS_LG))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(TEXT))
-                            .child(page.title()),
+                            .child(header_title),
                     )
                     // 在线模组页不再显示标题旁的小字；本地页的右键贴士已移到选中后的底栏。
                     .when(page != Page::Online, |d| {
@@ -5557,86 +5862,87 @@ impl AppRoot {
                             d
                         } else {
                             d.child(div().w(px(1.)).h(px(15.)).flex_shrink_0().bg(rgb(BORDER)))
-                                .child(faint(if self.state.is_silksong() {
-                                    match page {
-                                        Page::Home => "游戏路径与 BepInEx",
-                                        Page::Local => unreachable!(),
-                                        Page::Online => "从 Thunderstore 挑选 BepInEx Mod",
-                                        Page::Plugins => "更多插件与工具即将上线",
-                                        Page::Videos => "高手操作与视频教程即将上线",
-                                    }
-                                } else {
-                                    page.subtitle()
-                                }))
+                                .child(faint(header_subtitle))
                         }
                     }),
             )
-            // 右区固定不收缩：窄宽度下「使用教程…通知中心/赞赏支持/账号」仍完整可见。
+            // 右区固定不收缩：窄宽度下顶栏按钮「教程/更新/通知/赞赏/分享/账号」仍完整可见。
             .child(
                 row()
                     .flex_shrink_0()
                     .gap(px(10.))
                     .child(
-                        btn_icon("使用教程", "book", Btn::GhostPlain)
-                    .id("btn-guide")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let key = if this.state.is_silksong() {
-                            "usage_silksong"
-                        } else {
-                            "usage"
-                        };
-                        let doc = refs::load().doc(key);
-                        this.open_document("使用教程".to_string(), doc.path, doc.repo, cx);
-                    })),
-            )
-            .child(
-                btn_icon("检查更新", "refresh", Btn::GhostPlain)
-                    .id("btn-update")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.check_update(cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .relative()
-                    .child(
-                        btn_icon("通知中心", "bell", Btn::GhostPlain)
-                            .id("btn-notice")
+                        btn_icon("教程", "book", Btn::GhostPlain)
+                            .id("btn-guide")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                let opening = !this.state.notice_open;
-                                this.state.close_dropdowns();
-                                this.state.ai_drawer_open = false;
-                                this.state.notice_open = opening;
-                                if opening {
-                                    this.state.mark_notices_read();
-                                    this.refresh_notices(cx);
-                                }
+                                let key = if this.state.is_silksong() {
+                                    "usage_silksong"
+                                } else {
+                                    "usage"
+                                };
+                                let doc = refs::load().doc(key);
+                                this.open_document("使用教程".to_string(), doc.path, doc.repo, cx);
+                            })),
+                    )
+                    .child(
+                        btn_icon("更新", "refresh", Btn::GhostPlain)
+                            .id("btn-update")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.check_update(cx);
                                 cx.notify();
                             })),
                     )
-                    .when(has_unread_notice, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .top(px(5.))
-                                .right(px(7.))
-                                .size(px(7.))
-                                .rounded_full()
-                                .bg(rgb(DANGER))
-                                .border_1()
-                                .border_color(rgb(BG_SOFT)),
-                        )
-                    }),
-            )
-            .child(
-                btn_icon("赞赏支持", "coin", Btn::GhostPlain)
-                    .id("btn-reward")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_reward_image(cx);
-                        cx.notify();
-                    })),
-            )
+                    .child(
+                        div()
+                            .relative()
+                            .child(
+                                btn_icon("通知", "bell", Btn::GhostPlain)
+                                    .id("btn-notice")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let opening = !this.state.notice_open;
+                                        this.state.close_dropdowns();
+                                        this.state.ai_drawer_open = false;
+                                        this.state.notice_open = opening;
+                                        if opening {
+                                            this.state.mark_notices_read();
+                                            this.refresh_notices(cx);
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .when(has_unread_notice, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(5.))
+                                        .right(px(7.))
+                                        .size(px(7.))
+                                        .rounded_full()
+                                        .bg(rgb(DANGER))
+                                        .border_1()
+                                        .border_color(rgb(BG_SOFT)),
+                                )
+                            }),
+                    )
+                    .child(
+                        btn_icon("赞赏", "coin", Btn::GhostPlain)
+                            .id("btn-reward")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_reward_image(cx);
+                                cx.notify();
+                            })),
+                    )
+                    // 分享固定放在顶栏最后（账号入口默认隐藏时它就是最右一个按钮）。
+                    .child(
+                        btn_icon("分享", "share", Btn::GhostPlain)
+                            .id("btn-share")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let text = refs::load().share_text();
+                                crate::backend::applog::trace(format!("分享按钮：复制文案 {text}"));
+                                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                this.show_toast("分享文案已复制到剪贴板", cx);
+                            })),
+                    )
             .child(div().w(px(1.)).h(px(15.)).bg(rgb(BORDER)))
             .child(if QUARK_LOGIN_UI_ENABLED {
                 row()
@@ -5941,6 +6247,20 @@ impl AppRoot {
                     .text_color(rgb(TEXT_MUTED))
                     .child(text),
             )
+    }
+
+    /// DLL 插件返回的本地图片路径 → 可渲染图片；同一路径只解码一次。
+    pub(crate) fn plugin_cover_asset(&mut self, path: &str) -> Option<Arc<gpui::Image>> {
+        if path.is_empty() {
+            return None;
+        }
+        if let Some(image) = self.plugin_covers.get(path) {
+            return Some(image.clone());
+        }
+        let bytes = std::fs::read(path).ok()?;
+        let image = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes));
+        self.plugin_covers.insert(path.to_string(), image.clone());
+        Some(image)
     }
 
     /// data URL → 可渲染图片；同一张图片只解码一次，并记下原始宽高。
@@ -6531,13 +6851,13 @@ impl AppRoot {
             .child(content)
     }
 
-    /// 显示一条 2 秒后自动消失的轻量提示（日志坞右侧）。
-    fn show_toast(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+    /// 显示一条 3 秒后自动消失的轻量提示。
+    pub(crate) fn show_toast(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         self.state.toast = Some(message.into());
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_secs(2))
+                .timer(Duration::from_secs(3))
                 .await;
             this.update(cx, |this, cx| {
                 this.state.toast = None;
@@ -9144,6 +9464,8 @@ impl Render for AppRoot {
                 apply_physical_size(window, 1280., 800., scale);
             }
         }
+        // 插件包的 WebView 是原生子窗口，每帧按当前窗口尺寸/日志坞状态同步位置。
+        self.sync_plugin_webview(window);
 
         let mut root = div()
             .relative()
@@ -9633,8 +9955,8 @@ mod tests {
     }
 
     #[test]
-    fn app_version_is_2_2_6() {
-        assert_eq!(APP_VERSION, "2.2.6");
+    fn app_version_is_2_3_0() {
+        assert_eq!(APP_VERSION, "2.3.0");
     }
 
     #[test]
@@ -10425,13 +10747,13 @@ mod tests {
     fn toast_auto_dismisses_and_header_survives_drawer() {
         let src = include_str!("app.rs");
         let code = src.split("#[cfg(test)]").next().unwrap_or(src);
-        // toast 必须有统一入口，设置后 2 秒自动清空；笔记保存走该入口而非直接常驻赋值。
+        // toast 必须有统一入口，设置后 3 秒自动清空；笔记保存走该入口而非直接常驻赋值。
         let toast_start = code.find("fn show_toast(").expect("应有统一 toast 入口");
         let toast_end = toast_start + code[toast_start..]
             .find("fn save_note_editor(")
             .expect("应能定位后续函数");
         let toast_fn = &code[toast_start..toast_end];
-        assert!(toast_fn.contains("Duration::from_secs(2)"), "toast 应在 2 秒后消失");
+        assert!(toast_fn.contains("Duration::from_secs(3)"), "toast 应在 3 秒后消失");
         assert!(toast_fn.contains("this.state.toast = None"), "到时须清空 toast");
         let save_start = code.find("fn save_note_editor(").unwrap();
         let save_end = save_start + code[save_start..].find("/// ").unwrap_or(2000);
@@ -10452,8 +10774,31 @@ mod tests {
             "header 左区须可收缩裁剪，避免撑破到抽屉区域");
         assert!(header.contains("page != Page::Online"),
             "在线模组页须隐藏标题旁的小字");
-        assert!(header.contains("btn_icon(\"赞赏支持\", \"coin\""),
-            "赞赏支持按钮须仍在 header 右区");
+        assert!(header.contains("btn_icon(\"赞赏\", \"coin\""),
+            "赞赏按钮须仍在 header 右区，且标签为两个字");
+        assert!(header.contains("btn_icon(\"分享\", \"share\"")
+            && header.contains("refs::load().share_text()")
+            && header.contains("cx.write_to_clipboard(ClipboardItem::new_string(text))"),
+            "分享按钮须用分享箭头图标并复制云端 refs.json 里的分享文案");
+        let reward_at = header.find("\"btn-reward\"").expect("应有赞赏按钮");
+        let share_at = header.find("\"btn-share\"").expect("应有分享按钮");
+        let notice_at = header.find("\"btn-notice\"").expect("应有通知按钮");
+        let update_at = header.find("\"btn-update\"").expect("应有更新按钮");
+        let guide_at = header.find("\"btn-guide\"").expect("应有教程按钮");
+        assert!(
+            notice_at < reward_at && reward_at < share_at,
+            "分享按钮必须排在顶栏最后"
+        );
+        for label in ["教程", "更新", "通知", "赞赏", "分享"] {
+            assert!(
+                header.contains(&format!("btn_icon(\"{label}\"")),
+                "顶栏按钮标签应统一为两个字：{label}"
+            );
+        }
+        assert!(guide_at < update_at, "教程按钮在更新按钮之前");
+        // 之前丝之歌分支的 Page::Local 写了 unreachable!()，从空洞骑士本地页切到丝之歌会直接闪退。
+        assert!(!header.contains("unreachable!"),
+            "header 覆盖所有页面，丝之歌本地模组页也不能 panic");
     }
 
     #[test]
@@ -10769,7 +11114,7 @@ mod tests {
             .expect("应能定位翻译方法末尾");
         let block = &code[start..end];
         for needle in [
-            "crate::backend::translate::translate_markdown(&body)",
+            "crate::backend::translate::translate_markdown_cached(&body)",
             "this.hollow_detail_translations.insert(name.clone(), text)",
             "this.hollow_detail_showing_translated = Some(name.clone())",
             "config::set_hollow_detail_auto_translate(enabled)",
@@ -10788,15 +11133,15 @@ mod tests {
 
         let current = APP_VERSION;
         let fake = UpdateInfo {
-            version: "2.2.7".into(),
+            version: "2.3.1".into(),
             changelog: "修好了下载，界面也更好用了。".into(),
             link: "https://example.com/KnightModder.exe".into(),
             release_page: String::new(),
         };
         let (body, url) = AppRoot::startup_update_payload(&fake, current)
             .expect("发现新版本时应生成弹窗内容");
-        assert!(body.contains("v2.2.7"));
-        assert!(body.contains("v2.2.6"));
+        assert!(body.contains("v2.3.1"));
+        assert!(body.contains("v2.3.0"));
         assert!(body.contains("修好了下载"));
         assert!(url.as_ref().unwrap().contains("example.com"));
 
@@ -10805,7 +11150,7 @@ mod tests {
         state.show_update_available(body, url);
         let dialog = state.dialog.as_ref().expect("新版本应自动弹出更新窗口");
         assert_eq!(dialog.title, "发现新版本");
-        assert!(dialog.body.contains("v2.2.6"));
+        assert!(dialog.body.contains("v2.3.0"));
         assert!(matches!(
             dialog.action,
             crate::state::DialogAction::ShowQr(_)
@@ -11545,7 +11890,11 @@ mod tests {
 
         // Ctrl+A 只全选编辑器文字，不穿透到底层 Mod 列表。
         let ctrl_at = app_code.find("pub fn bind_ctrl_a(").unwrap();
-        let bind = &app_code[ctrl_at..ctrl_at + 2200];
+        let bind_end = app_code[ctrl_at..]
+            .find("static DEBUG_PRINTED")
+            .map(|offset| ctrl_at + offset)
+            .unwrap_or(app_code.len());
+        let bind = &app_code[ctrl_at..bind_end];
         assert!(bind.contains("cx.intercept_keystrokes("));
         assert!(bind.contains("this.select_all_note_editor(cx)"));
         assert!(bind.contains("cx.stop_propagation()"));
@@ -11757,7 +12106,7 @@ mod tests {
 
         assert!(home.contains("Modding API支持，必须使用1.5.78版本"), "首页 HERO 小字不对");
         assert!(silk.contains("Thunderstore支持，拥有市面上绝大多数Mod"), "丝之歌 HERO 小字不对");
-        assert!(app_code.contains("btn_icon(\"赞赏支持\", \"coin\""), "赞赏支持应使用金币图标");
+        assert!(app_code.contains("btn_icon(\"赞赏\", \"coin\""), "赞赏应使用金币图标且标签为两个字");
 
         for id in ["home-hero-launch", "silk-hero-launch"] {
             assert!(!home.contains(id) && !silk.contains(id), "HERO 不应再有启动游戏按钮 {id}");
