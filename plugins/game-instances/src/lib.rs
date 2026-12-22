@@ -1,4 +1,4 @@
-//! 游戏实例管理器 —— 插件包 DLL（cdylib）+ 自带 WebView2 界面。
+//! 游戏多版本管理器 —— 插件包 DLL（cdylib）+ 自带 WebView2 界面。
 //!
 //! 功能：
 //!   1. 列出《空洞骑士》/《丝之歌》可通过 Steam 下载的历史版本（Steam 分支 / manifest）；
@@ -452,22 +452,22 @@ fn total_size(dir: &Path) -> u64 {
 fn safe_instance_name(raw: &str) -> Result<String, String> {
     let name = raw.trim();
     if name.is_empty() {
-        return Err("请输入实例名称。".to_string());
+        return Err("请输入版本名称。".to_string());
     }
     if name.chars().count() > 60 {
-        return Err("实例名称不能超过 60 个字符。".to_string());
+        return Err("版本名称不能超过 60 个字符。".to_string());
     }
     if name == "." || name == ".." || name.starts_with('.') {
-        return Err("实例名称不能以 . 开头。".to_string());
+        return Err("版本名称不能以 . 开头。".to_string());
     }
     if name.ends_with('.') || name.ends_with(' ') {
-        return Err("实例名称不能以点或空格结尾。".to_string());
+        return Err("版本名称不能以点或空格结尾。".to_string());
     }
     if name
         .chars()
         .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
     {
-        return Err("实例名称不能包含 \\ / : * ? \" < > | 等字符。".to_string());
+        return Err("版本名称不能包含 \\ / : * ? \" < > | 等字符。".to_string());
     }
     let upper = name.split('.').next().unwrap_or("").trim().to_ascii_uppercase();
     let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
@@ -475,7 +475,7 @@ fn safe_instance_name(raw: &str) -> Result<String, String> {
             && upper.len() == 4
             && upper[3..].chars().all(|c| c.is_ascii_digit()));
     if reserved {
-        return Err("实例名称不能使用 Windows 保留名称。".to_string());
+        return Err("版本名称不能使用 Windows 保留名称。".to_string());
     }
     Ok(name.to_string())
 }
@@ -653,7 +653,7 @@ fn spawn_robocopy_move(source: &Path, target: &Path, marker: &Path) -> Result<()
 
 #[cfg(not(windows))]
 fn spawn_robocopy_move(source: &Path, target: &Path, marker: &Path) -> Result<(), String> {
-    copy_tree_sync(source, target).map_err(|e| format!("复制实例文件失败：{e}"))?;
+    copy_tree_sync(source, target).map_err(|e| format!("复制版本文件失败：{e}"))?;
     let _ = fs::remove_dir_all(source);
     if let Some(parent) = marker.parent() {
         let _ = fs::create_dir_all(parent);
@@ -726,7 +726,7 @@ fn write_instance_meta(target: &Path, pending: &Pending) -> Result<(), String> {
     });
     let text = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
     fs::write(target.join(".km-instance.json"), text)
-        .map_err(|e| format!("写入实例信息失败：{e}"))?;
+        .map_err(|e| format!("写入版本信息失败：{e}"))?;
     if let Some(game) = game_meta(&pending.game) {
         ensure_steam_appid(target, game)?;
     }
@@ -754,7 +754,7 @@ fn begin_import(req: &Request, pending: &mut Pending, total: u64) -> Result<Begi
         return Err(format!("目标目录已存在：{}", target.display()));
     }
     if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建实例目录失败：{e}"))?;
+        fs::create_dir_all(parent).map_err(|e| format!("创建版本目录失败：{e}"))?;
     }
     if fs::rename(&source, &target).is_ok() {
         if let Err(e) = write_instance_meta(&target, pending) {
@@ -763,7 +763,7 @@ fn begin_import(req: &Request, pending: &mut Pending, total: u64) -> Result<Begi
         }
         let name = pending.instance.clone();
         clear_pending(req);
-        return Ok(BeginImport::Done(format!("实例已创建：{name}")));
+        return Ok(BeginImport::Done(format!("版本已创建：{name}")));
     }
     let marker = data_dir(req).join("import.done");
     pending.step = "importing".to_string();
@@ -861,7 +861,7 @@ fn pending_view(pending: &Pending) -> Value {
         pending.expected_size
     };
     let stage = if importing {
-        "正在导入实例文件…"
+        "正在导入版本文件…"
     } else {
         "等待 Steam 下载…"
     };
@@ -1051,7 +1051,7 @@ fn action_prepare_download(req: &Request) -> Value {
     let root = instance_root(req, meta, Some(&steam));
     let target = root.join(&name);
     if target.exists() {
-        return json!({"message":"","refresh":false,"error":format!("该版本的实例已存在：{name}，如需重新创建请先删除它。"),"data":null});
+        return json!({"message":"","refresh":false,"error":format!("该版本已存在：{name}，如需重新下载请先删除它。"),"data":null});
     }
     let depot_dir = depot_dir_for(meta, &steam);
     let manifest = version.manifest.unwrap_or("").to_string();
@@ -1137,7 +1137,7 @@ fn action_poll_task(req: &Request) -> Value {
             if !exe_ok {
                 clear_pending(req);
                 let error =
-                    "导入实例失败：目标目录里找不到游戏主程序，请检查磁盘空间或目录权限后重试。"
+                    "导入版本失败：目标目录里找不到游戏主程序，请检查磁盘空间或目录权限后重试。"
                         .to_string();
                 return json!({
                     "message": "",
@@ -1160,7 +1160,7 @@ fn action_poll_task(req: &Request) -> Value {
                     "data": {"active": false, "error": e}
                 });
             }
-            let message = format!("实例已创建：{}", pending.instance);
+            let message = format!("版本已创建：{}", pending.instance);
             clear_pending(req);
             return json!({
                 "message": message,
@@ -1195,7 +1195,7 @@ fn action_poll_task(req: &Request) -> Value {
     let depot = PathBuf::from(&pending.depot_dir);
     let Some(meta) = game_meta(&pending.game) else {
         clear_pending(req);
-        return json!({"message":"","refresh":false,"error":"任务已失效，请重新创建实例。","data":{"active":false}});
+        return json!({"message":"","refresh":false,"error":"任务已失效，请重新下载。","data":{"active":false}});
     };
     if depot.is_dir() && find_game_exe(&depot, meta).is_some() {
         let total = total_size(&depot);
@@ -1262,7 +1262,7 @@ fn action_cancel_task(req: &Request) -> Value {
         return json!({"message":"","refresh":false,"error":"没有正在进行的任务。"});
     };
     if pending.step == "importing" {
-        return json!({"message":"","refresh":false,"error":"正在导入实例，暂时无法取消。"});
+        return json!({"message":"","refresh":false,"error":"正在导入版本，暂时无法取消。"});
     }
     clear_pending(req);
     json!({"message":"已取消创建任务","refresh":true,"error":""})
@@ -1281,16 +1281,16 @@ fn action_launch(req: &Request) -> Value {
     let root = instance_root(req, meta, steam.as_deref());
     let dir = root.join(&name);
     if !dir.is_dir() {
-        return json!({"message":"","refresh":false,"error":format!("实例不存在：{name}")});
+        return json!({"message":"","refresh":false,"error":format!("版本不存在：{name}")});
     }
     let Some(exe) = find_game_exe(&dir, meta) else {
-        return json!({"message":"","refresh":false,"error":"实例目录里找不到游戏主程序。"});
+        return json!({"message":"","refresh":false,"error":"版本目录里找不到游戏主程序。"});
     };
     if let Err(e) = ensure_steam_appid(&dir, meta) {
         return json!({"message":"","refresh":false,"error":e});
     }
     match std::process::Command::new(&exe).current_dir(&dir).spawn() {
-        Ok(_) => json!({"message":format!("已启动实例：{name}"),"refresh":false,"error":""}),
+        Ok(_) => json!({"message":format!("已启动版本：{name}"),"refresh":false,"error":""}),
         Err(e) => json!({"message":"","refresh":false,"error":format!("启动失败：{e}")}),
     }
 }
@@ -1308,7 +1308,7 @@ fn action_open_instance(req: &Request) -> Value {
     let root = instance_root(req, meta, steam.as_deref());
     let dir = root.join(&name);
     if !dir.is_dir() {
-        return json!({"message":"","refresh":false,"error":format!("实例不存在：{name}")});
+        return json!({"message":"","refresh":false,"error":format!("版本不存在：{name}")});
     }
     json!({
         "message": "",
@@ -1326,7 +1326,7 @@ fn action_open_root(req: &Request) -> Value {
     let steam = steam_root();
     let root = instance_root(req, meta, steam.as_deref());
     if let Err(e) = fs::create_dir_all(&root) {
-        return json!({"message":"","refresh":false,"error":format!("创建实例目录失败：{e}")});
+        return json!({"message":"","refresh":false,"error":format!("创建版本目录失败：{e}")});
     }
     json!({
         "message": "",
@@ -1347,14 +1347,14 @@ fn action_delete_instance(req: &Request) -> Value {
     };
     if let Some(pending) = load_pending(req) {
         if pending.game == meta.key && pending.instance == name {
-            return json!({"message":"","refresh":false,"error":"正在下载或导入该实例，请先取消任务。"});
+            return json!({"message":"","refresh":false,"error":"正在下载或导入该版本，请先取消任务。"});
         }
     }
     let steam = steam_root();
     let root = instance_root(req, meta, steam.as_deref());
     let dir = root.join(&name);
     if !dir.is_dir() {
-        return json!({"message":"","refresh":false,"error":format!("实例不存在：{name}")});
+        return json!({"message":"","refresh":false,"error":format!("版本不存在：{name}")});
     }
     let trash = root.join(format!(".deleting-{}-{}", std::process::id(), now_ms()));
     if let Err(e) = fs::rename(&dir, &trash) {
@@ -1363,7 +1363,7 @@ fn action_delete_instance(req: &Request) -> Value {
     if spawn_remove_dir(&trash).is_err() {
         let _ = fs::remove_dir_all(&trash);
     }
-    json!({"message":format!("已删除实例：{name}"),"refresh":true,"error":""})
+    json!({"message":format!("已删除版本：{name}"),"refresh":true,"error":""})
 }
 
 fn action_set_root(req: &Request) -> Value {
@@ -1373,11 +1373,11 @@ fn action_set_root(req: &Request) -> Value {
     };
     let raw = req.payload_str("path").trim().trim_matches('"');
     if raw.is_empty() {
-        return json!({"message":"","refresh":false,"error":"实例存放目录不能为空。"});
+        return json!({"message":"","refresh":false,"error":"版本存放目录不能为空。"});
     }
     let path = real_path_case(Path::new(raw));
     if !path.is_absolute() {
-        return json!({"message":"","refresh":false,"error":"请输入完整的绝对路径，例如 D:\\Games\\Instances。"});
+        return json!({"message":"","refresh":false,"error":"请输入完整的绝对路径，例如 D:\\Games\\Versions。"});
     }
     if let Err(e) = fs::create_dir_all(&path) {
         return json!({"message":"","refresh":false,"error":format!("无法创建目录：{e}")});
@@ -1386,7 +1386,7 @@ fn action_set_root(req: &Request) -> Value {
     cfg.roots
         .insert(meta.key.to_string(), path.to_string_lossy().into_owned());
     match save_config(req, &cfg) {
-        Ok(()) => json!({"message":"实例存放目录已更新","refresh":true,"error":""}),
+        Ok(()) => json!({"message":"版本存放目录已更新","refresh":true,"error":""}),
         Err(e) => json!({"message":"","refresh":false,"error":e}),
     }
 }
@@ -1449,10 +1449,10 @@ pub extern "C" fn km_plugin_info() -> *mut c_char {
     into_c(
         json!({
             "id": "game-instances",
-            "name": "游戏实例管理器",
-            "version": "1.0.11",
+            "name": "游戏多版本管理器",
+            "version": "1.0.12",
             "game": "both",
-            "description": "下载并管理空洞骑士 / 丝之歌的独立版本实例。"
+            "description": "通过 Steam 下载空洞骑士 / 丝之歌的不同版本，每个版本独立保存、随时启动，不影响原版游戏。"
         })
         .to_string(),
     )
@@ -1461,7 +1461,7 @@ pub extern "C" fn km_plugin_info() -> *mut c_char {
 #[no_mangle]
 pub extern "C" fn km_plugin_view(ctx_json: *const c_char) -> *mut c_char {
     let _ = unsafe { read_json(ctx_json) };
-    into_c(json!({"title": "游戏实例管理器", "sections": []}).to_string())
+    into_c(json!({"title": "游戏多版本管理器", "sections": []}).to_string())
 }
 
 #[no_mangle]
@@ -1514,7 +1514,7 @@ mod tests {
         let ptr = unsafe { km_plugin_ui(name.as_ptr(), &mut len) };
         assert!(!ptr.is_null());
         let html = unsafe { std::slice::from_raw_parts(ptr, len) };
-        assert!(String::from_utf8_lossy(html).contains("游戏实例管理器"));
+        assert!(String::from_utf8_lossy(html).contains("游戏多版本管理器"));
         let icon = CString::new("/icons/hollow-knight.png").unwrap();
         let ptr = unsafe { km_plugin_ui(icon.as_ptr(), &mut len) };
         assert!(!ptr.is_null());

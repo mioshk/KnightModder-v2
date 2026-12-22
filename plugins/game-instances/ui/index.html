@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>游戏实例管理器</title>
+  <title>游戏多版本管理器</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body data-game="hk">
@@ -14,7 +14,7 @@
         <div class="hero-row">
           <span class="hero-icon" id="hero-icon"></span>
           <div class="hero-text">
-            <div class="hero-title">游戏实例管理器</div>
+            <div class="hero-title">游戏多版本管理器</div>
           </div>
           <div class="game-tabs" id="game-tabs" role="tablist">
             <button type="button" class="game-tab" data-game="hk" role="tab" aria-selected="true"><img class="game-tab-icon" src="icons/hollow-knight.png" alt="" aria-hidden="true">空洞骑士</button>
@@ -26,7 +26,7 @@
 
       <section class="panel" id="create-panel">
         <div class="panel-head">
-          <div class="panel-title">创建新实例</div>
+          <div class="panel-title">下载新版本</div>
         </div>
 
         <div class="field-row">
@@ -45,7 +45,7 @@
         </div>
 
         <div class="field-row">
-          <label class="field-label" for="root-path">实例存放目录</label>
+          <label class="field-label" for="root-path">版本存放目录</label>
           <div class="root-row">
             <input id="root-path" class="text-input" type="text" spellcheck="false">
             <button type="button" class="btn btn-ghost btn-small" id="btn-save-root">更改</button>
@@ -55,7 +55,7 @@
 
         <div class="create-row">
           <div class="hint" id="create-hint"></div>
-          <button type="button" class="btn btn-install" id="btn-create">下载并创建</button>
+          <button type="button" class="btn btn-install" id="btn-create">下载并保存</button>
         </div>
       </section>
 
@@ -75,7 +75,7 @@
         </div>
         <ol class="task-steps" id="task-steps">
           <li>在 Steam 控制台粘贴命令并回车</li>
-          <li>下载完成后自动导入实例</li>
+          <li>下载完成后自动导入版本</li>
         </ol>
         <div class="task-actions" id="task-waiting-actions">
           <button type="button" class="btn btn-ghost btn-small" id="btn-open-console">打开 Steam 控制台</button>
@@ -84,7 +84,7 @@
 
       <section class="list">
         <div class="list-head">
-          <span class="list-title" id="list-title">我的实例</span>
+          <span class="list-title" id="list-title">我的版本</span>
           <button type="button" class="btn btn-ghost btn-refresh" id="btn-refresh">刷新</button>
         </div>
         <div class="grid" id="instance-grid"></div>
@@ -94,7 +94,7 @@
 
     <div class="modal" id="delete-modal" hidden>
       <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="delete-modal-title">
-        <div class="modal-title" id="delete-modal-title"><span class="modal-icon" id="delete-modal-icon"></span><span>删除实例</span></div>
+        <div class="modal-title" id="delete-modal-title"><span class="modal-icon" id="delete-modal-icon"></span><span>删除版本</span></div>
         <div class="modal-body" id="delete-modal-body"></div>
         <div class="modal-path" id="delete-modal-path"></div>
         <div class="modal-hint">磁盘文件将一并删除，不可恢复。</div>

@@ -1,6 +1,6 @@
 [package]
 name = "game-instances"
-version = "1.0.11"
+version = "1.0.12"
 edition = "2021"
 description = "KnightModder 游戏实例管理器 DLL 插件"
 

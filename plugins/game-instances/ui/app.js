@@ -122,7 +122,7 @@
   function updateCreateState() {
     const steamFound = !!(state.data && state.data.steam_found);
     btnCreate.disabled = state.busy || !steamFound || !!state.pending;
-    const label = state.busy ? '正在准备…' : '下载并创建';
+    const label = state.busy ? '正在准备…' : '下载并保存';
     btnCreate.innerHTML = icon('download', 13) + `<span>${label}</span>`;
     if (!state.data) return;
     const versions = (state.data.versions && state.data.versions[state.game]) || [];
@@ -203,10 +203,10 @@
     const all = ((state.data && state.data.instances && state.data.instances[state.game]) || [])
       .slice()
       .sort((a, b) => (Number(b.created_at) || 0) - (Number(a.created_at) || 0));
-    listTitle.textContent = '我的实例';
+    listTitle.textContent = '我的版本';
     grid.textContent = '';
     empty.hidden = all.length > 0;
-    empty.innerHTML = `<span class="empty-icon">${gameIconHtml(state.game, 'empty-game-icon')}</span><span class="empty-text">还没有${GAME_NAMES[state.game]}实例</span>`;
+    empty.innerHTML = `<span class="empty-icon">${gameIconHtml(state.game, 'empty-game-icon')}</span><span class="empty-text">还没有${GAME_NAMES[state.game]}版本</span>`;
 
     for (const raw of all) {
       const item = Object.assign({ game: state.game }, raw);
@@ -271,8 +271,8 @@
       const remove = document.createElement('button');
       remove.type = 'button';
       remove.className = 'btn btn-danger';
-      remove.title = '删除实例';
-      remove.setAttribute('aria-label', '删除实例');
+      remove.title = '删除版本';
+      remove.setAttribute('aria-label', '删除版本');
       remove.innerHTML = icon('trash', 15) + '<span>删除</span>';
       remove.addEventListener('click', () => openDeleteModal(item.game, item.name, item.path));
       actions.append(launch, open, remove);
@@ -286,7 +286,7 @@
 
   function openDeleteModal(game, name, path) {
     deleteTarget = { game, name };
-    deleteModalBody.textContent = `删除${GAME_NAMES[game] || ''}实例「${name}」？`;
+    deleteModalBody.textContent = `删除${GAME_NAMES[game] || ''}版本「${name}」？`;
     deleteModalPath.textContent = path || '';
     deleteModalPath.hidden = !path;
     btnDeleteConfirm.disabled = false;
@@ -327,7 +327,7 @@
     const label = `${GAME_NAMES[pending.game] || ''} · ${pending.instance} · ${pending.version_label || ''}`;
     let pct = 0;
     if (importing) {
-      taskTitle.textContent = '正在导入实例';
+      taskTitle.textContent = '正在导入版本';
       const done = Number(pending.bytes_done) || 0;
       const total = Number(pending.bytes_total) || 0;
       pct = total > 0 ? Math.min(100, (done / total) * 100) : 0;
@@ -398,7 +398,7 @@
     } else {
       const badge = document.createElement('span');
       badge.className = 'badge tone-accent';
-      badge.textContent = `${count} 个实例`;
+      badge.textContent = `${count} 个版本`;
       heroTrailing.appendChild(badge);
     }
     if (document.activeElement !== rootInput) {
@@ -534,7 +534,7 @@
       saveRoot();
       return;
     }
-    const picked = await window.km.pickFolder({ prompt: '选择实例存放目录' });
+    const picked = await window.km.pickFolder({ prompt: '选择版本存放目录' });
     if (!picked || typeof picked !== 'string') return;
     const path = picked.trim().replace(/[\\/]+$/, '');
     if (!path) return;
