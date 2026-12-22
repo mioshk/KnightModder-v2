@@ -36,7 +36,17 @@
       <div class="list">
         <div class="list-head">
           <span>我的皮肤</span>
-          <button type="button" class="btn btn-ghost btn-refresh" id="btn-refresh" title="刷新皮肤列表">刷新</button>
+          <div class="list-head-actions">
+            <button type="button" class="btn btn-ghost btn-select" id="btn-select" title="多选皮肤">多选</button>
+            <button type="button" class="btn btn-ghost btn-refresh" id="btn-refresh" title="刷新皮肤列表">刷新</button>
+          </div>
+        </div>
+        <div class="batch-bar" id="batch-bar" hidden>
+          <span class="batch-count" id="batch-count">已选 0 项</span>
+          <div class="batch-actions">
+            <button type="button" class="btn btn-ghost btn-batch" id="btn-select-all">全选</button>
+            <button type="button" class="btn btn-danger btn-batch" id="btn-remove-selected" disabled>移除选中</button>
+          </div>
         </div>
         <div class="grid" id="grid"></div>
         <div class="empty" id="empty" hidden>暂无内容</div>

@@ -29,6 +29,11 @@
   const btnIndex = document.getElementById('btn-index');
   const btnPick = document.getElementById('btn-pick');
   const btnRefresh = document.getElementById('btn-refresh');
+  const btnSelect = document.getElementById('btn-select');
+  const batchBar = document.getElementById('batch-bar');
+  const batchCount = document.getElementById('batch-count');
+  const btnSelectAll = document.getElementById('btn-select-all');
+  const btnRemoveSelected = document.getElementById('btn-remove-selected');
   const toast = document.getElementById('toast');
 
   heroIcon.innerHTML = icon('grid', 22);
@@ -54,6 +59,9 @@
   let refreshBusy = false;
   let refreshSeq = 0;
   let refreshScheduled = false;
+  let selectMode = false;
+  let removeBusy = false;
+  const selected = new Set();
 
   function invoke(action, payload) {
     return window.km.invoke(action, payload || {}).catch((e) => ({ error: String(e) }));
@@ -114,6 +122,18 @@
         cover.dataset.coverName = skin.name;
       }
     }
+    const check = document.createElement('button');
+    check.type = 'button';
+    check.className = 'cover-check';
+    check.setAttribute('role', 'checkbox');
+    check.setAttribute('aria-label', `选择 ${skin.name}`);
+    check.setAttribute('aria-checked', selected.has(skin.name) ? 'true' : 'false');
+    check.innerHTML = icon('check', 12);
+    check.addEventListener('click', (event) => {
+      event.stopPropagation();
+      if (selectMode) toggleSelected(skin.name);
+    });
+    cover.appendChild(check);
     return cover;
   }
 
@@ -174,6 +194,10 @@
     const card = document.createElement('div');
     card.className = 'skin-card';
     card.dataset.name = skin.name;
+    if (selected.has(skin.name)) card.classList.add('selected');
+    card.addEventListener('click', () => {
+      if (selectMode) toggleSelected(skin.name);
+    });
     card.appendChild(createCover(skin));
 
     const body = document.createElement('div');
@@ -211,6 +235,7 @@
   function renderGrid(focusRename) {
     const skins = state.skins || [];
     grid.textContent = '';
+    grid.classList.toggle('select-mode', selectMode);
     empty.hidden = skins.length > 0;
     const fragment = document.createDocumentFragment();
     for (const skin of skins) fragment.appendChild(createCard(skin));
@@ -295,7 +320,104 @@
   function render() {
     renderHero();
     renderGrid(false);
+    updateBatchBar();
   }
+
+  function toggleSelected(name) {
+    if (selected.has(name)) selected.delete(name);
+    else selected.add(name);
+    syncCardSelection(name);
+    updateBatchBar();
+  }
+
+  function syncCardSelection(name) {
+    const on = selected.has(name);
+    for (const card of grid.children) {
+      if (card.dataset.name !== name) continue;
+      card.classList.toggle('selected', on);
+      const check = card.querySelector('.cover-check');
+      if (check) check.setAttribute('aria-checked', on ? 'true' : 'false');
+    }
+  }
+
+  function syncAllCards() {
+    for (const skin of state.skins || []) syncCardSelection(skin.name);
+  }
+
+  function updateBatchBar() {
+    const total = (state.skins || []).length;
+    const count = selected.size;
+    batchCount.textContent = `已选 ${count} 项`;
+    const allSelected = total > 0 && count === total;
+    btnSelectAll.textContent = allSelected ? '取消全选' : '全选';
+    btnSelectAll.disabled = total === 0;
+    btnRemoveSelected.textContent = count > 0 ? `移除选中 (${count})` : '移除选中';
+    btnRemoveSelected.disabled = count === 0 || removeBusy;
+    btnSelect.disabled = removeBusy;
+  }
+
+  function setSelectMode(on) {
+    if (selectMode === on) return;
+    selectMode = on;
+    if (!on) selected.clear();
+    editing = null;
+    btnSelect.textContent = on ? '退出多选' : '多选';
+    btnSelect.classList.toggle('active', on);
+    batchBar.hidden = !on;
+    renderGrid(false);
+    updateBatchBar();
+  }
+
+  function toggleSelectAll() {
+    const skins = state.skins || [];
+    const allSelected = skins.length > 0 && skins.every((skin) => selected.has(skin.name));
+    if (allSelected) {
+      selected.clear();
+    } else {
+      for (const skin of skins) selected.add(skin.name);
+    }
+    syncAllCards();
+    updateBatchBar();
+  }
+
+  async function removeSelected() {
+    if (removeBusy || selected.size === 0) return;
+    const names = (state.skins || [])
+      .map((skin) => skin.name)
+      .filter((name) => selected.has(name));
+    if (!names.length) return;
+    removeBusy = true;
+    updateBatchBar();
+    const res = await invoke('remove_skins', { names });
+    removeBusy = false;
+    if (!res) {
+      updateBatchBar();
+      return;
+    }
+    if (res.error && !res.message) {
+      showToast(res.error, true);
+      updateBatchBar();
+      return;
+    }
+    if (res.message) {
+      showToast(res.error ? `${res.message}，${res.error}` : res.message, !!res.error);
+    }
+    selected.clear();
+    setSelectMode(false);
+    if (res.refresh) scheduleRefresh();
+  }
+
+  btnSelect.addEventListener('click', () => {
+    if (removeBusy) return;
+    setSelectMode(!selectMode);
+  });
+  btnSelectAll.addEventListener('click', toggleSelectAll);
+  btnRemoveSelected.addEventListener('click', removeSelected);
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && selectMode && !editing) {
+      setSelectMode(false);
+    }
+  });
 
   function showToast(message, isError) {
     const text = String(message || '').trim();
@@ -331,6 +453,9 @@
     state.subtitle = data.subtitle || '';
     state.skins = Array.isArray(data.skins) ? data.skins : [];
     if (editing && !state.skins.some((skin) => skin.name === editing)) editing = null;
+    for (const name of Array.from(selected)) {
+      if (!state.skins.some((skin) => skin.name === name)) selected.delete(name);
+    }
     render();
     if (!initialScrollSettled) {
       // WebView 打开时页面可能被焦点/初始尺寸带着滚下去一点，把顶部 padding 裁掉；
@@ -512,7 +637,7 @@
       return;
     }
     if (res.message) {
-      showToast(res.error ? `${res.message}；${res.error}` : res.message, !!res.error);
+      showToast(res.error ? `${res.message}，${res.error}` : res.message, !!res.error);
       coverCache.clear();
       coverInflight.clear();
       coverMissing.clear();

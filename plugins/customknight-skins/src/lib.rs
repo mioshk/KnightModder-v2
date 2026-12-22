@@ -688,6 +688,23 @@ fn remove_skin(game_path: &str, name: &str) -> Result<String, String> {
     Ok(format!("已移除皮肤：{name}"))
 }
 
+/// 批量移除皮肤：单个失败不影响其余皮肤，返回（已移除，失败说明）。
+fn remove_skins(game_path: &str, names: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut removed = Vec::new();
+    let mut failures = Vec::new();
+    for raw in names {
+        let name = raw.trim();
+        if name.is_empty() {
+            continue;
+        }
+        match remove_skin(game_path, name) {
+            Ok(_) => removed.push(name.to_string()),
+            Err(error) => failures.push(format!("{name}：{error}")),
+        }
+    }
+    (removed, failures)
+}
+
 fn rename_skin(game_path: &str, old: &str, new: &str) -> Result<String, String> {
     let new = new.trim();
     if !safe_name(old) || !safe_name(new) {
@@ -1257,7 +1274,7 @@ unsafe fn read_json(ptr: *const c_char) -> String {
 #[no_mangle]
 pub extern "C" fn km_plugin_info() -> *mut c_char {
     into_c(
-        r#"{"id":"customknight-skins","name":"空洞皮肤安装管理器","version":"2.3.3","game":"hk","description":"选皮肤压缩包，直接装进 Custom Knight 的 Skins 目录；界面在 KnightModder 内显示。"}"#
+        r#"{"id":"customknight-skins","name":"空洞皮肤安装管理器","version":"2.3.4","game":"hk","description":"选皮肤压缩包，直接装进 Custom Knight 的 Skins 目录；界面在 KnightModder 内显示。"}"#
             .to_string(),
     )
 }
@@ -1319,16 +1336,21 @@ pub extern "C" fn km_plugin_action(req_json: *const c_char) -> *mut c_char {
                     let message = if installed.len() == 1 {
                         format!("皮肤已安装：{}", installed.join("、"))
                     } else {
-                        format!("已安装 {} 个皮肤：{}", installed.len(), installed.join("、"))
+                        format!("已安装 {} 个皮肤", installed.len())
                     };
                     build_action_result(&message, true, "")
                 } else if installed.is_empty() {
-                    build_action_result("", false, &format!("安装失败：{}", failures.join("；")))
+                    let error = if failures.len() == 1 {
+                        format!("安装失败：{}", failures.join("；"))
+                    } else {
+                        format!("安装失败：{} 个压缩包均无法安装", failures.len())
+                    };
+                    build_action_result("", false, &error)
                 } else {
                     build_action_result(
-                        &format!("已安装 {} 个皮肤：{}", installed.len(), installed.join("、")),
+                        &format!("已安装 {} 个皮肤", installed.len()),
                         true,
-                        &format!("{} 个失败：{}", failures.len(), failures.join("；")),
+                        &format!("{} 个失败", failures.len()),
                     )
                 }
             }
@@ -1346,6 +1368,45 @@ pub extern "C" fn km_plugin_action(req_json: *const c_char) -> *mut c_char {
             Ok(message) => build_action_result(&message, true, ""),
             Err(error) => build_action_result("", false, &error),
         },
+        "remove_skins" => {
+            let names: Vec<String> = req
+                .payload
+                .get("names")
+                .and_then(|v| v.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::trim))
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let (removed, failures) = remove_skins(&req.game_path, &names);
+            if removed.is_empty() && failures.is_empty() {
+                build_action_result("", false, "请选择要移除的皮肤")
+            } else if failures.is_empty() {
+                let message = if removed.len() == 1 {
+                    format!("已移除皮肤：{}", removed.join("、"))
+                } else {
+                    format!("已移除 {} 个皮肤", removed.len())
+                };
+                build_action_result(&message, true, "")
+            } else if removed.is_empty() {
+                let error = if failures.len() == 1 {
+                    format!("移除失败：{}", failures.join("；"))
+                } else {
+                    format!("移除失败：{} 个皮肤均无法移除", failures.len())
+                };
+                build_action_result("", false, &error)
+            } else {
+                build_action_result(
+                    &format!("已移除 {} 个皮肤", removed.len()),
+                    true,
+                    &format!("{} 个失败", failures.len()),
+                )
+            }
+        }
         "refresh" => build_action_result("", true, ""),
         "open_skin_index" => build_open_url_result(SKIN_INDEX_URL),
         // 以下三个动作给 WebView 插件界面用：state 取整页数据，cover 按需取封面，其余复用上面的动作。
@@ -1898,6 +1959,34 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert!(leftovers.is_empty(), "unexpected leftovers: {leftovers:?}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remove_skins_action_removes_multiple_and_reports_failures() {
+        let base = std::env::temp_dir().join(format!("km-remove-many-{}-{}", stamp(), std::process::id()));
+        let skins = skins_dir_for_test(&base);
+        for name in ["Alpha", "Beta", "Gamma"] {
+            fs::create_dir_all(skins.join(name)).unwrap();
+            fs::write(skins.join(name).join("Knight.png"), b"png").unwrap();
+        }
+        let req_json = serde_json::json!({
+            "action": "remove_skins",
+            "payload": { "names": ["Alpha", "Beta", "Missing", "Gamma"] },
+            "game_path": base.to_string_lossy()
+        })
+        .to_string();
+        let req = CString::new(req_json).unwrap();
+        let ptr = km_plugin_action(req.as_ptr());
+        let value: serde_json::Value =
+            serde_json::from_str(&unsafe { read_json(ptr) }).unwrap();
+        assert_eq!(value["message"], "已移除 3 个皮肤");
+        assert_eq!(value["error"], "1 个失败");
+        assert_eq!(value["refresh"], true);
+        unsafe { km_plugin_free(ptr) };
+        assert!(!skins.join("Alpha").exists());
+        assert!(!skins.join("Beta").exists());
+        assert!(!skins.join("Gamma").exists());
         let _ = fs::remove_dir_all(&base);
     }
 

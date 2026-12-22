@@ -1,7 +1,7 @@
 {
   "id": "customknight-skins",
   "name": "空洞皮肤安装管理器",
-  "version": "2.3.3",
+  "version": "2.3.4",
   "game": "hk",
   "description": "选皮肤压缩包，直接装进 Custom Knight 的 Skins 目录；可一键浏览推荐的公开皮肤。",
   "dll": "plugin.dll",
