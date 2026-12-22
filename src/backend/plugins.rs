@@ -28,6 +28,8 @@ type km_plugin_view = unsafe extern "C" fn(*const c_char) -> *mut c_char;
 type km_plugin_action = unsafe extern "C" fn(*const c_char) -> *mut c_char;
 #[allow(non_camel_case_types)]
 type km_plugin_free = unsafe extern "C" fn(*mut c_char);
+#[allow(non_camel_case_types)]
+type km_plugin_ui = unsafe extern "C" fn(*const c_char, *mut usize) -> *const u8;
 
 fn game_matches(value: &str, game: &str) -> bool {
     let value = value.trim().to_ascii_lowercase();
@@ -254,11 +256,13 @@ pub struct PluginPackage {
     pub path: PathBuf,
     /// 插件包的 WebView 入口 HTML；旧版单 DLL 插件为 None（走旧版声明式界面）。
     pub ui_entry: Option<PathBuf>,
+    /// DLL 是否内嵌了 WebView 界面资源（导出 `km_plugin_ui`），单 DLL 插件据此走网页界面。
+    pub embedded_ui: bool,
 }
 
 impl PluginPackage {
     pub fn is_web(&self) -> bool {
-        self.ui_entry.is_some()
+        self.ui_entry.is_some() || self.embedded_ui
     }
 
     /// 插件 UI 根目录：WebView 自定义协议只允许访问这个目录。
@@ -408,6 +412,14 @@ fn with_library<T>(
     f(&lib)
 }
 
+/// 检测 DLL 是否导出 `km_plugin_ui`（内嵌 WebView 界面资源的单 DLL 插件）。
+fn has_embedded_ui(dll: &Path) -> bool {
+    let Ok(lib) = (unsafe { Library::new(dll) }) else {
+        return false;
+    };
+    unsafe { lib.get::<km_plugin_ui>(b"km_plugin_ui\0").is_ok() }
+}
+
 /// 读取插件元数据（安装前也要用它拿 id）。
 pub fn read_info(dll: &Path) -> Result<PluginInfo, String> {
     with_library(dll, |lib| {
@@ -498,10 +510,12 @@ fn package_from_dir(dir: &Path) -> Option<PluginPackage> {
         let entry = dir.join(ui_raw);
         entry.is_file().then_some(entry)
     };
+    let embedded_ui = ui_entry.is_none() && has_embedded_ui(&dll_path);
     Some(PluginPackage {
         info,
         path: dll_path,
         ui_entry,
+        embedded_ui,
     })
 }
 
@@ -533,20 +547,31 @@ where
         }
         if let Ok(info) = reader(&path) {
             if info.matches_game(game) {
+                let embedded_ui = has_embedded_ui(&path);
                 found.push(PluginPackage {
                     info,
                     path,
                     ui_entry: None,
+                    embedded_ui,
                 });
             }
         }
     }
-    // 同一个 id 同时有旧版单 DLL 和插件包时，优先使用插件包。
+    // 同一个 id 同时有旧版单 DLL 和插件包时，优先使用带界面资源的那个（磁盘 UI 优先于内嵌 UI）。
+    fn ui_rank(plugin: &PluginPackage) -> u8 {
+        if plugin.ui_entry.is_some() {
+            2
+        } else if plugin.embedded_ui {
+            1
+        } else {
+            0
+        }
+    }
     let mut by_id: std::collections::HashMap<String, PluginPackage> =
         std::collections::HashMap::new();
     for plugin in found {
         match by_id.get(&plugin.info.id) {
-            Some(existing) if existing.is_web() && !plugin.is_web() => {}
+            Some(existing) if ui_rank(existing) > ui_rank(&plugin) => {}
             _ => {
                 by_id.insert(plugin.info.id.clone(), plugin);
             }
@@ -634,22 +659,17 @@ fn find_manifest_dir(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-fn backup_existing(root: &Path, id: &str) {
-    let pid = std::process::id();
+/// 删除同 id 的旧插件文件/目录，直接替换为新版本，不在 Plugins 目录留下备份。
+fn remove_existing(root: &Path, id: &str) -> Result<(), String> {
     let old_dir = root.join(id);
     if old_dir.exists() {
-        let backup = root.join(format!(".bak-{id}-{pid}"));
-        if backup.exists() {
-            let _ = fsutil::remove_path(&backup);
-        }
-        let _ = fs::rename(&old_dir, &backup);
+        fsutil::remove_path(&old_dir).map_err(|e| format!("移除旧插件目录失败：{e}"))?;
     }
     let old_dll = root.join(format!("{id}.dll"));
     if old_dll.exists() {
-        let backup = root.join(format!(".bak-{id}-{pid}.dll"));
-        let _ = fs::remove_file(&backup);
-        let _ = fs::rename(&old_dll, &backup);
+        fs::remove_file(&old_dll).map_err(|e| format!("移除旧插件失败：{e}"))?;
     }
+    Ok(())
 }
 
 fn install_package_in(root: &Path, package_root: &Path) -> Result<PluginPackage, String> {
@@ -666,7 +686,7 @@ fn install_package_in(root: &Path, package_root: &Path) -> Result<PluginPackage,
     }
     let dest = root.join(&info.id);
     if !is_same_path(package_root, &dest) {
-        backup_existing(root, &info.id);
+        remove_existing(root, &info.id)?;
         fsutil::copy_recursive(package_root, &dest)
             .map_err(|e| format!("安装插件包失败：{e}"))?;
     }
@@ -677,10 +697,12 @@ fn install_package_in(root: &Path, package_root: &Path) -> Result<PluginPackage,
         let entry = dest.join(ui_raw);
         entry.is_file().then_some(entry)
     };
+    let embedded_ui = ui_entry.is_none() && has_embedded_ui(&dll_path);
     Ok(PluginPackage {
         info,
         path: dll_path,
         ui_entry,
+        embedded_ui,
     })
 }
 
@@ -696,17 +718,19 @@ where
     validate_info(&info)?;
     let dest = root.join(format!("{}.dll", info.id));
     if !is_same_path(dll_source, &dest) {
-        backup_existing(root, &info.id);
+        remove_existing(root, &info.id)?;
         fs::copy(dll_source, &dest).map_err(|e| format!("安装插件失败：{e}"))?;
     }
+    let embedded_ui = has_embedded_ui(&dest);
     Ok(PluginPackage {
         info,
         path: dest,
         ui_entry: None,
+        embedded_ui,
     })
 }
 
-/// 从 zip / 文件夹 / 单个 dll 安装插件；同名 id 直接替换（旧版先备份）。
+/// 从 zip / 文件夹 / 单个 dll 安装插件；同名 id 直接替换。
 /// zip/文件夹里有 plugin.json 按插件包安装，否则按旧版单 DLL 插件安装。
 fn install_in_with<F>(
     app_dir: &Path,

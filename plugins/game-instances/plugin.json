@@ -1,0 +1,9 @@
+{
+  "id": "game-instances",
+  "name": "游戏实例管理器",
+  "version": "1.0.11",
+  "game": "both",
+  "description": "下载并管理空洞骑士 / 丝之歌的独立版本实例。",
+  "dll": "plugin.dll",
+  "ui": ""
+}

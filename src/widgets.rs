@@ -427,6 +427,42 @@ pub fn ok_dot() -> Div {
         .flex_shrink_0()
 }
 
+/// 软件内统一 toast 样式：与插件页 toast 一致（深色半透明胶囊 + 蓝色圆点 + 投影）。
+pub fn toast_pill(text: impl Into<gpui::SharedString>) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(8.))
+        .flex_shrink_0()
+        .pt(px(9.))
+        .pb(px(9.))
+        .pl(px(13.))
+        .pr(px(16.))
+        .rounded(px(999.))
+        .bg(gpui::rgba(0x151C29F0))
+        .border_1()
+        .border_color(gpui::rgba(0xFFFFFF1A))
+        .text_size(px(FS_SM))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(gpui::rgb(0xE9EEF8))
+        .whitespace_nowrap()
+        .shadow(vec![BoxShadow {
+            color: gpui::rgba(0x00000073).into(),
+            offset: point(px(0.), px(10.)),
+            blur_radius: px(30.),
+            spread_radius: px(0.),
+        }])
+        .child(
+            div()
+                .size(px(6.))
+                .rounded_full()
+                .bg(gpui::rgb(0x5B8CFF))
+                .flex_shrink_0(),
+        )
+        .child(text.into())
+}
+
 /// 彩色首字方块：没有封面图时当占位图标用。
 pub fn icon_tile(text: impl Into<gpui::SharedString>, size: f32) -> Div {
     div()
@@ -530,8 +566,6 @@ pub enum Btn {
     /// 下载暂停 / 继续 / 取消等控制按钮：ACCENT_SOFT 底 + ACCENT 描边，避免融进列表/进度背景。
     Control,
     Ghost,
-    /// 顶栏那种只保留实底、不显示外描边的次要按钮。
-    GhostPlain,
     Warning,
     Danger,
 }
@@ -650,17 +684,6 @@ fn btn_surface(kind: Btn) -> Div {
                     .border_color(rgb(ACCENT))
                     .text_color(rgb(TEXT))
             }),
-        // 顶栏按钮去掉外描边：深色底保留，描边色与底色一致，悬停只提亮底色。
-        Btn::GhostPlain => base
-            .bg(rgb(PANEL))
-            .border_1()
-            .border_color(rgb(PANEL))
-            .text_color(rgb(TEXT_MUTED))
-            .hover(|s| {
-                s.bg(rgb(PANEL_HOVER))
-                    .border_color(rgb(PANEL_HOVER))
-                    .text_color(rgb(TEXT))
-            }),
     }
 }
 
@@ -680,7 +703,6 @@ fn btn_icon_color(kind: Btn) -> u32 {
         Btn::Subtle => TEXT,
         Btn::Control => ACCENT_HOVER,
         Btn::Ghost => TEXT_MUTED,
-        Btn::GhostPlain => TEXT_MUTED,
     }
 }
 
@@ -692,6 +714,23 @@ pub fn btn_icon(
 ) -> Div {
     let color = btn_icon_color(kind);
     btn_surface(kind)
+        .child(icon(icon_name, 16., color))
+        .child(text.into())
+}
+
+/// 顶栏无按钮样式操作：去掉底色和描边，只保留图标和文字，尺寸与普通按钮一致；
+/// 悬停时图标与文字一起转白（由调用方传入 hovered 状态，避免 gpui 悬停文字色不重排）。
+pub fn btn_header_link(
+    text: impl Into<gpui::SharedString>,
+    icon_name: &'static str,
+    hovered: bool,
+) -> Div {
+    let color = if hovered { 0xFFFFFF } else { TEXT_MUTED };
+    btn_shape()
+        .cursor_pointer()
+        .border_1()
+        .border_color(rgba(0x00000000))
+        .text_color(rgb(color))
         .child(icon(icon_name, 16., color))
         .child(text.into())
 }
@@ -1206,7 +1245,6 @@ mod tests {
             "Btn::Subtle",
             "Btn::Control",
             "Btn::Ghost",
-            "Btn::GhostPlain",
         ];
         let positions: Vec<usize> = names
             .iter()
@@ -1284,19 +1322,23 @@ mod tests {
                 && control.contains(".text_color(rgb(ACCENT_HOVER))"),
             "暂停 / 取消控制按钮应为 ACCENT_SOFT 底 + ACCENT 描边 + ACCENT_HOVER 字，不能和背景同色"
         );
-        let ghost = &block[positions[8]..positions[9]];
+        let ghost = &block[positions[8]..block.len()];
         assert!(
             ghost.contains(".bg(rgb(PANEL))")
                 && ghost.contains(".border_color(rgb(BORDER_STRONG))")
                 && ghost.contains(".text_color(rgb(TEXT_MUTED))"),
             "取消 / 次要按钮必须有可见的深色底和描边，不能透明融进背景"
         );
-        let ghost_plain = &block[positions[9]..block.len()];
+        let header_start = code.find("pub fn btn_header_link(").expect("应有顶栏无按钮样式操作");
+        let header_end = code.find("pub fn btn_row_icon(").expect("应有列表行内按钮");
+        let header_link = &code[header_start..header_end];
         assert!(
-            ghost_plain.contains(".bg(rgb(PANEL))")
-                && ghost_plain.contains(".border_color(rgb(PANEL))")
-                && ghost_plain.contains(".text_color(rgb(TEXT_MUTED))"),
-            "顶栏无描边按钮应只保留深色实底，不显示可见外描边"
+            !header_link.contains(".bg(")
+                && header_link.contains(".border_color(rgba(0x00000000))")
+                && header_link.contains("if hovered { 0xFFFFFF } else { TEXT_MUTED }")
+                && header_link.contains(".text_color(rgb(color))")
+                && header_link.contains(".child(icon(icon_name, 16., color))"),
+            "顶栏按钮应去掉底色和描边，只保留图标与文字，悬停图标和文字都转白"
         );
         let disabled_start = code.find("pub fn btn_disabled(").expect("应有禁用按钮");
         let disabled_end = code.find("pub fn progress_bar(").expect("应有进度条组件");
@@ -1321,7 +1363,6 @@ mod tests {
             "Btn::Subtle => TEXT",
             "Btn::Control => ACCENT_HOVER",
             "Btn::Ghost => TEXT_MUTED",
-            "Btn::GhostPlain => TEXT_MUTED",
         ] {
             assert!(icon_block.contains(needle), "图标按钮配色应与深色文字同色系: {needle}");
         }

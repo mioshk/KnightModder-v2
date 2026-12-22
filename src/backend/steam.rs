@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::backend::paths::{game_exe, normalize, same_path};
+use crate::backend::paths::{game_exe, normalize, real_case, same_path};
 
 pub const STEAM_APPID: &str = "367520";
 
@@ -15,7 +15,7 @@ pub const STEAM_APPID: &str = "367520";
 pub fn steam_root() -> Option<PathBuf> {
     if let Ok(key) = windows_registry::CURRENT_USER.open(r"SOFTWARE\Valve\Steam") {
         if let Ok(path) = key.get_string("SteamPath") {
-            let path = PathBuf::from(normalize(&path));
+            let path = PathBuf::from(real_case(&path));
             if path.is_dir() {
                 return Some(path);
             }
@@ -28,7 +28,10 @@ pub fn steam_root() -> Option<PathBuf> {
     if let Ok(pf) = std::env::var("ProgramFiles") {
         candidates.push(PathBuf::from(pf).join("Steam"));
     }
-    candidates.into_iter().find(|p| p.is_dir())
+    candidates
+        .into_iter()
+        .map(|p| PathBuf::from(real_case(&p.to_string_lossy())))
+        .find(|p| p.is_dir())
 }
 
 /// 所有 Steam 库（首个是 Steam 根目录自己）。
@@ -47,7 +50,7 @@ fn steam_libraries(root: &Path) -> Vec<PathBuf> {
         let mut quoted = line.split('"').filter(|s| !s.trim().is_empty());
         let _ = quoted.next(); // path
         if let Some(value) = quoted.next() {
-            let path = PathBuf::from(normalize(&value.replace("\\\\", "\\")));
+            let path = PathBuf::from(real_case(&value.replace("\\\\", "\\")));
             if path.is_dir() && !libraries.iter().any(|p| same_path(&p.to_string_lossy(), &path.to_string_lossy())) {
                 libraries.push(path);
             }
@@ -77,6 +80,7 @@ pub fn official_install_dir_for(appid: &str) -> Option<PathBuf> {
                     .join("steamapps")
                     .join("common")
                     .join(dir.replace("\\\\", "\\"));
+                let full = PathBuf::from(real_case(&full.to_string_lossy()));
                 if full.is_dir() {
                     return Some(full);
                 }
@@ -199,15 +203,16 @@ fn fixed_drives() -> Vec<PathBuf> {
         .collect()
 }
 
-/// 自动检测的浅层起点：盘符根两层 + 常见游戏目录两层。
-/// Steam 官方目录另外走 manifest 精确定位（见 `detect_all_once`），不再深递归整个 Program Files。
+/// 自动检测起点：盘符根三层 + 常见游戏目录三层。
+/// Steam 官方目录另外走 manifest 精确定位（见 `detect_all_once`），
+/// 插件创建的实例目录（`<Steam>\KnightModderInstances\<游戏>\<版本>` 等）再按已知根深层扫描。
 fn common_scan_roots() -> Vec<(PathBuf, usize)> {
     let mut roots: Vec<(PathBuf, usize)> = Vec::new();
 
     for drive in fixed_drives() {
-        // 盘符根扫两层：E:\07_Games\Hollow.Knight.v1.5.78.11833 这种自定义目录也能命中。
-        // 只到二层，且跳过系统/缓存目录，后台线程内完成，不会卡住界面。
-        roots.push((drive.clone(), 2));
+        // 盘符根扫三层：E:\07_Games\Hollow.Knight.v1.5.78.11833 这种自定义目录也能命中。
+        // 跳过系统/缓存目录，后台线程内完成，不会卡住界面。
+        roots.push((drive.clone(), 3));
         for rel in [
             "Program Files",
             "Program Files (x86)",
@@ -219,7 +224,7 @@ fn common_scan_roots() -> Vec<(PathBuf, usize)> {
         ] {
             let candidate = drive.join(rel);
             if candidate.is_dir() {
-                roots.push((candidate, 2));
+                roots.push((candidate, 3));
             }
         }
     }
@@ -229,11 +234,69 @@ fn common_scan_roots() -> Vec<(PathBuf, usize)> {
         for rel in ["Desktop", "Documents", "Downloads", "Games", "我的游戏"] {
             let candidate = profile.join(rel);
             if candidate.is_dir() {
-                roots.push((candidate, 2));
+                roots.push((candidate, 3));
             }
         }
     }
 
+    roots
+}
+
+/// 从插件配置 `%LOCALAPPDATA%\KnightModder\game-instances\config.json` 读取
+/// 用户自定义的实例根目录（结构：`{"roots":{"hk":"D:\\...","ss":"D:\\..."}}`）。
+fn plugin_instance_roots_from(config_path: &Path) -> Vec<PathBuf> {
+    let Ok(text) = std::fs::read_to_string(config_path) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    let Some(map) = value.get("roots").and_then(|roots| roots.as_object()) else {
+        return Vec::new();
+    };
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for raw in map.values().filter_map(|v| v.as_str()) {
+        let text = raw.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(real_case(text));
+        if path.is_dir()
+            && !roots
+                .iter()
+                .any(|p| same_path(&p.to_string_lossy(), &path.to_string_lossy()))
+        {
+            roots.push(path);
+        }
+    }
+    roots
+}
+
+/// 已知的游戏实例深层目录：插件默认把实例放到 `<Steam>\KnightModderInstances\<游戏>\<版本>`，
+/// 也可以由用户在插件里指定自定义根目录；这些路径层级较深，单独按已知根扫描。
+fn extra_scan_roots() -> Vec<(PathBuf, usize)> {
+    let mut roots: Vec<(PathBuf, usize)> = Vec::new();
+    if let Some(steam) = steam_root() {
+        for library in steam_libraries(&steam) {
+            for path in [
+                library.join("KnightModderInstances"),
+                library.join("steamapps").join("common"),
+            ] {
+                if path.is_dir() {
+                    roots.push((path, 4));
+                }
+            }
+        }
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let config = PathBuf::from(local)
+            .join("KnightModder")
+            .join("game-instances")
+            .join("config.json");
+        for path in plugin_instance_roots_from(&config) {
+            roots.push((path, 4));
+        }
+    }
     roots
 }
 
@@ -299,6 +362,8 @@ fn scan_dir_tree_both(
 /// 一次遍历找出本机所有《空洞骑士》/《丝之歌》候选目录。
 pub fn detect_all_once() -> DetectedGames {
     let mut roots = common_scan_roots();
+    // 深层实例目录（KnightModderInstances、插件自定义根目录、steamapps\common）。
+    roots.extend(extra_scan_roots());
     // Steam 官方目录直接读 manifest 定位，避免为了 D:\Programs\Steam\... 深扫整个 Program Files。
     for appid in ["367520", "1030300"] {
         if let Some(dir) = official_install_dir_for(appid) {
@@ -516,19 +581,65 @@ mod tests {
         let src = include_str!("steam.rs");
         let end = src.find("mod tests {").unwrap_or(src.len());
         let code = &src[..end];
-        let start = code.find("自动检测的浅层起点").unwrap();
+        let start = code.find("自动检测起点").unwrap();
         let detection = &code[start..];
         assert!(detection.contains("official_install_dir_for(appid)"));
         assert!(detection.contains("[\"367520\", \"1030300\"]"));
         assert!(!detection.contains("GOG.com"));
         assert!(detection.contains("fixed_drives"));
-        assert!(detection.contains("roots.push((drive.clone(), 2))"));
-        assert!(detection.contains("roots.push((candidate, 2))"));
+        assert!(detection.contains("roots.push((drive.clone(), 3))"));
+        assert!(detection.contains("roots.push((candidate, 3))"));
+        assert!(detection.contains("extra_scan_roots"));
+        assert!(detection.contains("KnightModderInstances"));
+        assert!(detection.contains("plugin_instance_roots_from"));
         assert!(detection.contains("sort_paths(&mut found.hollow)"));
         assert!(detection.contains("sort_paths(&mut found.silksong)"));
         assert!(detection.contains("looks_like_silksong_name"));
         assert!(detection.contains("is_hollow_root"));
         assert!(detection.contains("is_silksong_root"));
+    }
+
+    #[test]
+    fn deep_instance_folders_are_detected() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("km-deep-inst-{}-{nonce}", std::process::id()));
+        let instances = base.join("KnightModderInstances");
+        let hk = instances.join("HollowKnight").join("1.4.3.2");
+        let ss = instances.join("Silksong").join("1.0.30000");
+        std::fs::create_dir_all(&hk).unwrap();
+        std::fs::create_dir_all(&ss).unwrap();
+        std::fs::write(hk.join("hollow_knight.exe"), b"exe").unwrap();
+        std::fs::write(ss.join("Hollow Knight Silksong.exe"), b"exe").unwrap();
+
+        let mut found = DetectedGames::default();
+        scan_dir_tree_both(&instances, 4, &mut found);
+        assert_eq!(found.hollow, vec![hk]);
+        assert_eq!(found.silksong, vec![ss]);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn plugin_custom_instance_roots_are_read_from_config() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("km-inst-cfg-{}-{nonce}", std::process::id()));
+        let custom = base.join("MyInstances");
+        std::fs::create_dir_all(&custom).unwrap();
+        let config = base.join("config.json");
+        let json = format!(
+            "{{\"roots\":{{\"hk\":\"{}\",\"ss\":\"\"}}}}",
+            custom.to_string_lossy().replace('\\', "\\\\")
+        );
+        std::fs::write(&config, json).unwrap();
+        assert_eq!(plugin_instance_roots_from(&config), vec![custom]);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

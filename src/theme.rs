@@ -102,7 +102,7 @@ pub const HEADER_H: f32 = 52.0;
 pub const DETAIL_DRAWER_W: f32 = 360.0;
 /// 插件独立页面顶部宿主返回栏高度（WebView 从它下方开始覆盖内容区）。
 /// 按钮 pt(14) + 高 32 = 46，余下 16px 作为按钮与插件内容之间的固定间距。
-pub const PLUGIN_WEB_BACK_H: f32 = 62.0;
+pub const PLUGIN_WEB_BACK_H: f32 = 104.0;
 /// 自定义滚动条画在滚动容器右侧 10px 内，列表必须多留 6px，避免行尾状态/箭头贴住滚动条。
 pub const SCROLL_GUTTER: f32 = 16.0;
 

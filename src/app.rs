@@ -33,7 +33,7 @@ use crate::text_field::TextField;
 use crate::theme::*;
 use crate::widgets::*;
 
-pub const APP_VERSION: &str = "2.4.0";
+pub const APP_VERSION: &str = "2.5.0";
 
 /// 暂时隐藏所有夸克登录入口；以后需要恢复时改成 `true` 即可，登录实现保持原样。
 pub(crate) const QUARK_LOGIN_UI_ENABLED: bool = false;
@@ -400,6 +400,8 @@ pub struct AppRoot {
     pub profile_selected: std::collections::BTreeSet<String>,
     /// 鼠标悬停中的方案名；悬停时在光标旁浮出完整说明，不改变卡片高度。
     pub profile_hovered: Option<String>,
+    /// 当前悬停在顶栏哪个按钮上：悬停时按钮图标和文字一起转白。
+    pub header_hover: Option<&'static str>,
     /// 鼠标悬停方案时的窗口坐标（浮层说明跟随鼠标定位）。
     pub profile_hover_pos: Option<Point<Pixels>>,
     /// 方案弹窗编辑卡里的就地错误提示（重名 / 超长），比再弹一层对话框顺手
@@ -662,6 +664,7 @@ impl AppRoot {
             profile_editor: None,
             profile_selected: std::collections::BTreeSet::new(),
             profile_hovered: None,
+            header_hover: None,
             profile_hover_pos: None,
             profile_edit_error: None,
             profile_scroll: ScrollHandle::default(),
@@ -1454,19 +1457,14 @@ impl AppRoot {
             return;
         }
 
-        let mut body = format!("检测出以下《{game_name}》目录：\n");
+        let body = format!("检测出以下《{game_name}》目录，点击路径即可选用：");
         let mut choices = Vec::with_capacity(installs.len());
-        for (index, path) in installs.iter().enumerate() {
-            let number = index + 1;
+        for path in &installs {
             let path = path.to_string_lossy().into_owned();
-            body.push_str(&format!("{number}. {path}\n"));
             choices.push((
-                format!("选择第{number}个"),
+                path.clone(),
                 DialogAction::UseDetectedDir { game, path },
             ));
-        }
-        while body.ends_with("\n\n") {
-            body.pop();
         }
 
         self.state.dialog = Some(Dialog {
@@ -5027,10 +5025,30 @@ impl AppRoot {
                                     .child(self.header(cx))
                                     .child(
                                         div()
+                                            .relative()
                                             .flex_1()
                                             .min_h(px(0.))
                                             .overflow_hidden()
-                                            .child(body),
+                                            .child(body)
+                                            .when_some(
+                                                if plugin_page_open {
+                                                    None
+                                                } else {
+                                                    self.state.toast.clone()
+                                                },
+                                                |d, toast| {
+                                                    d.child(
+                                                        div()
+                                                            .absolute()
+                                                            .bottom(px(24.))
+                                                            .left(px(0.))
+                                                            .right(px(0.))
+                                                            .flex()
+                                                            .justify_center()
+                                                            .child(toast_pill(toast)),
+                                                    )
+                                                },
+                                            ),
                                     ),
                             ),
                     )
@@ -5131,39 +5149,12 @@ impl AppRoot {
                     .child(faint(summary))
                     .child(div().flex_1())
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.))
-                            .when_some(self.state.toast.clone(), |d, toast| {
-                                d.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .flex_shrink_0()
-                                        .rounded(px(R_SM))
-                                        .bg(rgb(SUCCESS_SOFT))
-                                        .border_1()
-                                        .border_color(rgb(SUCCESS))
-                                        .px(px(8.))
-                                        .py(px(2.))
-                                        .line_height(px(16.))
-                                        .text_size(px(FS_XS))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(SUCCESS))
-                                        .whitespace_nowrap()
-                                        .child(toast),
-                                )
-                            })
-                            .child(
-                                btn_log("一键复制", "copy")
-                                    .id("btn-copy-log")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(log_text.clone()));
-                                        this.show_toast("日志已一键复制", cx);
-                                    })),
-                            ),
+                        btn_log("一键复制", "copy")
+                            .id("btn-copy-log")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(log_text.clone()));
+                                this.show_toast("日志已一键复制", cx);
+                            })),
                     )
                     .child(
                         btn_log("清空", "trash")
@@ -5489,98 +5480,6 @@ impl AppRoot {
         (name, count, false)
     }
 
-    /// 侧边栏底部的「游戏实例」入口：58px 渐变卡片，点击打开实例管理（暂为建设中占位）。
-    fn instance_entry(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mode = self
-            .state
-            .mode
-            .map(|mode| mode.name())
-            .unwrap_or(if self.state.is_silksong() { "BepInEx" } else { "Modding API" });
-        let subtitle = format!("默认实例 · {mode}");
-        div()
-            .id("btn-instance-entry")
-            .group("instance-entry")
-            .w_full()
-            .h(px(58.))
-            .px(px(12.))
-            .gap(px(10.))
-            .flex()
-            .items_center()
-            .rounded(px(10.))
-            .cursor_pointer()
-            .bg(linear_gradient(
-                180.,
-                linear_color_stop(rgb(PANEL_HOVER), 0.),
-                linear_color_stop(rgb(PANEL), 1.),
-            ))
-            .border_1()
-            .border_color(rgb(BORDER))
-            .hover(|s| {
-                s.bg(rgb(PANEL_HOVER))
-                    .border_color(rgb(ACCENT))
-                    .shadow(vec![BoxShadow {
-                        color: gpui::rgba(0x00000047).into(),
-                        offset: gpui::point(px(0.), px(4.)),
-                        blur_radius: px(14.),
-                        spread_radius: px(0.),
-                    }])
-            })
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.state.close_dropdowns();
-                this.state.notice_open = false;
-                this.state.show_info("游戏实例", "游戏实例功能建设中，敬请期待。");
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .size(px(40.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(10.))
-                    .bg(linear_gradient(
-                        140.,
-                        linear_color_stop(rgb(ACCENT_SOFT), 0.),
-                        linear_color_stop(rgb(VIOLET_SOFT), 1.),
-                    ))
-                    .border_1()
-                    .border_color(rgb(BORDER_STRONG))
-                    .group_hover("instance-entry", |s| s.border_color(rgb(ACCENT)))
-                    .child(icon("copy", 20., ACCENT_HOVER)),
-            )
-            .child(
-                col()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .gap(px(3.))
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child("游戏实例"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(rgb(TEXT_FAINT))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(subtitle),
-                    ),
-            )
-            .child(ok_dot())
-            .child(
-                icon("chevron", 14., TEXT_FAINT)
-                    .group_hover("instance-entry", |s| s.text_color(rgb(ACCENT_HOVER))),
-            )
-    }
-
     /// 侧边栏底部的「模组预设方案」入口：整块可点，标题在按钮内，
     /// 下方一行小字显示已应用的方案名，右侧圆点表示是否已应用。
     fn profile_entry(&mut self, cx: &mut Context<Self>) -> Div {
@@ -5590,14 +5489,12 @@ impl AppRoot {
             Self::profile_entry_summary(&self.state)
         };
         let open = self.state.profile_modal_open;
-        let instance_entry = self.instance_entry(cx);
 
         col()
             .p(px(10.))
             .border_t_1()
             .border_color(rgb(BORDER))
             .gap(px(8.))
-            .child(instance_entry)
             .child(
                 div()
                     .id("btn-profile-entry")
@@ -5789,7 +5686,7 @@ impl AppRoot {
             Page::Plugins => "grid",
             Page::Videos => "play",
         };
-        // 插件页面打开时，顶栏显示当前插件名称与简介。
+        // 插件页面打开时，顶栏只显示当前插件名称；简介显示在插件详情页内，避免被顶栏宽度截断。
         let plugin_page = if self.state.active_plugin.is_some() && self.state.plugin_view.is_some() {
             self.state.active_plugin.clone()
         } else {
@@ -5799,14 +5696,7 @@ impl AppRoot {
             .as_ref()
             .map(|p| p.info.name.clone())
             .unwrap_or_else(|| page.title().to_string());
-        let header_subtitle = if let Some(plugin) = plugin_page.as_ref() {
-            let desc = plugin.info.description.trim();
-            if desc.is_empty() {
-                "插件".to_string()
-            } else {
-                desc.to_string()
-            }
-        } else if self.state.is_silksong() {
+        let header_subtitle = if self.state.is_silksong() {
             match page {
                 Page::Home => "游戏路径与 BepInEx",
                 Page::Local => "管理已安装到 BepInEx 的 Mod",
@@ -5856,8 +5746,9 @@ impl AppRoot {
                             .text_color(rgb(TEXT))
                             .child(header_title),
                     )
-                    // 在线模组页不再显示标题旁的小字；本地页的右键贴士已移到选中后的底栏。
-                    .when(page != Page::Online, |d| {
+                    // 在线模组页不再显示标题旁的小字；本地页的右键贴士已移到选中后的底栏；
+                    // 插件页的简介在详情页正文顶部单独显示，不挤在顶栏标题右侧。
+                    .when(page != Page::Online && plugin_page.is_none(), |d| {
                         if page == Page::Local {
                             d
                         } else {
@@ -5870,10 +5761,23 @@ impl AppRoot {
             .child(
                 row()
                     .flex_shrink_0()
-                    .gap(px(10.))
+                    .gap(px(0.))
                     .child(
-                        btn_icon("教程", "book", Btn::GhostPlain)
+                        btn_header_link("教程", "book", self.header_hover == Some("guide"))
                             .id("btn-guide")
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                let next = if *hovered {
+                                    Some("guide")
+                                } else if this.header_hover == Some("guide") {
+                                    None
+                                } else {
+                                    this.header_hover
+                                };
+                                if this.header_hover != next {
+                                    this.header_hover = next;
+                                    cx.notify();
+                                }
+                            }))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let key = if this.state.is_silksong() {
                                     "usage_silksong"
@@ -5885,8 +5789,21 @@ impl AppRoot {
                             })),
                     )
                     .child(
-                        btn_icon("更新", "refresh", Btn::GhostPlain)
+                        btn_header_link("更新", "refresh", self.header_hover == Some("update"))
                             .id("btn-update")
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                let next = if *hovered {
+                                    Some("update")
+                                } else if this.header_hover == Some("update") {
+                                    None
+                                } else {
+                                    this.header_hover
+                                };
+                                if this.header_hover != next {
+                                    this.header_hover = next;
+                                    cx.notify();
+                                }
+                            }))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.check_update(cx);
                                 cx.notify();
@@ -5896,8 +5813,21 @@ impl AppRoot {
                         div()
                             .relative()
                             .child(
-                                btn_icon("通知", "bell", Btn::GhostPlain)
+                                btn_header_link("通知", "bell", self.header_hover == Some("notice"))
                                     .id("btn-notice")
+                                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                        let next = if *hovered {
+                                    Some("notice")
+                                } else if this.header_hover == Some("notice") {
+                                    None
+                                } else {
+                                    this.header_hover
+                                };
+                                        if this.header_hover != next {
+                                            this.header_hover = next;
+                                            cx.notify();
+                                        }
+                                    }))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let opening = !this.state.notice_open;
                                         this.state.close_dropdowns();
@@ -5925,8 +5855,21 @@ impl AppRoot {
                             }),
                     )
                     .child(
-                        btn_icon("赞赏", "coin", Btn::GhostPlain)
+                        btn_header_link("赞赏", "coin", self.header_hover == Some("reward"))
                             .id("btn-reward")
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                let next = if *hovered {
+                                    Some("reward")
+                                } else if this.header_hover == Some("reward") {
+                                    None
+                                } else {
+                                    this.header_hover
+                                };
+                                if this.header_hover != next {
+                                    this.header_hover = next;
+                                    cx.notify();
+                                }
+                            }))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_reward_image(cx);
                                 cx.notify();
@@ -5934,8 +5877,21 @@ impl AppRoot {
                     )
                     // 分享固定放在顶栏最后（账号入口默认隐藏时它就是最右一个按钮）。
                     .child(
-                        btn_icon("分享", "share", Btn::GhostPlain)
+                        btn_header_link("分享", "share", self.header_hover == Some("share"))
                             .id("btn-share")
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                let next = if *hovered {
+                                    Some("share")
+                                } else if this.header_hover == Some("share") {
+                                    None
+                                } else {
+                                    this.header_hover
+                                };
+                                if this.header_hover != next {
+                                    this.header_hover = next;
+                                    cx.notify();
+                                }
+                            }))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let text = refs::load().share_text();
                                 crate::backend::applog::trace(format!("分享按钮：复制文案 {text}"));
@@ -8326,15 +8282,30 @@ impl AppRoot {
         let mut choice_list = col().gap(px(6.));
         for (index, (label, action)) in choices.into_iter().enumerate() {
             choice_list = choice_list.child(
-                btn_icon(label, "chevron", Btn::Subtle)
+                div()
                     .w_full()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(R_MD))
+                    .bg(rgb(RAISED))
+                    .border_1()
+                    .border_color(rgb(BORDER_STRONG))
+                    .text_size(px(FS_SM))
+                    .text_color(rgb(TEXT))
+                    .cursor_pointer()
+                    .hover(|s| {
+                        s.bg(rgb(ACCENT_SOFT))
+                            .border_color(rgb(ACCENT))
+                            .text_color(rgb(ACCENT_HOVER))
+                    })
                     .id(("dlg-choice", index))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(current) = this.state.dialog.as_mut() {
                             current.action = action.clone();
                         }
                         this.apply_dialog(cx);
-                    })),
+                    }))
+                    .child(label),
             );
         }
 
@@ -9965,8 +9936,8 @@ mod tests {
     }
 
     #[test]
-    fn app_version_is_2_4_0() {
-        assert_eq!(APP_VERSION, "2.4.0");
+    fn app_version_is_2_5_0() {
+        assert_eq!(APP_VERSION, "2.5.0");
     }
 
     #[test]
@@ -10784,9 +10755,10 @@ mod tests {
             "header 左区须可收缩裁剪，避免撑破到抽屉区域");
         assert!(header.contains("page != Page::Online"),
             "在线模组页须隐藏标题旁的小字");
-        assert!(header.contains("btn_icon(\"赞赏\", \"coin\""),
-            "赞赏按钮须仍在 header 右区，且标签为两个字");
-        assert!(header.contains("btn_icon(\"分享\", \"share\"")
+        assert!(header.contains("btn_header_link(\"赞赏\", \"coin\"")
+            && header.contains("btn_header_link(\"分享\", \"share\""),
+            "顶栏按钮须去掉底色和描边，只保留图标与文字");
+        assert!(header.contains("btn_header_link(\"分享\", \"share\"")
             && header.contains("refs::load().share_text()")
             && header.contains("cx.write_to_clipboard(ClipboardItem::new_string(text))"),
             "分享按钮须用分享箭头图标并复制云端 refs.json 里的分享文案");
@@ -10809,7 +10781,7 @@ mod tests {
         );
         for label in ["教程", "更新", "通知", "赞赏", "分享"] {
             assert!(
-                header.contains(&format!("btn_icon(\"{label}\"")),
+                header.contains(&format!("btn_header_link(\"{label}\"")),
                 "顶栏按钮标签应统一为两个字：{label}"
             );
         }
@@ -11151,15 +11123,15 @@ mod tests {
 
         let current = APP_VERSION;
         let fake = UpdateInfo {
-            version: "2.4.1".into(),
+            version: "2.5.1".into(),
             changelog: "修好了下载，界面也更好用了。".into(),
             link: "https://example.com/KnightModder.exe".into(),
             release_page: String::new(),
         };
         let (body, url) = AppRoot::startup_update_payload(&fake, current)
             .expect("发现新版本时应生成弹窗内容");
-        assert!(body.contains("v2.4.1"));
-        assert!(body.contains("v2.4.0"));
+        assert!(body.contains("v2.5.1"));
+        assert!(body.contains("v2.5.0"));
         assert!(body.contains("修好了下载"));
         assert!(url.as_ref().unwrap().contains("example.com"));
 
@@ -11168,7 +11140,7 @@ mod tests {
         state.show_update_available(body, url);
         let dialog = state.dialog.as_ref().expect("新版本应自动弹出更新窗口");
         assert_eq!(dialog.title, "发现新版本");
-        assert!(dialog.body.contains("v2.4.0"));
+        assert!(dialog.body.contains("v2.5.0"));
         assert!(matches!(
             dialog.action,
             crate::state::DialogAction::ShowQr(_)
@@ -11544,9 +11516,9 @@ mod tests {
         assert!(code.contains("pub fn auto_detect_hollow_dirs"));
         assert!(code.contains("pub fn auto_detect_silksong_dirs"));
         assert!(!code.contains("detect_all_games"));
-        assert!(code.contains("检测出以下《{game_name}》目录："));
-        assert!(code.contains("body.push_str(&format!(\"{number}. {path}\\n\"))"));
-        assert!(code.contains("format!(\"选择第{number}个\")"));
+        assert!(code.contains("检测出以下《{game_name}》目录，点击路径即可选用："));
+        assert!(!code.contains("选择第"));
+        assert!(code.contains("path.clone(),\n                DialogAction::UseDetectedDir { game, path }"));
         assert!(code.contains("DialogAction::UseDetectedDir"));
         assert!(code.contains("current.action = action.clone()"));
         assert!(code.contains("self.start_detection(None, cx)"), "启动时应后台预热检测");
@@ -12124,7 +12096,7 @@ mod tests {
 
         assert!(home.contains("Modding API支持，必须使用1.5.78版本"), "首页 HERO 小字不对");
         assert!(silk.contains("Thunderstore支持，拥有市面上绝大多数Mod"), "丝之歌 HERO 小字不对");
-        assert!(app_code.contains("btn_icon(\"赞赏\", \"coin\""), "赞赏应使用金币图标且标签为两个字");
+        assert!(app_code.contains("btn_header_link(\"赞赏\", \"coin\""), "赞赏应使用金币图标且标签为两个字");
 
         for id in ["home-hero-launch", "silk-hero-launch"] {
             assert!(!home.contains(id) && !silk.contains(id), "HERO 不应再有启动游戏按钮 {id}");

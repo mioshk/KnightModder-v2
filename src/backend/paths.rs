@@ -17,6 +17,49 @@ pub fn normalize(path: &str) -> String {
     out.into_iter().collect()
 }
 
+/// 按磁盘上的真实名称还原路径大小写（Windows 不区分大小写，注册表/配置里常是小写）。
+/// 已存在的层级读取目录里的真实名字，尚未创建的部分保留原有写法；盘符始终转为大写。
+pub fn real_case(path: &str) -> String {
+    let normalized = path.replace('/', "\\");
+    let mut out = String::new();
+    let mut rest: &str = &normalized;
+    if rest.len() >= 2 && rest.as_bytes()[0].is_ascii_alphabetic() && rest.as_bytes()[1] == b':' {
+        out.push(rest.as_bytes()[0].to_ascii_uppercase() as char);
+        out.push(':');
+        rest = &rest[2..];
+        if let Some(stripped) = rest.strip_prefix('\\') {
+            out.push('\\');
+            rest = stripped;
+        }
+    } else if let Some(stripped) = rest.strip_prefix("\\\\") {
+        out.push_str("\\\\");
+        rest = stripped;
+    }
+    for part in rest.split('\\').filter(|p| !p.is_empty()) {
+        let parent = if out.is_empty() {
+            ".".to_string()
+        } else {
+            out.clone()
+        };
+        let actual = std::fs::read_dir(&parent).ok().and_then(|entries| {
+            entries.flatten().find_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                name.eq_ignore_ascii_case(part).then_some(name)
+            })
+        });
+        let chosen = actual.unwrap_or_else(|| part.to_string());
+        if !out.is_empty() && !out.ends_with('\\') {
+            out.push('\\');
+        }
+        out.push_str(&chosen);
+    }
+    if out.is_empty() {
+        path.to_string()
+    } else {
+        out
+    }
+}
+
 /// 去掉末尾分隔符，用于比较两个目录是否同一个。
 fn trim_tail(path: &str) -> &str {
     let p = path.trim_end_matches(['\\', '/']);
@@ -344,6 +387,29 @@ mod tests {
         assert_eq!(data_dir(&root), root.join("Hollow Knight_Data"));
         assert_eq!(managed_dir(&root), root.join("Hollow Knight_Data/Managed"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn real_case_restores_disk_casing_and_uppercases_drive() {
+        let base = temp_game("case");
+        let dir = base.join("Programs").join("Steam");
+        std::fs::create_dir_all(&dir).unwrap();
+        let lower = base.join("programs").join("steam");
+        let resolved = real_case(&lower.to_string_lossy());
+        let resolved = Path::new(&resolved);
+        assert_eq!(resolved.file_name().and_then(|n| n.to_str()), Some("Steam"));
+        assert_eq!(
+            resolved
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str()),
+            Some("Programs")
+        );
+        let missing = lower.join("KnightModderInstances").join("HollowKnight");
+        let resolved_missing = real_case(&missing.to_string_lossy());
+        assert!(resolved_missing.ends_with("KnightModderInstances\\HollowKnight"));
+        assert!(real_case(r"d:\nonexistent-km-test-dir").starts_with(r"D:\"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

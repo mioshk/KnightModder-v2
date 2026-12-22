@@ -2,11 +2,21 @@
   {
     "id": "customknight-skins",
     "name": "空洞皮肤安装管理器",
-    "version": "2.3.4",
+    "version": "2.3.5",
     "game": "hk",
     "description": "选皮肤压缩包，直接装进 Custom Knight 的 Skins 目录；可一键浏览推荐的公开皮肤。",
     "quarkUrl": "https://pan.quark.cn/s/9c048675b41c",
     "category": "外观美化",
     "tags": ["皮肤", "Custom Knight", "HK"]
+  },
+  {
+    "id": "game-instances",
+    "name": "游戏实例管理器",
+    "version": "1.0.11",
+    "game": "both",
+    "description": "下载并管理空洞骑士 / 丝之歌的独立版本实例。",
+    "quarkUrl": "https://pan.quark.cn/s/9c5b9538d83f",
+    "category": "游戏管理",
+    "tags": ["游戏实例", "版本", "Steam", "HK / SS"]
   }
 ]

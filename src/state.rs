@@ -714,7 +714,7 @@ pub struct Dialog {
     /// 有确认按钮时用这个文案；None 表示只有「知道了」。
     pub confirm_label: Option<String>,
     pub action: DialogAction,
-    /// 多个候选结果时逐条列出，每项自带“选它”按钮。
+    /// 多个候选结果时逐条列出，每项本身可点击。
     pub choices: Vec<(String, DialogAction)>,
 }
 

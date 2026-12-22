@@ -1271,10 +1271,42 @@ unsafe fn read_json(ptr: *const c_char) -> String {
     CStr::from_ptr(ptr).to_string_lossy().into_owned()
 }
 
+/// 内嵌在 DLL 里的 WebView 界面资源：分发时只需一个 plugin.dll，用户看不到 HTML/JS/CSS 源码。
+const UI_FILES: &[(&str, &[u8])] = &[
+    ("index.html", include_bytes!("../ui/index.html")),
+    ("style.css", include_bytes!("../ui/style.css")),
+    ("app.js", include_bytes!("../ui/app.js")),
+];
+
+/// 宿主通过自定义协议向 DLL 请求界面资源。
+/// `name` 为相对 UI 根目录的路径，返回静态数据指针并写入长度；找不到返回空指针。
+#[no_mangle]
+pub unsafe extern "C" fn km_plugin_ui(name: *const c_char, out_len: *mut usize) -> *const u8 {
+    if !out_len.is_null() {
+        *out_len = 0;
+    }
+    let raw = read_json(name);
+    let rel = raw.trim().trim_start_matches('/');
+    let rel = rel.strip_prefix("./").unwrap_or(rel);
+    let rel = if rel.is_empty() { "index.html" } else { rel };
+    if rel.contains("..") || rel.contains('\\') {
+        return std::ptr::null();
+    }
+    for (path, bytes) in UI_FILES {
+        if *path == rel {
+            if !out_len.is_null() {
+                *out_len = bytes.len();
+            }
+            return bytes.as_ptr();
+        }
+    }
+    std::ptr::null()
+}
+
 #[no_mangle]
 pub extern "C" fn km_plugin_info() -> *mut c_char {
     into_c(
-        r#"{"id":"customknight-skins","name":"空洞皮肤安装管理器","version":"2.3.4","game":"hk","description":"选皮肤压缩包，直接装进 Custom Knight 的 Skins 目录；界面在 KnightModder 内显示。"}"#
+        r#"{"id":"customknight-skins","name":"空洞皮肤安装管理器","version":"2.3.5","game":"hk","description":"选皮肤压缩包，直接装进 Custom Knight 的 Skins 目录；界面在 KnightModder 内显示。"}"#
             .to_string(),
     )
 }

@@ -1,0 +1,15 @@
+[package]
+name = "game-instances"
+version = "1.0.11"
+edition = "2021"
+description = "KnightModder 游戏实例管理器 DLL 插件"
+
+[lib]
+name = "game_instances"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows-registry = "0.5"

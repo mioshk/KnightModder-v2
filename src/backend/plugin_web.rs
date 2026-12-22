@@ -3,10 +3,13 @@
 //! 宿主不关心插件界面长什么样，只提供通用能力：
 //!   km.invoke(action, payload) -> 调用 DLL 的 km_plugin_action 并返回 ActionResult
 //!   km.pickFile({ prompt, multiple }) -> 系统文件选择框：单选返回路径或 null，多选返回路径数组
+//!   km.pickFolder({ prompt }) -> 系统目录选择框：返回目录路径或 null
 //!   km.getOp(opId) -> 查询在线一键安装进度
 //!   km.onEvent(fn) -> 接收宿主推送的事件（refresh / op_done）
 
 use std::borrow::Cow;
+use std::ffi::CString;
+use std::os::raw::c_char;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -32,6 +35,7 @@ pub enum WebMessage {
         id: u64,
         prompt: String,
         multiple: bool,
+        directories: bool,
     },
     GetOp {
         id: u64,
@@ -59,6 +63,9 @@ const INIT_SCRIPT: &str = r#"
     },
     pickFile(options) {
       return call("pick_file", { options: options || {} });
+    },
+    pickFolder(options) {
+      return call("pick_file", { options: Object.assign({}, options || {}, { directories: true }) });
     },
     getOp(opId) {
       return call("get_op", { op_id: opId });
@@ -194,6 +201,63 @@ fn serve_ui(root: &Path, entry_name: &str, request: &Request<Vec<u8>>) -> HttpRe
     }
 }
 
+/// 单 DLL 插件内嵌界面资源导出：`km_plugin_ui(name, &len) -> 静态数据指针`。
+#[allow(non_camel_case_types)]
+type KmPluginUi = unsafe extern "C" fn(*const c_char, *mut usize) -> *const u8;
+
+fn not_found_response() -> HttpResponse<Cow<'static, [u8]>> {
+    HttpResponse::builder()
+        .status(404)
+        .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(Cow::from(b"Not Found".to_vec()))
+        .unwrap()
+}
+
+/// 从插件 DLL 内嵌资源里读取界面文件（单 DLL 插件不落地 ui/ 目录）。
+fn serve_embedded(dll: &Path, request: &Request<Vec<u8>>) -> HttpResponse<Cow<'static, [u8]>> {
+    let raw_path = percent_decode(request.uri().path());
+    let rel = raw_path.trim_start_matches('/');
+    let rel = if rel.is_empty() { "index.html" } else { rel };
+    let safe = Path::new(rel)
+        .components()
+        .all(|component| matches!(component, Component::Normal(_) | Component::CurDir));
+    if !safe {
+        return not_found_response();
+    }
+    let Ok(lib) = (unsafe { libloading::Library::new(dll) }) else {
+        return HttpResponse::builder()
+            .status(500)
+            .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(Cow::Owned(format!("加载插件 DLL 失败：{}", dll.display()).into_bytes()))
+            .unwrap();
+    };
+    let Ok(func) = (unsafe { lib.get::<KmPluginUi>(b"km_plugin_ui\0") }) else {
+        return not_found_response();
+    };
+    let Ok(c_name) = CString::new(rel) else {
+        return not_found_response();
+    };
+    let mut len: usize = 0;
+    let ptr = unsafe { func(c_name.as_ptr(), &mut len as *mut usize) };
+    if ptr.is_null() || len == 0 {
+        return not_found_response();
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+    HttpResponse::builder()
+        .status(200)
+        .header(CONTENT_TYPE, mime_for(Path::new(rel)))
+        .header("Cache-Control", "no-store")
+        .body(Cow::Owned(bytes))
+        .unwrap()
+}
+
+enum UiSource {
+    /// 磁盘上的插件包：ui 目录 + 入口文件名。
+    Dir { root: PathBuf, entry_name: String },
+    /// 单 DLL 插件：界面资源内嵌在 DLL 里。
+    Embedded { dll: PathBuf },
+}
+
 /// WebView2 用户数据目录放在系统本地应用数据里，避免在 exe 旁边生成 `<exe>.WebView2` 文件夹。
 fn webview_data_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
@@ -203,7 +267,7 @@ fn webview_data_dir() -> PathBuf {
 }
 
 impl PluginWebView {
-    /// 为插件包创建一个隐藏的 WebView2 子窗口，加载 `ui_entry` 对应的页面。
+    /// 为插件包创建一个隐藏的 WebView2 子窗口，加载磁盘 `ui_entry` 对应的页面。
     pub fn open<W: HasWindowHandle>(parent: &W, ui_entry: &Path) -> Result<Self, String> {
         let ui_root = ui_entry
             .parent()
@@ -214,7 +278,24 @@ impl PluginWebView {
             .and_then(|n| n.to_str())
             .unwrap_or("index.html")
             .to_string();
-        let protocol_root = ui_root.clone();
+        Self::open_with(parent, UiSource::Dir { root: ui_root, entry_name })
+    }
+
+    /// 为单 DLL 插件创建 WebView2 子窗口，界面资源从 DLL 内嵌数据读取。
+    pub fn open_embedded<W: HasWindowHandle>(parent: &W, dll: &Path) -> Result<Self, String> {
+        Self::open_with(
+            parent,
+            UiSource::Embedded {
+                dll: dll.to_path_buf(),
+            },
+        )
+    }
+
+    fn open_with<W: HasWindowHandle>(parent: &W, source: UiSource) -> Result<Self, String> {
+        let entry_name = match &source {
+            UiSource::Dir { entry_name, .. } => entry_name.clone(),
+            UiSource::Embedded { .. } => "index.html".to_string(),
+        };
         let url = format!("{PROTOCOL}://localhost/{entry_name}");
 
         let messages: Arc<Mutex<Vec<WebMessage>>> = Arc::new(Mutex::new(Vec::new()));
@@ -233,8 +314,9 @@ impl PluginWebView {
             .with_default_context_menus(false)
             .with_url(url)
             .with_initialization_script(INIT_SCRIPT)
-            .with_custom_protocol(PROTOCOL.to_string(), move |_id, request| {
-                serve_ui(&protocol_root, &entry_name, &request)
+            .with_custom_protocol(PROTOCOL.to_string(), move |_id, request| match &source {
+                UiSource::Dir { root, entry_name } => serve_ui(root, entry_name, &request),
+                UiSource::Embedded { dll } => serve_embedded(dll, &request),
             })
             .with_navigation_handler(|url| {
                 url.starts_with("http://kmplugin.localhost")
@@ -269,6 +351,10 @@ impl PluginWebView {
                                 .to_string(),
                             multiple: options
                                 .get("multiple")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            directories: options
+                                .get("directories")
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false),
                         })

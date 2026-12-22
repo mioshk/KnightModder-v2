@@ -90,7 +90,6 @@ impl AppRoot {
             .cloned()
             .collect();
         let installed = self.state.installed_plugins.clone();
-        let catalog_ids: Vec<String> = catalog.iter().map(|entry| entry.id.clone()).collect();
 
         let preview_update = option_env!("KM_PLUGIN_PREVIEW_UPDATE").is_some();
         let mut cards: Vec<PluginCardData> = Vec::new();
@@ -131,9 +130,6 @@ impl AppRoot {
             });
         }
         for plugin in installed {
-            if !catalog_ids.is_empty() && !catalog_ids.iter().any(|id| id == &plugin.info.id) {
-                continue;
-            }
             if cards.iter().any(|card| card.id == plugin.info.id) {
                 continue;
             }
@@ -179,14 +175,17 @@ impl AppRoot {
             );
         } else {
             for (index, item) in cards.iter().enumerate() {
-                let mut tags = row().gap(px(6.)).flex_wrap();
-                let tag_items = if item.tags.is_empty() {
-                    vec![item.game.clone()]
-                } else {
-                    item.tags.clone()
+                let is_game_tag = |value: &str| {
+                    let value = value.trim();
+                    value.eq_ignore_ascii_case("hk")
+                        || value.eq_ignore_ascii_case("ss")
+                        || value.eq_ignore_ascii_case("hk / ss")
+                        || value == item.game
                 };
-                for value in tag_items {
-                    tags = tags.child(tag(value));
+                let mut tags = row().gap(px(6.)).h(px(22.)).overflow_hidden();
+                // 游戏标记已固定显示在下方状态行，标签行不再重复放 HK / SS。
+                for value in item.tags.iter().filter(|value| !is_game_tag(value)) {
+                    tags = tags.child(tag(value.clone()));
                 }
 
                 let description = if item.description.trim().is_empty() {
@@ -195,7 +194,7 @@ impl AppRoot {
                     item.description.clone()
                 };
 
-                let mut actions = row().w_full().gap(px(8.));
+                let mut actions = row().w_full().h(px(32.)).gap(px(8.));
                 if item.installed {
                     if let Some(plugin) = item.package.clone() {
                         actions = actions.child(
@@ -268,26 +267,45 @@ impl AppRoot {
                     );
                 }
 
+                // 卡片内各区块固定高度（标题单行、说明两行、标签/状态单行），
+                // 保证不同描述长度的卡片高度一致，分隔线、版本行和按钮逐行对齐。
                 let card_el = card()
                     .w(px(300.))
-                    .min_h(px(210.))
                     .p(px(16.))
                     .gap(px(9.))
                     .child(
                         div()
+                            .w_full()
+                            .h(px(22.))
+                            .line_height(px(22.))
                             .text_size(px(15.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(TEXT))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
                             .child(item.name.clone()),
                     )
-                    .child(muted(description))
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(38.))
+                            .line_height(px(19.))
+                            .text_size(px(FS_SM))
+                            .text_color(rgb(TEXT_MUTED))
+                            .overflow_hidden()
+                            .line_clamp(2)
+                            .text_ellipsis()
+                            .child(description),
+                    )
                     .child(tags)
                     .child(divider())
                     .child(
                         row()
                             .w_full()
+                            .h(px(22.))
                             .gap(px(6.))
-                            .flex_wrap()
+                            .overflow_hidden()
                             .when(!item.cloud_version.trim().is_empty(), |d| {
                                 let (fg, bg) = if item.has_update {
                                     (WARNING, WARNING_SOFT)
@@ -389,12 +407,8 @@ impl AppRoot {
         self.close_plugin(cx);
         let ctx = self.plugin_context();
         if plugin.is_web() {
-            let Some(entry) = plugin.ui_entry.clone() else {
-                self.state
-                    .show_error("加载插件界面失败", "插件清单里没有界面入口".to_string());
-                cx.notify();
-                return;
-            };
+            let entry = plugin.ui_entry.clone();
+            let dll_path = plugin.path.clone();
             let parent_hwnd = raw_window_handle::HasWindowHandle::window_handle(&*window)
                 .ok()
                 .and_then(|handle| match handle.as_raw() {
@@ -419,11 +433,21 @@ impl AppRoot {
             // 放到前景任务里执行：任务由消息循环轮询，此时 App 没有被借用。
             cx.spawn(async move |this, cx| {
                 crate::backend::applog::trace(format!(
-                    "创建插件 WebView：hwnd=0x{parent_hwnd:X} entry={}",
-                    entry.display()
+                    "创建插件 WebView：hwnd=0x{parent_hwnd:X} source={}",
+                    entry
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| format!("embedded:{}", dll_path.display()))
                 ));
-                let result =
-                    plugin_web::PluginWebView::open(&plugin_web::ParentHwnd(parent_hwnd), &entry);
+                let result = match entry.as_deref() {
+                    Some(entry) => {
+                        plugin_web::PluginWebView::open(&plugin_web::ParentHwnd(parent_hwnd), entry)
+                    }
+                    None => plugin_web::PluginWebView::open_embedded(
+                        &plugin_web::ParentHwnd(parent_hwnd),
+                        &dll_path,
+                    ),
+                };
                 let _ = this.update(cx, |this, cx| {
                     if this.plugin_web_instance != instance {
                         return;
@@ -577,10 +601,11 @@ impl AppRoot {
                 id,
                 prompt,
                 multiple,
+                directories,
             } => {
                 let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
-                    files: true,
-                    directories: false,
+                    files: !directories,
+                    directories,
                     multiple,
                     prompt: if prompt.trim().is_empty() {
                         None
@@ -864,8 +889,14 @@ impl AppRoot {
             .as_ref()
             .map(|p| p.is_web())
             .unwrap_or(false);
+        let description_text = self
+            .state
+            .active_plugin
+            .as_ref()
+            .map(|p| p.info.description.trim().to_string())
+            .unwrap_or_default();
         if is_web {
-            // 插件内容由 WebView2 子窗口覆盖在下方区域；宿主只保留顶部返回栏。
+            // 插件内容由 WebView2 子窗口覆盖在下方区域；宿主顶部保留返回栏和插件简介。
             return div()
                 .relative()
                 .size_full()
@@ -875,7 +906,7 @@ impl AppRoot {
                 .flex_col()
                 .bg(rgb(BG))
                 .child(
-                    row()
+                    col()
                         .w_full()
                         .h(px(PLUGIN_WEB_BACK_H))
                         .flex_shrink_0()
@@ -883,10 +914,29 @@ impl AppRoot {
                         .px(px(18.))
                         .pt(px(14.))
                         .child(
-                            btn_icon("返回插件中心", "arrow-left", Btn::Subtle)
-                                .id("plugin-page-back")
-                                .on_click(cx.listener(|this, _, _, cx| this.close_plugin(cx))),
-                        ),
+                            row()
+                                .w_full()
+                                .flex_shrink_0()
+                                .child(
+                                    btn_icon("返回插件中心", "arrow-left", Btn::Subtle)
+                                        .id("plugin-page-back")
+                                        .on_click(cx.listener(|this, _, _, cx| this.close_plugin(cx))),
+                                ),
+                        )
+                        .when(!description_text.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .w_full()
+                                    .h(px(40.))
+                                    .line_height(px(20.))
+                                    .text_size(px(FS_SM))
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .overflow_hidden()
+                                    .line_clamp(2)
+                                    .text_ellipsis()
+                                    .child(description_text),
+                            )
+                        }),
                 )
                 .child(div().flex_1().min_h(px(0.)));
         }
@@ -909,17 +959,36 @@ impl AppRoot {
             .flex_col()
             .bg(rgb(BG))
             .child(
-                row()
+                col()
                     .w_full()
                     .flex_shrink_0()
                     .gap(px(8.))
                     .px(px(18.))
                     .pt(px(14.))
                     .child(
-                        btn_icon("返回插件中心", "arrow-left", Btn::Subtle)
-                            .id("plugin-page-back")
-                            .on_click(cx.listener(|this, _, _, cx| this.close_plugin(cx))),
-                    ),
+                        row()
+                            .w_full()
+                            .flex_shrink_0()
+                            .child(
+                                btn_icon("返回插件中心", "arrow-left", Btn::Subtle)
+                                    .id("plugin-page-back")
+                                    .on_click(cx.listener(|this, _, _, cx| this.close_plugin(cx))),
+                            ),
+                    )
+                    .when(!description_text.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .h(px(40.))
+                                .line_height(px(20.))
+                                .text_size(px(FS_SM))
+                                .text_color(rgb(TEXT_MUTED))
+                                .overflow_hidden()
+                                .line_clamp(2)
+                                .text_ellipsis()
+                                .child(description_text),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -956,28 +1025,12 @@ impl AppRoot {
                 d.child(
                     div()
                         .absolute()
-                        .bottom(px(26.))
+                        .bottom(px(24.))
                         .left(px(0.))
                         .right(px(0.))
                         .flex()
                         .justify_center()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .flex_shrink_0()
-                                .rounded(px(R_SM))
-                                .bg(rgb(SUCCESS_SOFT))
-                                .border_1()
-                                .border_color(rgb(SUCCESS))
-                                .px(px(10.))
-                                .py(px(6.))
-                                .text_size(px(FS_XS))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(SUCCESS))
-                                .whitespace_nowrap()
-                                .child(toast),
-                        ),
+                        .child(toast_pill(toast)),
                 )
             })
     }
