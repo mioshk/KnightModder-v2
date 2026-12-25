@@ -1,7 +1,7 @@
 {
   "id": "randomizer-zh",
   "name": "Randomizer 4 汉化",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "game": "hk",
   "description": "为空洞骑士 Randomizer 4 模组安装中文汉化，让游戏内的随机设置菜单与提示显示中文；支持一键安装、更新与恢复英文。",
   "dll": "plugin.dll",

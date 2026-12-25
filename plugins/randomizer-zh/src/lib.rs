@@ -1,9 +1,14 @@
 //! Randomizer 4 汉化 —— 插件包 DLL（cdylib）+ 自带 WebView2 界面。
 //!
-//! 把内嵌的中文汉化 `language.json` 安装到
+//! 把内嵌的中文汉化写入
 //! `<游戏目录>/hollow_knight_Data/Managed/Mods/Randomizer 4/language.json`。
 //! RandomizerMod 4 启动时在 `LocalizationData.Load()` 读取该文件（键为英文原文，
 //! 值为中文），所以安装/恢复后需要重启游戏才会生效。
+//!
+//! 词条说明：`language.json` 只保存固定文案；像杂项说明里
+//! `Notch costs of charms will be randomized to a total in [70,110]. ` 这种
+//! 带运行时数字的句子，RandomizerMod 只能整句精确查表，因此安装时由本插件按
+//! 0..=240（最小值 ≤ 最大值）的全部合法区间现场展开写入，仓库里的译文保持精简。
 //!
 //! 插件包 = 单个 plugin.dll（内嵌界面资源与汉化文件），界面由插件自己的
 //! HTML/CSS/JS 在宿主内嵌的 WebView2 里渲染，通过 km.invoke 调 DLL 的
@@ -12,6 +17,7 @@
 
 use serde::Deserialize;
 use std::ffi::{CStr, CString};
+use std::fmt::Write as _;
 use std::fs;
 use std::os::raw::c_char;
 use std::path::{Path, PathBuf};
@@ -19,14 +25,23 @@ use std::sync::OnceLock;
 
 const PLUGIN_ID: &str = "randomizer-zh";
 const PLUGIN_NAME: &str = "Randomizer 4 汉化";
-const PLUGIN_VERSION: &str = "1.0.0";
+const PLUGIN_VERSION: &str = "1.0.2";
 
-/// 内嵌的中文汉化文件（标准 JSON，UTF-8 无 BOM）。
+/// 内嵌的固定词条汉化文件（标准 JSON，UTF-8 无 BOM）。
 const LANGUAGE_JSON: &str = include_str!("../language.json");
 /// RandomizerMod 的安装目录名（csproj CopyMod 目标固定为 Mods\Randomizer 4）。
 const MOD_FOLDER: &str = "Randomizer 4";
-/// 覆盖前把用户原来的 language.json 备份到这里（只备份第一次遇到的原文件）。
-const BACKUP_FILE: &str = "language.json.km-bak";
+/// 旧版本插件留下的备份文件；现在不再备份，安装/恢复时顺手清掉。
+const LEGACY_BACKUP_FILE: &str = "language.json.km-bak";
+
+/// 杂项设置里护符槽总数允许的范围（MenuRange(0, 240)，最小值 ≤ 最大值）。
+const NOTCH_MIN: u32 = 0;
+const NOTCH_MAX: u32 = 240;
+
+const NOTCH_CAPTION_PREFIX: &str = "Notch costs of charms will be randomized to a total in [";
+const NOTCH_CAPTION_MID: &str = "]. ";
+const NOTCH_CAPTION_ZH_PREFIX: &str = "护符槽的费用总数将被随机分配在 [";
+const NOTCH_CAPTION_ZH_SUFFIX: &str = "] 之间。";
 
 // ---------- 传给 DLL 的 JSON ----------
 
@@ -44,7 +59,7 @@ struct Request {
     game_path: String,
 }
 
-// ---------- 路径与状态 ----------
+// ---------- 路径 ----------
 
 fn mods_root(game_path: &str) -> Result<PathBuf, String> {
     if game_path.trim().is_empty() {
@@ -60,7 +75,9 @@ fn mod_dir(game_path: &str) -> Result<PathBuf, String> {
     Ok(mods_root(game_path)?.join(MOD_FOLDER))
 }
 
-fn entry_count() -> usize {
+// ---------- 译文生成 ----------
+
+fn base_entry_count() -> usize {
     static COUNT: OnceLock<usize> = OnceLock::new();
     *COUNT.get_or_init(|| {
         serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(LANGUAGE_JSON)
@@ -69,6 +86,45 @@ fn entry_count() -> usize {
     })
 }
 
+fn dynamic_notch_count() -> usize {
+    let n = (NOTCH_MAX - NOTCH_MIN + 1) as usize;
+    n * (n + 1) / 2
+}
+
+fn entry_count() -> usize {
+    base_entry_count() + dynamic_notch_count()
+}
+
+/// 安装到游戏的完整 language.json：固定词条 + 按合法区间展开的护符槽总数说明。
+fn installed_language_json() -> &'static str {
+    static FULL: OnceLock<String> = OnceLock::new();
+    FULL.get_or_init(build_installed_language_json)
+}
+
+fn build_installed_language_json() -> String {
+    let trimmed = LANGUAGE_JSON.trim_end();
+    let body = trimmed.strip_suffix('}').unwrap_or(trimmed).trim_end();
+    let mut out = String::with_capacity(trimmed.len() + 3_000_000);
+    out.push_str(body);
+    for mn in NOTCH_MIN..=NOTCH_MAX {
+        for mx in mn..=NOTCH_MAX {
+            out.push_str(",\n    \"");
+            out.push_str(NOTCH_CAPTION_PREFIX);
+            let _ = write!(out, "{mn},{mx}");
+            out.push_str(NOTCH_CAPTION_MID);
+            out.push_str("\": \"");
+            out.push_str(NOTCH_CAPTION_ZH_PREFIX);
+            let _ = write!(out, "{mn},{mx}");
+            out.push_str(NOTCH_CAPTION_ZH_SUFFIX);
+            out.push('"');
+        }
+    }
+    out.push_str("\n}\n");
+    out
+}
+
+// ---------- 状态 ----------
+
 #[derive(Debug)]
 struct StateInfo {
     mod_dir: PathBuf,
@@ -76,26 +132,22 @@ struct StateInfo {
     mod_found: bool,
     /// language.json 存在。
     language_exists: bool,
-    /// language.json 内容与本插件内嵌汉化完全一致。
+    /// language.json 内容与本插件将写入的汉化完全一致。
     installed: bool,
-    /// 存在语言文件，但不是本插件写入的（其它汉化/自定义）。
+    /// 存在语言文件，但不是本插件写入的（其它汉化/旧版本/自定义）。
     other_language: bool,
-    /// 存在原版备份额文件 language.json.km-bak。
-    backup_exists: bool,
 }
 
 fn inspect(game_path: &str) -> Result<StateInfo, String> {
     let dir = mod_dir(game_path)?;
     let mod_found = dir.join("RandomizerMod.dll").is_file();
     let target = dir.join("language.json");
-    let backup = dir.join(BACKUP_FILE);
     let language_exists = target.is_file();
     let installed = language_exists
         && fs::read(&target)
-            .map(|bytes| bytes == LANGUAGE_JSON.as_bytes())
+            .map(|bytes| bytes == installed_language_json().as_bytes())
             .unwrap_or(false);
     Ok(StateInfo {
-        backup_exists: backup.is_file(),
         mod_found,
         language_exists,
         installed,
@@ -121,15 +173,9 @@ fn describe(info: &StateInfo) -> (&'static str, &'static str, String) {
         )
     } else if info.other_language {
         (
-            "已有其它语言文件",
-            "warning",
-            "安装汉化前会自动把现有的 language.json 备份为 language.json.km-bak".to_string(),
-        )
-    } else if info.backup_exists {
-        (
             "未安装汉化",
             "warning",
-            "检测到原版备份 language.json.km-bak，可重新安装汉化".to_string(),
+            "检测到现有的 language.json，点击「安装汉化」会直接覆盖为中文汉化".to_string(),
         )
     } else {
         (
@@ -153,23 +199,10 @@ fn install_language(game_path: &str) -> Result<String, String> {
         return Ok("汉化已是最新版本，无需重复安装。".to_string());
     }
     let target = info.mod_dir.join("language.json");
-    let backup = info.mod_dir.join(BACKUP_FILE);
-    let mut backed_up = false;
-    if info.language_exists {
-        let existing = fs::read(&target).map_err(|e| format!("读取现有 language.json 失败：{e}"))?;
-        // 只保留最早那份原版备份；重复安装/更新不覆盖它。
-        if !backup.exists() {
-            fs::write(&backup, &existing).map_err(|e| format!("备份原 language.json 失败：{e}"))?;
-            backed_up = true;
-        }
-    }
-    fs::write(&target, LANGUAGE_JSON.as_bytes())
+    let _ = fs::remove_file(info.mod_dir.join(LEGACY_BACKUP_FILE));
+    fs::write(&target, installed_language_json().as_bytes())
         .map_err(|e| format!("写入 language.json 失败：{e}"))?;
-    if backed_up {
-        Ok("中文汉化已安装，原 language.json 已备份为 language.json.km-bak。重启游戏后生效。".to_string())
-    } else {
-        Ok("中文汉化已安装！请重启游戏，再打开 Randomizer 4 菜单即可看到中文。".to_string())
-    }
+    Ok("中文汉化已安装！请重启游戏，再打开 Randomizer 4 菜单即可看到中文。".to_string())
 }
 
 fn restore_english(game_path: &str) -> Result<String, String> {
@@ -180,12 +213,9 @@ fn restore_english(game_path: &str) -> Result<String, String> {
         ));
     }
     let target = info.mod_dir.join("language.json");
-    let backup = info.mod_dir.join(BACKUP_FILE);
-    if backup.is_file() {
-        let original = fs::read(&backup).map_err(|e| format!("读取原版备份失败：{e}"))?;
-        fs::write(&target, &original).map_err(|e| format!("恢复 language.json 失败：{e}"))?;
-        fs::remove_file(&backup).map_err(|e| format!("清理备份文件失败：{e}"))?;
-        return Ok("已恢复原来的 language.json，重启游戏后生效。".to_string());
+    let legacy = info.mod_dir.join(LEGACY_BACKUP_FILE);
+    if legacy.is_file() {
+        let _ = fs::remove_file(&legacy);
     }
     if target.is_file() {
         fs::remove_file(&target).map_err(|e| format!("删除 language.json 失败：{e}"))?;
@@ -225,7 +255,7 @@ fn build_web_state(game_path: &str) -> String {
     let entries = entry_count();
     match inspect(game_path) {
         Err(err) => format!(
-            r#"{{"mod_found":false,"installed":false,"language_exists":false,"other_language":false,"backup_exists":false,"status":"未选择游戏目录","tone":"warning","subtitle":{},"mod_dir":"","entries":{},"version":{}}}"#,
+            r#"{{"mod_found":false,"installed":false,"language_exists":false,"other_language":false,"status":"未选择游戏目录","tone":"warning","subtitle":{},"mod_dir":"","entries":{},"version":{}}}"#,
             json_str(&err),
             entries,
             json_str(PLUGIN_VERSION)
@@ -233,12 +263,11 @@ fn build_web_state(game_path: &str) -> String {
         Ok(info) => {
             let (status, tone, subtitle) = describe(&info);
             format!(
-                r#"{{"mod_found":{},"installed":{},"language_exists":{},"other_language":{},"backup_exists":{},"status":{},"tone":{},"subtitle":{},"mod_dir":{},"entries":{},"version":{}}}"#,
+                r#"{{"mod_found":{},"installed":{},"language_exists":{},"other_language":{},"status":{},"tone":{},"subtitle":{},"mod_dir":{},"entries":{},"version":{}}}"#,
                 info.mod_found,
                 info.installed,
                 info.language_exists,
                 info.other_language,
-                info.backup_exists,
                 json_str(status),
                 json_str(tone),
                 json_str(&subtitle),
@@ -251,7 +280,7 @@ fn build_web_state(game_path: &str) -> String {
 }
 
 fn build_view(ctx: &Context) -> String {
-    let (status, tone, subtitle, installed, backup_exists) = match inspect(&ctx.game_path) {
+    let (status, tone, subtitle, installed) = match inspect(&ctx.game_path) {
         Ok(info) => {
             let (status, tone, subtitle) = describe(&info);
             (
@@ -259,7 +288,6 @@ fn build_view(ctx: &Context) -> String {
                 tone.to_string(),
                 subtitle,
                 info.installed,
-                info.backup_exists,
             )
         }
         Err(err) => (
@@ -267,11 +295,10 @@ fn build_view(ctx: &Context) -> String {
             "warning".to_string(),
             err,
             false,
-            false,
         ),
     };
     let primary_label = if installed { "重新安装汉化" } else { "安装汉化" };
-    let restore_btn = if installed || backup_exists {
+    let restore_btn = if installed {
         r#"{"label":"恢复英文","action":"restore","arg":"","file_picker":false,"icon":"refresh"}"#
     } else {
         "null"
@@ -463,7 +490,7 @@ mod tests {
         unsafe { km_plugin_free(ptr) };
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["id"], "randomizer-zh");
-        assert_eq!(value["version"], "1.0.0");
+        assert_eq!(value["version"], "1.0.2");
         assert_eq!(value["game"], "hk");
         assert!(value["description"].as_str().unwrap().contains("Randomizer 4"));
     }
@@ -473,6 +500,7 @@ mod tests {
         let map: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(LANGUAGE_JSON).expect("language.json 必须是合法 JSON");
         assert!(map.len() > 1200, "词条数过少: {}", map.len());
+        assert_eq!(map.len(), base_entry_count());
         for key in [
             "Randomizer",
             "Randomizer 4",
@@ -496,7 +524,8 @@ mod tests {
         // 拼接用空值必须保持空串，否则说明拼接会被插进多余文字
         assert_eq!(map.get("The ability to ").unwrap(), "");
         assert_eq!(map.get("The abilities to ").unwrap(), "");
-        // 只有两个拼接前缀允许为空
+        // 固定词条文件本身保持精简，不带运行时展开的区间词条
+        assert!(!map.contains_key("Notch costs of charms will be randomized to a total in [70,110]. "));
         for (k, v) in &map {
             if v.as_str() == Some("") {
                 assert!(
@@ -505,6 +534,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn generated_language_expands_dynamic_notch_sentences() {
+        let full = installed_language_json();
+        let map: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(full).expect("安装用的完整 language.json 必须是合法 JSON");
+        assert_eq!(map.len(), base_entry_count() + dynamic_notch_count());
+        assert_eq!(map.len(), 1326 + 29161);
+        for (mn, mx) in [(0, 0), (0, 240), (70, 110), (120, 200), (240, 240)] {
+            let key = format!("Notch costs of charms will be randomized to a total in [{mn},{mx}]. ");
+            let value = map.get(&key).unwrap_or_else(|| panic!("缺少动态区间词条: {key}"));
+            assert_eq!(
+                value.as_str().unwrap(),
+                format!("护符槽的费用总数将被随机分配在 [{mn},{mx}] 之间。")
+            );
+        }
+        assert!(!map.contains_key("Notch costs of charms will be randomized to a total in [110,70]. "));
+        // 生成内容必须同时保留原有固定词条
+        assert!(map.contains_key("Miscellaneous"));
+        assert!(map.contains_key("Randomizer 4"));
     }
 
     #[test]
@@ -551,11 +601,11 @@ mod tests {
         assert_eq!(res["error"], "");
         assert_eq!(res["refresh"], true);
         assert!(res["message"].as_str().unwrap().contains("已安装"));
-        assert_eq!(
-            fs::read_to_string(game.mod_dir().join("language.json")).unwrap(),
-            LANGUAGE_JSON
-        );
-        assert!(!game.mod_dir().join(BACKUP_FILE).exists());
+        let installed = fs::read_to_string(game.mod_dir().join("language.json")).unwrap();
+        assert_eq!(installed, installed_language_json());
+        assert!(installed.contains(
+            "\"Notch costs of charms will be randomized to a total in [70,110]. \": \"护符槽的费用总数将被随机分配在 [70,110] 之间。\""
+        ));
 
         let res = call_action(&req_path(&path, "state"));
         assert_eq!(res["data"]["installed"], true);
@@ -568,10 +618,7 @@ mod tests {
 
         let res = call_action(&req_path(&path, "restore"));
         assert_eq!(res["error"], "");
-        assert_eq!(
-            fs::read_to_string(game.mod_dir().join("language.json")).ok(),
-            None
-        );
+        assert!(!game.mod_dir().join("language.json").exists());
         let res = call_action(&req_path(&path, "state"));
         assert_eq!(res["data"]["installed"], false);
         assert_eq!(res["data"]["language_exists"], false);
@@ -584,47 +631,51 @@ mod tests {
     }
 
     #[test]
-    fn install_backs_up_existing_language_and_restore_returns_it() {
-        let game = TempGame::new("backup");
+    fn install_overwrites_existing_language_without_backup() {
+        let game = TempGame::new("overwrite");
         game.with_mod();
         let path = game.game();
         let original = r#"{"Randomizer":"My Custom"}"#;
         let target = game.mod_dir().join("language.json");
-        let backup = game.mod_dir().join(BACKUP_FILE);
         fs::write(&target, original).unwrap();
 
         let res = call_action(&req_path(&path, "state"));
         assert_eq!(res["data"]["other_language"], true);
-        assert_eq!(res["data"]["status"], "已有其它语言文件");
+        assert_eq!(res["data"]["status"], "未安装汉化");
 
         let res = call_action(&req_path(&path, "install"));
         assert_eq!(res["error"], "");
-        assert!(res["message"].as_str().unwrap().contains("备份"));
-        assert_eq!(fs::read_to_string(&target).unwrap(), LANGUAGE_JSON);
-        assert_eq!(fs::read_to_string(&backup).unwrap(), original);
+        assert_eq!(fs::read_to_string(&target).unwrap(), installed_language_json());
+        assert!(!game.mod_dir().join(LEGACY_BACKUP_FILE).exists());
+        // 目录里不应多出任何备份文件
+        let files: Vec<String> = fs::read_dir(game.mod_dir())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!files.iter().any(|name| name.contains("bak")), "不应生成备份文件: {files:?}");
 
-        // 再次安装（模拟更新）不能覆盖最早的原版备份
+        // 旧版本留下的 .km-bak 会在安装/恢复时被清理
+        fs::write(game.mod_dir().join(LEGACY_BACKUP_FILE), b"stale").unwrap();
         fs::write(&target, "{\"Randomizer\":\"broken\"}").unwrap();
         let res = call_action(&req_path(&path, "install"));
         assert_eq!(res["error"], "");
-        assert_eq!(fs::read_to_string(&backup).unwrap(), original);
-        assert_eq!(fs::read_to_string(&target).unwrap(), LANGUAGE_JSON);
+        assert!(!game.mod_dir().join(LEGACY_BACKUP_FILE).exists());
 
         let res = call_action(&req_path(&path, "restore"));
         assert_eq!(res["error"], "");
-        assert_eq!(fs::read_to_string(&target).unwrap(), original);
-        assert!(!backup.exists());
+        assert!(!target.exists());
+        assert!(!game.mod_dir().join(LEGACY_BACKUP_FILE).exists());
     }
 
     #[test]
-    fn restore_without_backup_removes_generated_file() {
-        let game = TempGame::new("restore-delete");
+    fn restore_without_install_reports_nothing_to_do() {
+        let game = TempGame::new("restore-empty");
         game.with_mod();
         let path = game.game();
-        fs::write(game.mod_dir().join("language.json"), LANGUAGE_JSON).unwrap();
         let res = call_action(&req_path(&path, "restore"));
         assert_eq!(res["error"], "");
-        assert!(!game.mod_dir().join("language.json").exists());
+        assert!(res["message"].as_str().unwrap().contains("无需恢复"));
     }
 
     #[test]

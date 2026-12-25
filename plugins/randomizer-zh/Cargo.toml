@@ -1,6 +1,6 @@
 [package]
 name = "randomizer-zh"
-version = "1.0.0"
+version = "1.0.2"
 edition = "2021"
 description = "KnightModder Randomizer 4 汉化 DLL 插件"
 

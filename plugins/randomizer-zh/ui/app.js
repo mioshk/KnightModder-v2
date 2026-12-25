@@ -37,7 +37,6 @@
     installed: false,
     language_exists: false,
     other_language: false,
-    backup_exists: false,
     status: '',
     tone: '',
     subtitle: '',
@@ -104,15 +103,9 @@
       btnRestore.disabled = busy;
     } else if (state.other_language) {
       actionTitle.textContent = '安装中文汉化';
-      actionSubtitle.textContent = '会自动把现有的 language.json 备份为 language.json.km-bak';
+      actionSubtitle.textContent = '将直接覆盖现有的 language.json 为中文汉化';
       btnInstall.textContent = '安装汉化';
       btnRestore.hidden = true;
-    } else if (state.backup_exists) {
-      actionTitle.textContent = '安装中文汉化';
-      actionSubtitle.textContent = '已保留原版备份，可随时通过「恢复英文」还原';
-      btnInstall.textContent = '安装汉化';
-      btnRestore.hidden = false;
-      btnRestore.disabled = busy;
     } else {
       actionTitle.textContent = '安装中文汉化';
       actionSubtitle.textContent = '把中文 language.json 写入 Randomizer 4 模组目录';
@@ -142,7 +135,6 @@
     addInfoRow('当前状态', state.status || '—', statusClass, false);
     addInfoRow('词条数量', state.entries ? `${state.entries} 条` : '—', '', false);
     addInfoRow('安装目录', state.mod_dir || '未检测到', state.mod_dir ? '' : 'muted', true);
-    addInfoRow('原版备份', state.backup_exists ? '有（language.json.km-bak）' : '无', state.backup_exists ? 'ok' : 'muted', false);
     addInfoRow('汉化版本', state.version ? `v${state.version}` : '—', 'muted', false);
   }
 
@@ -167,7 +159,6 @@
     state.installed = !!data.installed;
     state.language_exists = !!data.language_exists;
     state.other_language = !!data.other_language;
-    state.backup_exists = !!data.backup_exists;
     state.status = data.status || '';
     state.tone = data.tone || '';
     state.subtitle = data.subtitle || '';
