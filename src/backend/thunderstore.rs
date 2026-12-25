@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -404,12 +405,40 @@ fn save_filters_cache(filters: &ThunderFilters) {
     }
 }
 
-pub fn load_cache() -> Vec<ThunderMod> {
+/// 社区列表缓存常驻内存：安装时每个依赖都要查列表版本，不能每次都读盘解析 JSON。
+static LIST_CACHE: OnceLock<Mutex<Option<Arc<Vec<ThunderMod>>>>> = OnceLock::new();
+
+fn list_cache_slot() -> &'static Mutex<Option<Arc<Vec<ThunderMod>>>> {
+    LIST_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn ensure_list_cache() -> Arc<Vec<ThunderMod>> {
+    let slot = list_cache_slot();
+    if let Some(list) = slot.lock().unwrap().clone() {
+        return list;
+    }
     let text = std::fs::read_to_string(cache_path()).unwrap_or_default();
-    serde_json::from_str::<Vec<ThunderMod>>(&text).unwrap_or_default()
+    let list = Arc::new(serde_json::from_str::<Vec<ThunderMod>>(&text).unwrap_or_default());
+    *slot.lock().unwrap() = Some(list.clone());
+    list
+}
+
+pub fn load_cache() -> Vec<ThunderMod> {
+    ensure_list_cache().as_ref().clone()
+}
+
+/// 只查单个包的列表版本，不克隆整份列表（安装解析里每个依赖都会调用）。
+fn cached_list_version(namespace: &str, name: &str) -> Option<String> {
+    let target = format!("{namespace}-{name}");
+    let list = ensure_list_cache();
+    list.iter()
+        .find(|m| m.key().eq_ignore_ascii_case(&target))
+        .map(|m| m.version.clone())
+        .filter(|version| !version.trim().is_empty())
 }
 
 fn save_cache(mods: &[ThunderMod]) {
+    *list_cache_slot().lock().unwrap() = Some(Arc::new(mods.to_vec()));
     let path = cache_path();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -981,6 +1010,105 @@ fn reconcile_dependencies(
         .collect()
 }
 
+/// 把 Cyberstorm listing 接口返回的 JSON 解析成统一结构（不含 README）。
+fn parse_cyberstorm_detail(namespace: &str, name: &str, value: &Value) -> ThunderMod {
+    let data = value.get("data").unwrap_or(value);
+    let version = jstr(data, "latest_version_number");
+    let dependencies: Vec<String> = data
+        .get("dependencies")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|v| {
+                    serde_json::from_value::<ThunderDep>(v.clone())
+                        .ok()
+                        .map(|d| format!("{}-{}-{}", d.namespace, d.name, d.version_number))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let categories = data
+        .get("categories")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|c| c.get("name").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    ThunderMod {
+        namespace: namespace.to_string(),
+        name: name.to_string(),
+        description: jstr(data, "description"),
+        icon_url: jstr(data, "icon_url"),
+        version,
+        download_url: jstr(data, "download_url"),
+        website_url: jstr(data, "website_url"),
+        author: data
+            .get("team")
+            .and_then(|t| t.get("name").and_then(Value::as_str))
+            .unwrap_or(namespace)
+            .to_string(),
+        download_count: ju64(data, "download_count"),
+        rating_count: ju64(data, "rating_count") as i64,
+        size: ju64(data, "size"),
+        categories,
+        dependencies,
+        deps_loaded: true,
+        updated: jstr(data, "version_created"),
+        is_pinned: data.get("is_pinned").and_then(Value::as_bool).unwrap_or(false),
+        is_deprecated: data.get("is_deprecated").and_then(Value::as_bool).unwrap_or(false),
+        nsfw: data.get("nsfw").and_then(Value::as_bool).unwrap_or(false),
+        ..Default::default()
+    }
+}
+
+fn declared_dependency_count(value: &Value) -> Option<usize> {
+    let data = value.get("data").unwrap_or(value);
+    data.get("dependency_count")
+        .and_then(Value::as_u64)
+        .map(|count| count as usize)
+}
+
+/// Cyberstorm 的 dependency_count 偶尔大于实际依赖数组（包数组漏项），用 Experimental 补全。
+fn fill_missing_dependencies(item: &mut ThunderMod, value: &Value, declared_count: Option<usize>) {
+    if declared_count
+        .map(|count| item.dependencies.len() < count)
+        .unwrap_or(false)
+        && !item.version.is_empty()
+    {
+        let package_url = format!(
+            "{BASE}/api/experimental/package/{}/{}/{}/",
+            item.namespace, item.name, item.version
+        );
+        if let Ok(package_value) = get_json(&package_url) {
+            item.dependencies = reconcile_dependencies(
+                item.dependencies.clone(),
+                declared_count,
+                experimental_dependencies(&package_value),
+            );
+        }
+    }
+}
+
+/// 安装路径专用：只取版本 / 依赖 / 下载直链，不拉 README，少一次请求。
+/// 写入详情缓存供后续安装复用；若缓存里已有同版本的 README 则保留，详情页后台刷新时再补齐。
+fn fetch_install_detail(namespace: &str, name: &str) -> Result<ThunderMod, String> {
+    let detail_url = format!(
+        "{BASE}/api/cyberstorm/listing/{COMMUNITY}/{namespace}/{name}/"
+    );
+    let value = get_json(&detail_url)?;
+    let mut item = parse_cyberstorm_detail(namespace, name, &value);
+    fill_missing_dependencies(&mut item, &value, declared_dependency_count(&value));
+    if let Some(old) = cached_detail(namespace, name) {
+        if old.version.eq_ignore_ascii_case(&item.version) && !old.readme.trim().is_empty() {
+            item.readme = old.readme;
+        }
+    }
+    save_detail_cache(&item);
+    Ok(item)
+}
+
 /// 已知版本时把详情和 README 两个请求并行发出，省掉一次往返等待。
 pub fn fetch_detail_with_hint(
     namespace: &str,
@@ -1012,75 +1140,9 @@ pub fn fetch_detail_with_hint(
     };
     let value = value?;
 
-    let data = value.get("data").unwrap_or(&value);
-    let version = jstr(data, "latest_version_number");
-    let declared_count = data
-        .get("dependency_count")
-        .and_then(Value::as_u64)
-        .map(|count| count as usize);
-    let mut dependencies: Vec<String> = data
-        .get("dependencies")
-        .and_then(Value::as_array)
-        .map(|list| {
-            list.iter()
-                .filter_map(|v| {
-                    serde_json::from_value::<ThunderDep>(v.clone())
-                        .ok()
-                        .map(|d| format!("{}-{}-{}", d.namespace, d.name, d.version_number))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    // Cyberstorm 的 dependencies 偶发漏项（dependency_count 仍然正确），
-    // 例如 SilkLegacy 0.1.2 会漏掉 Needleforge。用 Experimental 版本接口补全。
-    if declared_count
-        .map(|count| dependencies.len() < count)
-        .unwrap_or(false)
-        && !version.is_empty()
-    {
-        let package_url = format!("{BASE}/api/experimental/package/{namespace}/{name}/{version}/");
-        if let Ok(package_value) = get_json(&package_url) {
-            dependencies = reconcile_dependencies(
-                dependencies,
-                declared_count,
-                experimental_dependencies(&package_value),
-            );
-        }
-    }
-    let categories = data
-        .get("categories")
-        .and_then(Value::as_array)
-        .map(|list| {
-            list.iter()
-                .filter_map(|c| c.get("name").and_then(Value::as_str).map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut item = ThunderMod {
-        namespace: namespace.to_string(),
-        name: name.to_string(),
-        description: jstr(data, "description"),
-        icon_url: jstr(data, "icon_url"),
-        version: version.clone(),
-        download_url: jstr(data, "download_url"),
-        website_url: jstr(data, "website_url"),
-        author: data
-            .get("team")
-            .and_then(|t| t.get("name").and_then(Value::as_str))
-            .unwrap_or(namespace)
-            .to_string(),
-        download_count: ju64(data, "download_count"),
-        rating_count: ju64(data, "rating_count") as i64,
-        size: ju64(data, "size"),
-        categories,
-        dependencies,
-        deps_loaded: true,
-        updated: jstr(data, "version_created"),
-        is_pinned: data.get("is_pinned").and_then(Value::as_bool).unwrap_or(false),
-        is_deprecated: data.get("is_deprecated").and_then(Value::as_bool).unwrap_or(false),
-        nsfw: data.get("nsfw").and_then(Value::as_bool).unwrap_or(false),
-        ..Default::default()
-    };
+    let mut item = parse_cyberstorm_detail(namespace, name, &value);
+    fill_missing_dependencies(&mut item, &value, declared_dependency_count(&value));
+    let version = item.version.clone();
 
     let mut readme = readme_result.and_then(|value| {
         let markdown = jstr(&value, "markdown");
@@ -1546,7 +1608,12 @@ pub fn effective_source(
     if install_source(record) == ModSource::Manual || record.files.is_empty() || record.framework {
         return install_source(record);
     }
-    let intact = record.files.iter().all(|file| {
+    // 同一路径被包内重复条目覆盖时，记录里可能留下多条 rel；只有最后写入的那条代表磁盘内容。
+    let mut latest: HashMap<String, &InstalledFile> = HashMap::new();
+    for file in &record.files {
+        latest.insert(file.rel.to_ascii_lowercase(), file);
+    }
+    let intact = latest.values().all(|file| {
         if file.sha256.trim().is_empty()
             || is_user_editable_install_file(&file.rel)
             || is_metadata_entry(std::path::Path::new(&file.rel))
@@ -1661,6 +1728,8 @@ pub fn set_mod_enabled(game_root: &str, key: &str, enabled: bool) -> Result<(), 
         return Err("还没有选择游戏目录".to_string());
     }
     let root = Path::new(game_root);
+    // 启停会重写整份安装记录，必须与安装/卸载串行，否则会读旧表覆盖掉并发写入的记录。
+    let _guard = RECORD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut map = load_records_map(root);
     if !map.contains_key(key) {
         return set_local_plugin_enabled(root, key, enabled);
@@ -1903,6 +1972,21 @@ fn set_doorstop_enabled(root: &Path, enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// 元数据临时文件名：固定名字在并发写（安装 + 卸载/启停）时会互相覆盖，
+/// 写出半截 JSON 后下一次读取会得到空记录表，把已安装记录全部抹掉。
+fn metadata_tmp_path(path: &Path) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "thunderstore.json".to_string());
+    path.with_file_name(format!(
+        "{name}.{}.{seq}.tmp",
+        std::process::id()
+    ))
+}
+
 fn save_installed(game_root: &Path, list: &[InstalledRecord]) -> Result<(), String> {
     let path = metadata_path(game_root);
     if let Some(parent) = path.parent() {
@@ -1910,11 +1994,14 @@ fn save_installed(game_root: &Path, list: &[InstalledRecord]) -> Result<(), Stri
     }
     let map: HashMap<&str, &InstalledRecord> = list.iter().map(|r| (r.key.as_str(), r)).collect();
     let text = serde_json::to_string_pretty(&map).map_err(|e| format!("写入安装记录失败：{e}"))?;
-    // 先写临时文件再原子改名：强退/中断不会留下半截 JSON，
-    // 否则 read_records 解析失败会静默返回空表，把已安装记录全部丢掉。
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, &text).map_err(|e| format!("写入安装记录失败：{e}"))?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("保存安装记录失败：{e}"))
+    // 先写唯一名字的临时文件再原子改名：强退/中断或并发写都不会留下半截 JSON。
+    let tmp = metadata_tmp_path(&path);
+    let written = std::fs::write(&tmp, &text).and_then(|_| std::fs::rename(&tmp, &path));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("保存安装记录失败：{e}"));
+    }
+    Ok(())
 }
 
 /// Thunderstore 依赖串是 `Owner-Name-Version`，名字本身可能带 `-`，从右往左拆。
@@ -1975,15 +2062,35 @@ fn rel_string(path: &Path) -> String {
     normal_parts(path).join("/")
 }
 
+fn is_junk_entry(rel: &Path) -> bool {
+    let Some(name) = rel.file_name() else { return false };
+    let lower = name.to_string_lossy().to_ascii_lowercase();
+    lower == ".ds_store" || lower == "ds_store" || lower == "thumbs.db"
+}
+
 fn is_metadata_entry(rel: &Path) -> bool {
     let Some(name) = rel.file_name() else { return false };
     let lower = name.to_string_lossy().to_ascii_lowercase();
     lower == "manifest.json"
         || lower == "icon.png"
-        || lower == ".ds_store"
+        || is_junk_entry(rel)
         || lower.starts_with("readme")
         || lower.starts_with("changelog")
         || lower.starts_with("license")
+}
+
+/// 同一个安装包里的多个条目可能被平铺到同一路径（例如不同目录下的 .DS_Store / README）；
+/// 安装记录只保留最后一次写入的哈希，否则旧条目的哈希永远对不上、被误判成手动覆盖。
+fn push_installed_file(files: &mut Vec<InstalledFile>, rel: String, sha256: String) {
+    if let Some(existing) = files
+        .iter_mut()
+        .find(|file| file.rel.eq_ignore_ascii_case(&rel))
+    {
+        existing.rel = rel;
+        existing.sha256 = sha256;
+    } else {
+        files.push(InstalledFile { rel, sha256 });
+    }
 }
 
 fn read_zip_entries(package: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
@@ -2203,6 +2310,9 @@ pub fn install_package(
 
     let mut files = Vec::new();
     for (rel, bytes) in entries {
+        if is_junk_entry(&rel) {
+            continue;
+        }
         // 与 r2modman 一致：非框架包即使 DLL 在 core / patchers，
         // 也在 plugins/<包> 保留 README、manifest 等元数据，便于识别包目录。
         let dest_rel = if is_metadata_entry(&rel) {
@@ -2227,10 +2337,7 @@ pub fn install_package(
                 .map_err(|e| format!("创建 {} 失败：{e}", parent.display()))?;
         }
         std::fs::write(&dest, &bytes).map_err(|e| format!("写入 {} 失败：{e}", dest.display()))?;
-        files.push(InstalledFile {
-            rel: rel_string(&dest_rel),
-            sha256: sha256_hex(&bytes),
-        });
+        push_installed_file(&mut files, rel_string(&dest_rel), sha256_hex(&bytes));
     }
     if files.is_empty() {
         return Err("这个压缩包里没有可安装的文件".to_string());
@@ -2277,6 +2384,8 @@ where
         return Err("还没有选择游戏目录".to_string());
     }
     let root = Path::new(game_root);
+    // 本地安装同样重写整份安装记录，与在线安装/卸载/启停串行。
+    let _guard = RECORD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut list = stored_records(root);
     let mut installed = Vec::new();
 
@@ -2315,7 +2424,7 @@ where
             let pack_root = framework_root(&entries);
             framework = pack_root.is_some();
             for (rel, bytes) in entries {
-                if is_metadata_entry(&rel) {
+                if is_metadata_entry(&rel) || is_junk_entry(&rel) {
                     continue;
                 }
                 let dest_rel = if framework {
@@ -2445,26 +2554,33 @@ pub fn cleanup_empty_dirs(game_root: &str) {
     prune_empty_dirs(&root.join("mods"));
 }
 
+/// 删除框架本体文件时保留 `plugins`（其它 Mod 的目录）和安装记录文件，
+/// 否则框架卸载会连带删掉 `.km-thunderstore.json`，让剩余 Mod 全变成「手动安装 · 未登记」。
+fn remove_framework_files(bepinex_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(bepinex_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.eq_ignore_ascii_case("plugins")
+            || name.eq_ignore_ascii_case(".km-thunderstore.json")
+        {
+            continue;
+        }
+        let _ = fsutil::remove_path(&entry.path());
+    }
+}
+
 /// 卸载时按记录删除整个包目录树，而不只是记录里列出的文件。
-/// 框架包直接移除整个 BepInEx；普通包移除 plugins / patchers / core / monomod / mods 下的同名目录。
+/// 框架包移除 BepInEx 框架文件，但保留 plugins 与安装记录；普通包移除
+/// plugins / patchers / core / monomod / mods 下的同名目录。
 fn remove_record_dirs(root: &Path, record: &InstalledRecord) {
     if record.framework {
         if let Some(profile) = profile_store::active_silk_profile_dir(root) {
             // 方案模式：BepInEx 整个目录都属于当前方案。卸载框架只清掉 core/config 等
-            // 框架文件和方案自己的加载器文件，保留 plugins 里的 Mod 与方案联接。
+            // 框架文件和方案自己的加载器文件，保留 plugins 里的 Mod、安装记录与方案联接。
             let profile_bepinex = profile.join("BepInEx");
-            if let Ok(entries) = std::fs::read_dir(&profile_bepinex) {
-                for entry in entries.flatten() {
-                    if entry
-                        .file_name()
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case("plugins")
-                    {
-                        continue;
-                    }
-                    let _ = fsutil::remove_path(&entry.path());
-                }
-            }
+            remove_framework_files(&profile_bepinex);
             for name in profile_store::SILK_LOADER_FILES {
                 let path = profile.join(name);
                 if path.exists() {
@@ -2474,7 +2590,11 @@ fn remove_record_dirs(root: &Path, record: &InstalledRecord) {
             let _ = profile_store::sync_root_loader_files(root, &profile);
             return;
         }
-        let mut targets: Vec<String> = vec!["BepInEx".into(), "mods".into()];
+        let bepinex = root.join("BepInEx");
+        if bepinex.exists() {
+            remove_framework_files(&bepinex);
+        }
+        let mut targets: Vec<String> = vec!["mods".into()];
         targets.extend(profile_store::SILK_LOADER_FILES.iter().map(|s| s.to_string()));
         for rel in targets {
             let path = root.join(rel);
@@ -2548,14 +2668,25 @@ pub fn uninstall(game_root: &str, key: &str) -> Result<(), String> {
     }
     let root = Path::new(game_root);
     if key.starts_with("local-dir-") || key.starts_with("local-dll-") {
+        let _guard = RECORD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         remove_local_plugin(root, key);
         cleanup_empty_dirs(game_root);
         return Ok(());
     }
+    // 读记录 → 删文件 → 写回记录整段与安装/启停共用同一把锁，
+    // 避免并发写把别的安装记录覆盖丢失，只留下文件夹变成「手动安装 · 未登记」。
+    let _guard = RECORD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let list = load_installed(game_root);
-    let Some(record) = list.iter().find(|r| r.key.eq_ignore_ascii_case(key)) else {
+    let Some(record) = list.iter().find(|r| r.key.eq_ignore_ascii_case(key)).cloned() else {
         return Ok(());
     };
+    // 先按卸载前的磁盘状态算出剩余记录，不能等删完再读元数据：
+    // 框架卸载会清掉 core/config 等文件，之后重新探测可能漏掉其它 Mod 的记录。
+    let mut remain: Vec<_> = stored_records(root)
+        .into_iter()
+        .filter(|r| !r.key.eq_ignore_ascii_case(key))
+        .collect();
+    drop_shadowed_scanned(&mut remain);
     for file in &record.files {
         let path = root.join(&file.rel);
         if !path.is_file() {
@@ -2573,14 +2704,9 @@ pub fn uninstall(game_root: &str, key: &str) -> Result<(), String> {
         }
         let _ = std::fs::remove_file(&path);
     }
-    // 整个包目录树一起删；框架包连 BepInEx 本体一起移除。
+    // 整个包目录树一起删；框架包只清框架文件，保留 plugins 与安装记录。
     remove_record_dirs(root, &record);
     cleanup_empty_dirs(game_root);
-    let mut remain: Vec<_> = stored_records(root)
-        .into_iter()
-        .filter(|r| !r.key.eq_ignore_ascii_case(key))
-        .collect();
-    drop_shadowed_scanned(&mut remain);
     if remain.is_empty() {
         // 全部卸完时不要再写回元数据，否则会把刚删空的 BepInEx 又创建出来。
         let _ = std::fs::remove_file(metadata_path(root));
@@ -2608,11 +2734,35 @@ fn collect_dependencies<R, F>(
     depth: usize,
 ) -> Result<(), String>
 where
-    R: FnMut(&str, &str, Option<&str>) -> Result<ThunderMod, String>,
+    R: DependencyResolver,
     F: FnMut(Msg),
 {
     if depth > 12 {
         return Err("Thunderstore 依赖层级过深，已停止安装".to_string());
+    }
+    // 同层依赖里需要联网的包一次性并发预取，避免十多个依赖串行各等一次往返。
+    let mut batch: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut seen_batch = HashSet::new();
+    for dep_text in &item.dependencies {
+        let Some((namespace, name, version)) = parse_dependency(dep_text) else { continue };
+        let raw_key = format!("{namespace}-{name}");
+        let (namespace, name) = if is_framework_key(&raw_key) {
+            (FRAMEWORK_NAMESPACE.to_string(), FRAMEWORK_NAME.to_string())
+        } else {
+            (namespace, name)
+        };
+        let key = format!("{namespace}-{name}").to_ascii_lowercase();
+        if visited.contains(&key) || (is_framework_key(&key) && *framework_installed) {
+            continue;
+        }
+        if !seen_batch.insert(key) {
+            continue;
+        }
+        let wanted = if version.is_empty() { None } else { Some(version) };
+        batch.push((namespace, name, wanted));
+    }
+    if !batch.is_empty() {
+        resolver.prefetch(&batch);
     }
     for dep_text in &item.dependencies {
         let Some((namespace, name, version)) = parse_dependency(dep_text) else { continue };
@@ -2638,7 +2788,8 @@ where
         if !cached {
             report(Msg::info(format!("正在解析依赖 {name}…")));
         }
-        let mut dep = resolver(&namespace, &name, wanted)
+        let mut dep = resolver
+            .resolve(&namespace, &name, wanted)
             .map_err(|e| dependency_resolve_error(&namespace, &name, wanted, &e))?;
         if dep.namespace.is_empty() {
             dep.namespace = namespace.clone();
@@ -2691,12 +2842,7 @@ fn local_candidate_up_to_date(candidate: &str, newest: Option<&str>) -> bool {
 /// 首屏列表缓存里记的版本（就是卡片上显示、决定「更新」按钮的那个版本号）。
 /// 它由启动时的静默刷新写入，通常比寿命数小时的全量包索引新。
 fn listed_version(namespace: &str, name: &str) -> Option<String> {
-    let target = format!("{namespace}-{name}");
-    load_cache()
-        .into_iter()
-        .find(|m| m.key().eq_ignore_ascii_case(&target))
-        .map(|m| m.version)
-        .filter(|version| !version.trim().is_empty())
+    cached_list_version(namespace, name)
 }
 
 /// 本地数据能定版本就用本地，落后则要求联网：返回 `None` 表示本地都过期了。
@@ -2735,6 +2881,16 @@ fn fill_missing_identity(item: &mut ThunderMod, namespace: &str, name: &str) {
     }
 }
 
+/// 本地线索（索引 / 详情缓存 / 列表缓存）是否已足够定版本；不够就必须联网刷新。
+fn local_dependency_ready(namespace: &str, name: &str, wanted_version: Option<&str>) -> bool {
+    let indexed = cached_package_index()
+        .and_then(|index| thunder_mod_from_index(index.as_ref(), namespace, name, wanted_version));
+    let cached = cached_detail(namespace, name)
+        .filter(|item| !item.download_url.trim().is_empty());
+    let listed = listed_version(namespace, name);
+    pick_local_dependency(indexed.as_ref(), cached.as_ref(), listed.as_deref()).is_some()
+}
+
 /// 安装路径的详情解析顺序：本地（追平最新线索时）→ 网络 → 本地兜底。
 /// 本地数据没过期就完全不联网，做到点击即下载；本地落后（或没有）时才问一次线上，
 /// 保证依赖装的是列表上显示的当前版本。
@@ -2757,7 +2913,8 @@ fn resolve_dependency_detail(
     }
 
     // 本地线索追不上线上版本：联网取一次最新详情，顺带拿到该版本的依赖列表。
-    let fresh = fetch_detail(namespace, name);
+    // 安装只需要版本 / 依赖 / 下载直链，不拉 README。
+    let fresh = fetch_install_detail(namespace, name);
     if let Ok(fresh) = &fresh {
         if !fresh.version.trim().is_empty() && !fresh.download_url.trim().is_empty() {
             return Ok(fresh.clone());
@@ -2779,13 +2936,119 @@ fn resolve_dependency_detail(
     }
 }
 
+/// 依赖解析器：逐个解析之外，允许在进入下一层前并发预取同层依赖。
+/// 普通闭包自动实现，预取默认什么也不做。
+trait DependencyResolver {
+    fn resolve(
+        &mut self,
+        namespace: &str,
+        name: &str,
+        wanted: Option<&str>,
+    ) -> Result<ThunderMod, String>;
+
+    fn prefetch(&mut self, deps: &[(String, String, Option<String>)]) {
+        let _ = deps;
+    }
+}
+
+impl<F> DependencyResolver for F
+where
+    F: FnMut(&str, &str, Option<&str>) -> Result<ThunderMod, String>,
+{
+    fn resolve(
+        &mut self,
+        namespace: &str,
+        name: &str,
+        wanted: Option<&str>,
+    ) -> Result<ThunderMod, String> {
+        self(namespace, name, wanted)
+    }
+}
+
+/// 真实安装用的解析器：需要联网的依赖并发请求详情（最多 6 路），
+/// 把「逐个依赖串行等一次往返」压成几批，同时保证每个依赖拿到的仍是最新版本。
+struct NetResolver {
+    prefetched: HashMap<(String, String, Option<String>), Result<ThunderMod, String>>,
+}
+
+impl NetResolver {
+    fn new() -> Self {
+        Self {
+            prefetched: HashMap::new(),
+        }
+    }
+
+    fn cache_key(namespace: &str, name: &str, wanted: Option<&str>) -> (String, String, Option<String>) {
+        (
+            namespace.to_ascii_lowercase(),
+            name.to_ascii_lowercase(),
+            wanted.map(str::to_string),
+        )
+    }
+}
+
+impl DependencyResolver for NetResolver {
+    fn resolve(
+        &mut self,
+        namespace: &str,
+        name: &str,
+        wanted: Option<&str>,
+    ) -> Result<ThunderMod, String> {
+        if let Some(found) = self
+            .prefetched
+            .remove(&Self::cache_key(namespace, name, wanted))
+        {
+            return found;
+        }
+        resolve_dependency_detail(namespace, name, wanted)
+    }
+
+    fn prefetch(&mut self, deps: &[(String, String, Option<String>)]) {
+        let pending: Vec<(String, String, Option<String>)> = deps
+            .iter()
+            .filter(|(namespace, name, wanted)| {
+                let key = Self::cache_key(namespace, name, wanted.as_deref());
+                !self.prefetched.contains_key(&key)
+                    && !local_dependency_ready(namespace, name, wanted.as_deref())
+            })
+            .cloned()
+            .collect();
+        if pending.len() < 2 {
+            return;
+        }
+        const WORKERS: usize = 6;
+        let queue = Mutex::new(pending);
+        let results = Mutex::new(Vec::new());
+        let workers = WORKERS.min(queue.lock().unwrap().len());
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let next = {
+                        let mut queue = queue.lock().unwrap();
+                        queue.pop()
+                    };
+                    let Some((namespace, name, wanted)) = next else {
+                        break;
+                    };
+                    let key = Self::cache_key(&namespace, &name, wanted.as_deref());
+                    let result = resolve_dependency_detail(&namespace, &name, wanted.as_deref());
+                    results.lock().unwrap().push((key, result));
+                });
+            }
+        });
+        for (key, result) in results.into_inner().unwrap() {
+            self.prefetched.insert(key, result);
+        }
+    }
+}
+
 /// 目标包优先用同版本的详情缓存；列表项若已带完整依赖也能直接用。
 fn resolve_install_target<R>(
     item: &ThunderMod,
     resolver: &mut R,
 ) -> Result<ThunderMod, String>
 where
-    R: FnMut(&str, &str, Option<&str>) -> Result<ThunderMod, String>,
+    R: DependencyResolver,
 {
     let cached = cached_detail(&item.namespace, &item.name)
         .filter(|m| item.version.is_empty() || m.version.eq_ignore_ascii_case(&item.version))
@@ -2802,7 +3065,7 @@ where
         item.clone()
     } else {
         // 目标包永远取最新可用版本；精确版本只用于依赖解析。
-        match resolver(&item.namespace, &item.name, None) {
+        match resolver.resolve(&item.namespace, &item.name, None) {
             Ok(fresh) => fresh,
             Err(e) if item.download_url.is_empty() || item.version.is_empty() => return Err(e),
             Err(_) => item.clone(),
@@ -2839,8 +3102,8 @@ where
         return Err("还没有选择游戏目录".to_string());
     }
     // 安装路径不再同步重建全量索引：它约 53 MB，在弱网下会直接卡住点击后的十秒。
-    // 索引只在启动后台预热；这里能拿到就用，拿不到就走详情缓存。
-    let mut resolver = resolve_dependency_detail;
+    // 索引只在启动后台预热；这里能拿到就用，拿不到就并发查详情/详情缓存。
+    let mut resolver = NetResolver::new();
     report(Msg::info(format!("正在准备 {}…", item.name)));
     let target = resolve_install_target(item, &mut resolver).map_err(|e| {
         format!(
@@ -2867,7 +3130,8 @@ where
     // 大部分 Mod 的依赖列表并不声明 BepInExPack，但没框架就一个都跑不起来。
     if !is_framework_key(&target_key) && !framework_installed {
         report(Msg::info("正在准备 BepInEx 框架包…"));
-        let framework = resolver(FRAMEWORK_NAMESPACE, FRAMEWORK_NAME, None)
+        let framework = resolver
+            .resolve(FRAMEWORK_NAMESPACE, FRAMEWORK_NAME, None)
             .map_err(|e| dependency_resolve_error(FRAMEWORK_NAMESPACE, FRAMEWORK_NAME, None, &e))?;
         visited.insert(framework.key().to_ascii_lowercase());
         collect_dependencies(
@@ -3817,6 +4081,310 @@ mod tests {
     }
 
     #[test]
+    fn batch_uninstall_in_profile_removes_plugin_folders_without_scanned_leftovers() {
+        let root = temp_root("batch-uninstall-profile");
+        let game = root.to_string_lossy().to_string();
+        crate::backend::profile_store::enter_silk_profile_mode(&game, "测试").unwrap();
+
+        let mut zips = Vec::new();
+        for (namespace, name) in [
+            ("danielstegink", "WishUtil"),
+            ("MonoDetour", "MonoDetour"),
+            ("SFGrenade", "WavLib"),
+        ] {
+            let package = root.join(format!("{namespace}-{name}.zip"));
+            {
+                let file = std::fs::File::create(&package).unwrap();
+                let mut zip = zip::ZipWriter::new(file);
+                let options: zip::write::FileOptions<'_, ()> =
+                    zip::write::FileOptions::default()
+                        .compression_method(zip::CompressionMethod::Deflated);
+                zip.start_file("manifest.json", options).unwrap();
+                zip.write_all(format!(r#"{{"name":"{name}","version_number":"1.0.0"}}"#).as_bytes()).unwrap();
+                zip.start_file("icon.png", options).unwrap();
+                zip.write_all(b"png").unwrap();
+                zip.start_file("README.md", options).unwrap();
+                zip.write_all(format!("# {name}\nreadme").as_bytes()).unwrap();
+                zip.start_file(format!("plugins/{name}.dll"), options).unwrap();
+                zip.write_all(b"dll bytes").unwrap();
+                zip.start_file(format!("plugins/{name}/assets/data.json"), options).unwrap();
+                zip.write_all(b"{}").unwrap();
+                zip.finish().unwrap();
+            }
+            let item = ThunderMod {
+                namespace: namespace.into(),
+                name: name.into(),
+                version: "1.0.0".into(),
+                ..Default::default()
+            };
+            install_package(&package, &game, &item).unwrap();
+            zips.push(item.key());
+        }
+
+        let before = load_installed(&game);
+        assert_eq!(before.len(), 3, "安装后应有三条记录：{:?}", before.iter().map(|r| &r.key).collect::<Vec<_>>());
+        let keys: Vec<String> = before.iter().map(|r| r.key.clone()).collect();
+        for key in &keys {
+            if !before.iter().any(|r| &r.key == key) {
+                continue;
+            }
+            uninstall(&game, key).unwrap();
+        }
+        let after = load_installed(&game);
+        assert!(
+            after.is_empty(),
+            "批量卸载后不应残留扫描记录：{:?}",
+            after.iter().map(|r| (&r.key, &r.folder)).collect::<Vec<_>>()
+        );
+        assert!(!root.join("BepInEx/plugins/danielstegink-WishUtil").exists());
+        assert!(!root.join("BepInEx/plugins/MonoDetour-MonoDetour").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn batch_uninstall_with_framework_first_leaves_no_manual_leftovers() {
+        let root = temp_root("batch-uninstall-framework-first");
+        let game = root.to_string_lossy().to_string();
+        crate::backend::profile_store::enter_silk_profile_mode(&game, "测试").unwrap();
+
+        let framework_zip = root.join("framework.zip");
+        {
+            let file = std::fs::File::create(&framework_zip).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let options: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            for (name, bytes) in [
+                ("BepInExPack/BepInEx/core/Core.dll", &b"core"[..]),
+                ("BepInExPack/BepInEx/config/BepInEx.cfg", &b"[General]\nenabled = true\n"[..]),
+                ("BepInExPack/winhttp.dll", &b"winhttp"[..]),
+                ("BepInExPack/doorstop_config.ini", &b"[General]\nenabled = true\n"[..]),
+            ] {
+                zip.start_file(name, options).unwrap();
+                zip.write_all(bytes).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        let framework_item = ThunderMod {
+            namespace: "silksong_modding".into(),
+            name: "BepInExPack_Silksong".into(),
+            version: "1.0.3".into(),
+            ..Default::default()
+        };
+        install_package(&framework_zip, &game, &framework_item).unwrap();
+
+        for (namespace, name) in [("danielstegink", "WishUtil"), ("MonoDetour", "MonoDetour")] {
+            let package = root.join(format!("{namespace}-{name}.zip"));
+            {
+                let file = std::fs::File::create(&package).unwrap();
+                let mut zip = zip::ZipWriter::new(file);
+                let options: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated);
+                zip.start_file("manifest.json", options).unwrap();
+                zip.write_all(format!(r#"{{"name":"{name}","version_number":"1.0.0"}}"#).as_bytes()).unwrap();
+                zip.start_file("icon.png", options).unwrap();
+                zip.write_all(b"png").unwrap();
+                zip.start_file("README.md", options).unwrap();
+                zip.write_all(format!("# {name}\nreadme").as_bytes()).unwrap();
+                zip.start_file(format!("plugins/{name}.dll"), options).unwrap();
+                zip.write_all(b"dll bytes").unwrap();
+                zip.start_file(format!("plugins/{name}/assets/data.json"), options).unwrap();
+                zip.write_all(b"{}").unwrap();
+                zip.finish().unwrap();
+            }
+            let item = ThunderMod {
+                namespace: namespace.into(),
+                name: name.into(),
+                version: "1.0.0".into(),
+                ..Default::default()
+            };
+            install_package(&package, &game, &item).unwrap();
+        }
+
+        let before = load_installed(&game);
+        assert_eq!(
+            before.len(),
+            3,
+            "安装后应有框架和两个 Mod 三条记录：{:?}",
+            before.iter().map(|r| &r.key).collect::<Vec<_>>()
+        );
+        let mut keys: Vec<String> = before.iter().map(|r| r.key.clone()).collect();
+        keys.sort_by_key(|k| !k.contains("BepInExPack"));
+        assert!(keys[0].contains("BepInExPack"));
+        for (index, key) in keys.iter().enumerate() {
+            uninstall(&game, key).unwrap();
+            if index == 0 {
+                let mid = load_installed(&game);
+                assert_eq!(
+                    mid.len(),
+                    2,
+                    "先卸载框架后其余 Mod 记录必须还在：{:?}",
+                    mid.iter().map(|r| (&r.key, &r.namespace)).collect::<Vec<_>>()
+                );
+                assert!(
+                    mid.iter().all(|r| !r.key.starts_with("local-")),
+                    "其余 Mod 不能被扫成手动安装：{:?}",
+                    mid.iter().map(|r| (&r.key, &r.namespace)).collect::<Vec<_>>()
+                );
+            }
+        }
+        let after = load_installed(&game);
+        assert!(
+            after.is_empty(),
+            "批量卸载后不应残留扫描记录：{:?}",
+            after.iter().map(|r| (&r.key, &r.folder)).collect::<Vec<_>>()
+        );
+        assert!(!root.join("KMProfiles/测试/BepInEx/plugins/danielstegink-WishUtil").exists());
+        assert!(!root.join("KMProfiles/测试/BepInEx/plugins/MonoDetour-MonoDetour").exists());
+        assert!(!root.join("KMProfiles/测试/BepInEx/.km-thunderstore.json").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_skips_junk_entries_and_dedupes_identical_target_paths() {
+        let root = temp_root("junk-dedupe");
+        let package = root.join("Plasmid.zip");
+        {
+            let file = std::fs::File::create(&package).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let options: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            for (name, bytes) in [
+                ("manifest.json", &b"{}"[..]),
+                ("plugins/.DS_Store", &b"junk one"[..]),
+                ("plugins/Architect/.DS_Store", &b"junk two"[..]),
+                ("plugins/Architect/data.json", &b"{}"[..]),
+            ] {
+                zip.start_file(name, options).unwrap();
+                zip.write_all(bytes).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        let item = ThunderMod {
+            namespace: "Angeliciasky".into(),
+            name: "PlasmidiaEX".into(),
+            version: "1.0.0".into(),
+            ..Default::default()
+        };
+        let record = install_package(&package, &root.to_string_lossy(), &item).unwrap();
+        assert!(
+            record.files.iter().all(|f| !f.rel.to_ascii_lowercase().contains(".ds_store")),
+            "系统垃圾文件不应写进游戏目录或安装记录：{:?}",
+            record.files.iter().map(|f| &f.rel).collect::<Vec<_>>()
+        );
+        let mut seen = HashSet::new();
+        for file in &record.files {
+            assert!(seen.insert(file.rel.to_ascii_lowercase()), "同一目标路径只保留最后写入的一条：{}", file.rel);
+        }
+        assert_eq!(
+            effective_source(&root, &record),
+            crate::backend::mods::ModSource::OneClick,
+            "刚安装完必须是「一键安装」，不能因重复条目被判成手动覆盖"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_metadata_writes_never_corrupt_install_records() {
+        let root = temp_root("concurrent-meta-writes");
+        let base = cfg_record(
+            "team-Keep",
+            "Keep",
+            "team-Keep",
+            vec![InstalledFile {
+                rel: "BepInEx/plugins/team-Keep/Keep.dll".into(),
+                sha256: String::new(),
+            }],
+            false,
+        );
+        let keep_file = root.join("BepInEx/plugins/team-Keep/Keep.dll");
+        std::fs::create_dir_all(keep_file.parent().unwrap()).unwrap();
+        std::fs::write(&keep_file, b"keep").unwrap();
+        save_installed(&root, &[base.clone()]).unwrap();
+
+        std::thread::scope(|scope| {
+            for worker in 0..6 {
+                let root = root.clone();
+                let base = base.clone();
+                scope.spawn(move || {
+                    for round in 0..30 {
+                        let mut list = stored_records(&root);
+                        let key = format!("team-Mod{worker}-{round}");
+                        list.retain(|r| !r.key.eq_ignore_ascii_case(&key));
+                        list.push(cfg_record(
+                            &key,
+                            &format!("Mod{worker}-{round}"),
+                            &key,
+                            vec![InstalledFile {
+                                rel: format!("BepInEx/plugins/{key}/{key}.dll"),
+                                sha256: String::new(),
+                            }],
+                            false,
+                        ));
+                        list.push(base.clone());
+                        save_installed(&root, &list).unwrap();
+                    }
+                });
+            }
+        });
+
+        let text = std::fs::read_to_string(metadata_path(&root)).unwrap();
+        let map: HashMap<String, InstalledRecord> =
+            serde_json::from_str(&text).expect("并发写入后安装记录必须是完整合法的 JSON");
+        assert!(map.contains_key("team-Keep"), "并发写入不能丢掉其它记录");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn record_writers_share_the_metadata_lock() {
+        let src = include_str!("thunderstore.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        for name in [
+            "pub fn uninstall(",
+            "pub fn set_mod_enabled(",
+            "pub fn install_local_files<",
+        ] {
+            let start = code.find(name).unwrap_or_else(|| panic!("找不到 {name}"));
+            let block: String = code[start..].chars().take(1600).collect();
+            assert!(
+                block.contains("RECORD_LOCK.lock()"),
+                "{name} 重写安装记录前必须获取 RECORD_LOCK，避免覆盖并发写入的记录"
+            );
+        }
+        let save = code.find("fn metadata_tmp_path(").expect("应有唯一临时文件名函数");
+        let save_block: String = code[save..].chars().take(900).collect();
+        assert!(
+            save_block.contains("fetch_add") || save_block.contains("AtomicU64"),
+            "安装记录临时文件必须用唯一名字，不能多个写者共用同一路径"
+        );
+    }
+
+    #[test]
+    fn install_detail_fetch_skips_readme_requests() {
+        let src = include_str!("thunderstore.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = code
+            .find("fn fetch_install_detail(")
+            .expect("应有安装专用详情请求");
+        let rest = &code[start + 1..];
+        let end = rest
+            .find("\nfn ")
+            .into_iter()
+            .chain(rest.find("\npub fn "))
+            .min()
+            .map(|offset| start + 1 + offset)
+            .unwrap_or(code.len());
+        let block = &code[start..end];
+        assert!(
+            block.contains("/api/cyberstorm/listing/"),
+            "安装详情只请求一次 Cyberstorm 列表详情"
+        );
+        assert!(
+            !block.contains("/readme/"),
+            "安装路径不应再拉 README，省掉一次网络请求"
+        );
+    }
+
+    #[test]
     fn local_dll_install_generates_description_without_readme() {
         let root = temp_root("local-dll");
         let dll = root.join("SoloMod.dll");
@@ -4387,18 +4955,28 @@ mod tests {
             ..Default::default()
         };
 
-        let target = resolve_install_target(&stale, &mut |namespace, name, wanted| {
-            assert_eq!(namespace, "km-fresh-probe");
-            assert_eq!(name, "Missing");
-            assert_eq!(wanted, None);
-            Ok(fresh.clone())
-        })
+        let target = resolve_install_target(
+            &stale,
+            &mut |namespace: &str, name: &str, wanted: Option<&str>| {
+                assert_eq!(namespace, "km-fresh-probe");
+                assert_eq!(name, "Missing");
+                assert_eq!(wanted, None);
+                Ok(fresh.clone())
+            },
+        )
         .unwrap();
         assert_eq!(target.version, "0.1.2");
         assert_eq!(target.download_url, "https://new.example/Missing.zip");
         assert!(target.dependencies.iter().any(|dep| dep.contains("Needleforge")));
 
-        let offline = resolve_install_target(&stale, &mut |_, _, _| Err("离线".into())).unwrap();
+        let offline = resolve_install_target(
+            &stale,
+            &mut |namespace: &str, name: &str, wanted: Option<&str>| {
+                let _ = (namespace, name, wanted);
+                Err("离线".into())
+            },
+        )
+        .unwrap();
         assert_eq!(offline.version, "0.1.1");
     }
 
@@ -4847,15 +5425,24 @@ mod tests {
                 .eq_ignore_ascii_case("silksong_modding-BepInExPack_Silksong"));
         }
 
-        // 卸载框架：删核心和加载器，保留插件和方案联接。
+        // 卸载框架：删核心和加载器，保留插件、安装记录和方案联接。
         uninstall(&game, "silksong_modding-BepInExPack_Silksong").unwrap();
         assert!(!root.join("KMProfiles/A/BepInEx/core").exists());
         assert!(root.join("KMProfiles/A/BepInEx/plugins/Solo/Solo.dll").is_file());
         assert!(profile_store::is_link(&root.join("BepInEx")));
         assert!(!root.join("winhttp.dll").exists());
+        assert!(
+            root.join("KMProfiles/A/BepInEx/.km-thunderstore.json").is_file(),
+            "卸载框架不能删掉安装记录"
+        );
         let list = load_installed(&game);
         assert!(!list.iter().any(|r| r.framework));
-        assert!(list.iter().any(|r| r.name == "Solo"));
+        assert!(
+            list.iter().any(|r| r.key == "local-solo" && r.namespace == "本地安装"),
+            "其它 Mod 的安装记录必须保留，不能被扫成手动安装：{:?}",
+            list.iter().map(|r| (&r.key, &r.namespace)).collect::<Vec<_>>()
+        );
+        assert!(!list.iter().any(|r| r.key.starts_with("local-dir-")));
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -1,6 +1,6 @@
 {
-  "version": "2.6.0",
+  "version": "2.7.0",
   "release_date": "2026-12-25",
-  "changelog": "- 圣诞快乐！\n- 增加了方案导入和导出功能，你可以一键分享给你的小伙伴你使用的Mod方案！",
+  "changelog": "- 圣诞快乐！\n- 增加了方案导入和导出功能，你可以一键分享给你的小伙伴你使用的Mod方案！\n- 修复了一些已知的Bug。",
   "download_url": "https://pan.quark.cn/s/c81e42a30c29"
 }

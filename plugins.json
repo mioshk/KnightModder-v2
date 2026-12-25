@@ -18,5 +18,15 @@
     "quarkUrl": "https://pan.quark.cn/s/9c5b9538d83f",
     "category": "游戏管理",
     "tags": ["多版本", "版本管理", "Steam", "HK / SS"]
+  },
+  {
+    "id": "randomizer-zh",
+    "name": "Randomizer 4 汉化",
+    "version": "1.0.0",
+    "game": "hk",
+    "description": "为空洞骑士 Randomizer 4 模组安装中文汉化，让游戏内的随机设置菜单与提示显示中文；支持一键安装、更新与恢复英文。",
+    "quarkUrl": "https://pan.quark.cn/s/e1fa0599b046",
+    "category": "汉化",
+    "tags": ["汉化", "Randomizer 4", "HK"]
   }
 ]

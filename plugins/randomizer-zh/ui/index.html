@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Randomizer 4 汉化</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="page">
+    <div class="content" id="content">
+      <div class="hero">
+        <div class="hero-glow"></div>
+        <div class="hero-row">
+          <span class="hero-icon" id="hero-icon"></span>
+          <div class="hero-text">
+            <div class="hero-title">Randomizer 4 汉化</div>
+            <div class="hero-subtitle" id="hero-subtitle"></div>
+          </div>
+          <div class="hero-trailing" id="hero-trailing"></div>
+        </div>
+      </div>
+
+      <div class="action-card">
+        <div class="action-icon" id="action-icon"></div>
+        <div class="action-text">
+          <div class="action-title" id="action-title">安装中文汉化</div>
+          <div class="action-subtitle" id="action-subtitle">把中文 language.json 写入 Randomizer 4 模组目录</div>
+        </div>
+        <div class="action-buttons">
+          <button type="button" class="btn btn-ghost btn-icon" id="btn-folder" title="打开 Randomizer 4 模组文件夹"></button>
+          <button type="button" class="btn btn-ghost" id="btn-restore" hidden></button>
+          <button type="button" class="btn btn-install" id="btn-install">安装汉化</button>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <span>汉化信息</span>
+          <button type="button" class="btn btn-ghost btn-small" id="btn-refresh"></button>
+        </div>
+        <div class="info-rows" id="info-rows"></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <span>使用说明</span>
+        </div>
+        <ol class="tips">
+          <li>先关闭空洞骑士，点击「安装汉化」，把中文 <code>language.json</code> 写入 Randomizer 4 模组目录。</li>
+          <li>重新启动游戏，进入 Mods → Randomizer 4，菜单、设置项、预设说明与警告提示都会显示中文。</li>
+          <li>需要还原时点击「恢复英文」：安装前已有 <code>language.json</code> 会恢复原文件，否则删除汉化文件。</li>
+          <li>汉化只替换语言文本，不修改 Randomizer 4 的功能、随机逻辑或存档。</li>
+        </ol>
+      </div>
+    </div>
+
+    <div class="toast" id="toast" hidden></div>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>
