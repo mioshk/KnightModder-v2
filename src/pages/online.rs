@@ -326,16 +326,6 @@ impl AppRoot {
                                             ),
                                         ),
                                     )
-                                    .child(
-                                        btn_icon("AI 找 Mod", "sparkle", Btn::Primary)
-                                            .id("btn-ai-find")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.state.close_dropdowns();
-                                                this.state.notice_open = false;
-                                                this.state.ai_drawer_open = true;
-                                                cx.notify();
-                                            })),
-                                    ),
                             )
                             // 第二行：排序 / 筛选 / 刷新 / 数量（去掉一键翻译）。
                             .child(

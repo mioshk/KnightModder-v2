@@ -829,8 +829,6 @@ pub struct AppState {
     pub notices_read: HashSet<String>,
     pub notice_open: bool,
     pub notice_expanded: HashSet<String>,
-    /// 在线模组页「AI 找 Mod」右侧抽屉是否打开。
-    pub ai_drawer_open: bool,
     /// 外置 DLL 插件宿主：扫描到的插件与商店清单。
     pub installed_plugins: Vec<plugins::PluginPackage>,
     pub plugin_catalog: Vec<plugins::CatalogEntry>,
@@ -1118,7 +1116,6 @@ impl AppState {
             notices_read: config::notice_read_ids().into_iter().collect(),
             notice_open: false,
             notice_expanded: HashSet::new(),
-            ai_drawer_open: false,
             installed_plugins: Vec::new(),
             plugin_catalog: Vec::new(),
             plugin_tab: PluginTab::Store,

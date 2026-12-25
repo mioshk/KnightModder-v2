@@ -140,6 +140,34 @@ fn valid_name_or_first(list: &[Profile], current: &str) -> String {
     list.first().map(|p| p.name.clone()).unwrap_or_default()
 }
 
+/// 导入分享码时给新方案挑一个不重名的名字：原名字没被占用就照用；
+/// 重名时自动加「(导入)」「(导入 2)」等后缀，并保证总长度仍不超过 24 个字符。
+pub fn unique_profile_name(existing: &[Profile], wanted: &str) -> String {
+    let base: String = wanted.trim().chars().take(24).collect();
+    let base = if base.trim().is_empty() {
+        "导入的方案".to_string()
+    } else {
+        base
+    };
+    if !existing.iter().any(|p| p.name == base) {
+        return base;
+    }
+    for index in 1..=999usize {
+        let suffix = if index == 1 {
+            " (导入)".to_string()
+        } else {
+            format!(" (导入 {index})")
+        };
+        let keep = 24usize.saturating_sub(suffix.chars().count());
+        let stem: String = base.chars().take(keep).collect();
+        let candidate = format!("{}{}", stem.trim_end(), suffix);
+        if !existing.iter().any(|p| p.name == candidate) {
+            return candidate;
+        }
+    }
+    base
+}
+
 fn read_text(path: &Path) -> Option<String> {
     let raw = std::fs::read_to_string(path).ok()?;
     Some(raw.trim_start_matches('\u{feff}').to_string())
@@ -444,5 +472,21 @@ mod tests {
         assert!(profile.matches(&["B".to_string(), "A".to_string()]));
         assert!(!profile.matches(&["A".to_string()]));
         assert!(!profile.matches(&["A".to_string(), "B".to_string(), "C".to_string()]));
+    }
+
+    #[test]
+    fn unique_profile_name_avoids_collisions_and_keeps_limit() {
+        let existing = vec![Profile::new("通关档", ""), Profile::new("通关档 (导入)", "")];
+        assert_eq!(unique_profile_name(&[], "  新档  "), "新档");
+        assert_eq!(unique_profile_name(&existing, "通关档"), "通关档 (导入 2)");
+        assert_eq!(unique_profile_name(&existing, "其它"), "其它");
+        let long = "一二三四五六七八九十一二三四五六七八九十一二三四五";
+        assert_eq!(unique_profile_name(&[], long).chars().count(), 24);
+        let base: String = long.chars().take(24).collect();
+        let occupied = vec![Profile::new(&base, "")];
+        let picked = unique_profile_name(&occupied, long);
+        assert!(picked.chars().count() <= 24, "导入方案名不能超过 24 字: {picked}");
+        assert!(picked.ends_with(" (导入)"));
+        assert_eq!(unique_profile_name(&[], "   "), "导入的方案");
     }
 }

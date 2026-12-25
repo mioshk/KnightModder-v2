@@ -106,10 +106,11 @@ pub const PLUGIN_WEB_BACK_H: f32 = 104.0;
 /// 自定义滚动条画在滚动容器右侧 10px 内，列表必须多留 6px，避免行尾状态/箭头贴住滚动条。
 pub const SCROLL_GUTTER: f32 = 16.0;
 
-/// 分类标签配色：按 XML 里的 `<TagsCN>` 关键字上色，让列表一眼分清类型。
-/// 返回 (前景, 背景)。
+/// 分类标签配色：按标签关键字上色，让列表一眼分清类型；没有命中关键字的标签也会
+/// 按文字稳定分配一个彩色方案，保证每个标签都有颜色而不是灰色。返回 (前景, 背景)。
 pub fn tag_color(tag: &str) -> (u32, u32) {
     let tag = tag.trim();
+    let lower = tag.to_lowercase();
     if tag.contains("BOSS") || tag.contains("Boss") || tag.contains("敌人") {
         (DANGER, DANGER_SOFT)
     } else if tag.contains("玩法") || tag.contains("挑战") {
@@ -124,8 +125,28 @@ pub fn tag_color(tag: &str) -> (u32, u32) {
         (CYAN, CYAN_SOFT)
     } else if tag.contains("地图") || tag.contains("场景") {
         (ORANGE, ORANGE_SOFT)
+    } else if tag.contains("多版本") {
+        (ORANGE, ORANGE_SOFT)
+    } else if tag.contains("版本管理") {
+        (WARNING, WARNING_SOFT)
+    } else if lower.contains("steam") {
+        (CYAN, CYAN_SOFT)
+    } else if lower.contains("custom knight") {
+        (VIOLET, VIOLET_SOFT)
     } else {
-        (TEXT_MUTED, RAISED)
+        const FALLBACK: &[(u32, u32)] = &[
+            (ACCENT, ACCENT_SOFT),
+            (VIOLET, VIOLET_SOFT),
+            (CYAN, CYAN_SOFT),
+            (ORANGE, ORANGE_SOFT),
+            (PINK, PINK_SOFT),
+            (TEAL, TEAL_SOFT),
+            (WARNING, WARNING_SOFT),
+        ];
+        let hash = tag
+            .bytes()
+            .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+        FALLBACK[hash % FALLBACK.len()]
     }
 }
 

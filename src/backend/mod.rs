@@ -24,6 +24,7 @@ pub mod profiles;
 pub mod quark;
 pub mod refs;
 pub mod quark_login;
+pub mod share_code;
 pub mod steam;
 pub mod translate;
 pub mod translate_cache;

@@ -19,21 +19,23 @@ use gpui::{
 
 use crate::backend::{
     api, art, clipboard_image, config, launch, mods, net, notices, online_install, plugin_web,
-    profiles, quark, quark_login, refs, steam, thunderstore, translate_cache, Msg,
+    profile_store, profiles, quark, quark_login, refs, share_code, steam, thunderstore,
+    translate_cache, Msg,
 };
 use crate::backend::mods::ModNote;
 use crate::log_view::{LogLineData, LogView};
 use crate::backend::net::DownloadControl;
 use crate::state::{
-    AppState, DetailTarget, Dialog, DialogAction, DownloadTask, Game, LocalSort, LoginStatus,
-    LogLevel, NoteEditorState, OnlineSort, Page, SilkOrdering, SilkTranslateField,
+    AppState, DetailTarget, Dialog, DialogAction, DownloadTask, Game,
+    LocalSort, LoginStatus, LogLevel, NoteEditorState, OnlineSort, Page, SilkOrdering,
+    SilkTranslateField,
 };
 use crate::text_area::TextArea;
 use crate::text_field::TextField;
 use crate::theme::*;
 use crate::widgets::*;
 
-pub const APP_VERSION: &str = "2.5.0";
+pub const APP_VERSION: &str = "2.6.0";
 
 /// 暂时隐藏所有夸克登录入口；以后需要恢复时改成 `true` 即可，登录实现保持原样。
 pub(crate) const QUARK_LOGIN_UI_ENABLED: bool = false;
@@ -256,12 +258,23 @@ pub fn bind_ctrl_a(cx: &mut App, window: &WindowHandle<AppRoot>) {
             return;
         }
 
-        // 方案弹窗：Esc 先退出编辑卡，再关弹窗。
+        // 分享码导入进度弹窗：安装中忽略 Esc，结束后可关闭。
+        if stroke.key.eq_ignore_ascii_case("escape")
+            && root.read(cx).share_import_progress.is_some()
+        {
+            let _ = root.update(cx, |this, cx| this.close_share_import_progress(cx));
+            cx.stop_propagation();
+            return;
+        }
+
+        // 方案弹窗：Esc 先退出分享码弹窗、再退出编辑卡，最后关弹窗。
         if stroke.key.eq_ignore_ascii_case("escape")
             && root.read(cx).state.profile_modal_open
         {
             let _ = root.update(cx, |this, cx| {
-                if this.profile_editor.is_some() {
+                if this.profile_share_mode.is_some() {
+                    this.close_profile_share(cx);
+                } else if this.profile_editor.is_some() {
                     this.cancel_profile_edit(cx);
                 } else {
                     this.close_profile_modal(cx);
@@ -349,6 +362,26 @@ enum SilkEvent {
     Done(String, Result<thunderstore::InstalledRecord, String>),
 }
 
+/// 分享码导入时逐个安装 Mod 的后台线程 → 界面线程的事件。
+enum ShareInstallEvent {
+    Stage(String),
+    Start { index: usize, display: String },
+    Progress { index: usize, pct: u32 },
+    Msg(Msg),
+    Done {
+        index: usize,
+        label: String,
+        detail: String,
+        result: Result<(), String>,
+    },
+    Skipped {
+        index: usize,
+        label: String,
+        detail: String,
+    },
+    Finished { installed: usize, skipped: Vec<String>, failed: Vec<String> },
+}
+
 /// 体积探测线程 → 界面线程的事件。
 enum OnlineSizeEvent {
     Found(String, u64),
@@ -367,6 +400,102 @@ pub struct ProfileEditor {
 impl ProfileEditor {
     pub fn is_new(&self) -> bool {
         self.original.is_empty()
+    }
+}
+
+/// 方案分享码弹窗当前是导出还是导入。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfileShareMode {
+    Export,
+    Import,
+}
+
+/// 分享码导入时单个 Mod 的安装状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShareImportStatus {
+    Pending,
+    Installing,
+    Installed,
+    Skipped,
+    Failed,
+}
+
+/// 分享码导入进度列表里的一项。
+#[derive(Clone, Debug)]
+pub struct ShareImportItem {
+    pub name: String,
+    pub status: ShareImportStatus,
+    /// 正在安装时的下载/安装进度 0~100。
+    pub progress_pct: Option<u32>,
+    /// 已安装版本号、跳过原因或失败原因。
+    pub detail: Option<String>,
+}
+
+/// 分享码导入进度弹窗的数据：总 Mod 数、当前阶段和每个 Mod 的状态。
+#[derive(Clone, Debug)]
+pub struct ShareImportProgress {
+    pub profile_name: String,
+    pub is_silk: bool,
+    pub phase: String,
+    pub total: usize,
+    pub items: Vec<ShareImportItem>,
+    pub finished: bool,
+}
+
+impl ShareImportProgress {
+    fn new(profile_name: String, is_silk: bool, mods: &[String]) -> Self {
+        Self {
+            profile_name,
+            is_silk,
+            phase: "正在准备安装…".to_string(),
+            total: mods.len(),
+            items: mods
+                .iter()
+                .map(|name| ShareImportItem {
+                    name: name.clone(),
+                    status: ShareImportStatus::Pending,
+                    progress_pct: None,
+                    detail: None,
+                })
+                .collect(),
+            finished: false,
+        }
+    }
+
+    fn count(&self, status: ShareImportStatus) -> usize {
+        self.items.iter().filter(|item| item.status == status).count()
+    }
+
+    fn done_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.status,
+                    ShareImportStatus::Installed
+                        | ShareImportStatus::Skipped
+                        | ShareImportStatus::Failed
+                )
+            })
+            .count()
+    }
+
+    fn percent(&self) -> u32 {
+        if self.finished || self.total == 0 {
+            return 100;
+        }
+        let mut value = self.done_count() as f32;
+        if let Some(current) = self
+            .items
+            .iter()
+            .find(|item| item.status == ShareImportStatus::Installing)
+        {
+            if let Some(pct) = current.progress_pct {
+                value += pct.min(100) as f32 / 100.0;
+            }
+        }
+        // 未完成时最多显示 99%，避免最后一个 Mod 还在收尾就提前到 100%。
+        (((value / self.total as f32) * 100.0).round() as u32).min(99)
     }
 }
 
@@ -394,6 +523,20 @@ pub struct AppRoot {
     pub profile_name_field: Entity<TextField>,
     /// 本地页「新增 / 编辑方案」的说明输入框（多行大输入框）
     pub profile_desc_field: Entity<TextArea>,
+    /// 方案分享码弹窗的输入框：导出时显示生成的分享码，导入时用来粘贴。
+    pub profile_share_field: Entity<TextArea>,
+    /// 方案分享码弹窗当前模式；None 表示没打开。
+    pub profile_share_mode: Option<ProfileShareMode>,
+    /// 最近一次导出的分享码（复制按钮按它写入剪贴板）。
+    pub profile_share_code: String,
+    /// 方案分享码弹窗里的就地错误提示。
+    pub profile_share_error: Option<String>,
+    /// 分享码导入的 Mod 安装任务是否还在后台进行。
+    pub share_import_active: bool,
+    /// 分享码导入进度弹窗；None 表示当前没有在导入或已关闭。
+    pub share_import_progress: Option<ShareImportProgress>,
+    /// 进度弹窗是否已最小化为右下角悬浮进度条。
+    pub share_import_minimized: bool,
     /// 正在新增 / 编辑方案；None 表示没有在编辑
     pub profile_editor: Option<ProfileEditor>,
     /// 方案弹窗里当前选中的卡片（单选）；只存在于本次弹窗，关闭即清空。
@@ -599,6 +742,8 @@ impl AppRoot {
         let profile_desc_field = cx.new(|cx| TextArea::new("请输入说明（可选）", cx));
         // 说明输入框内容变化时重绘编辑弹窗，实时更新「还能输入 xxx 字」。
         cx.observe(&profile_desc_field, |_, _, cx| cx.notify()).detach();
+        let profile_share_field =
+            cx.new(|cx| TextArea::new("粘贴方案分享码（以 KM1- 开头）", cx));
         let silk_local_search = cx.new(|cx| {
             TextField::new("搜索已安装插件…", cx).with_right_padding(px(30.))
         });
@@ -661,6 +806,13 @@ impl AppRoot {
             silk_local_search,
             profile_name_field,
             profile_desc_field,
+            profile_share_field,
+            profile_share_mode: None,
+            profile_share_code: String::new(),
+            profile_share_error: None,
+            share_import_active: false,
+            share_import_progress: None,
+            share_import_minimized: false,
             profile_editor: None,
             profile_selected: std::collections::BTreeSet::new(),
             profile_hovered: None,
@@ -5029,26 +5181,7 @@ impl AppRoot {
                                             .flex_1()
                                             .min_h(px(0.))
                                             .overflow_hidden()
-                                            .child(body)
-                                            .when_some(
-                                                if plugin_page_open {
-                                                    None
-                                                } else {
-                                                    self.state.toast.clone()
-                                                },
-                                                |d, toast| {
-                                                    d.child(
-                                                        div()
-                                                            .absolute()
-                                                            .bottom(px(24.))
-                                                            .left(px(0.))
-                                                            .right(px(0.))
-                                                            .flex()
-                                                            .justify_center()
-                                                            .child(toast_pill(toast)),
-                                                    )
-                                                },
-                                            ),
+                                            .child(body),
                                     ),
                             ),
                     )
@@ -5248,7 +5381,6 @@ impl AppRoot {
                 .id(("nav", page as usize))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.state.notice_open = false;
-                    this.state.ai_drawer_open = false;
                     if page == Page::Local {
                         // 丝之歌的「本地模组」来自 BepInEx 插件目录，不扫空洞骑士的 Mods。
                         if this.state.is_silksong() {
@@ -5831,7 +5963,6 @@ impl AppRoot {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let opening = !this.state.notice_open;
                                         this.state.close_dropdowns();
-                                        this.state.ai_drawer_open = false;
                                         this.state.notice_open = opening;
                                         if opening {
                                             this.state.mark_notices_read();
@@ -7825,6 +7956,26 @@ impl AppRoot {
                             )
                             .child(div().flex_1())
                             .child(
+                                btn_icon("导入分享码", "download", Btn::Subtle)
+                                    .id("btn-profile-import-share")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_profile_share_import(window, cx);
+                                    })),
+                            )
+                            .child(
+                                btn_icon("导出分享码", "share", Btn::Subtle)
+                                    .id("btn-profile-export-share")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let selected = this.profile_selected.iter().next().cloned();
+                                        match selected {
+                                            Some(name) => this.open_profile_share_export(&name, cx),
+                                            None => this.show_toast("先点选要导出的方案卡片", cx),
+                                        }
+                                    })),
+                            )
+                            .child(
                                 icon_button("close", TEXT_MUTED)
                                     .id("btn-profile-close")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -8253,10 +8404,1317 @@ impl AppRoot {
         self.state.profile_modal_open = false;
         self.profile_editor = None;
         self.profile_edit_error = None;
+        self.profile_share_mode = None;
+        self.profile_share_error = None;
+        self.profile_share_code.clear();
+        let _ = self.profile_share_field.update(cx, |field, cx| field.clear(cx));
         self.profile_selected.clear();
         self.profile_hovered = None;
         self.profile_hover_pos = None;
         cx.notify();
+    }
+
+    // ==================== 方案分享码 ====================
+
+    /// 关闭分享码弹窗，回到方案卡片网格。
+    pub fn close_profile_share(&mut self, cx: &mut Context<Self>) {
+        self.profile_share_mode = None;
+        self.profile_share_error = None;
+        self.profile_share_code.clear();
+        let _ = self.profile_share_field.update(cx, |field, cx| field.clear(cx));
+        cx.notify();
+    }
+
+    /// 打开「导入分享码」弹窗：清空输入框并聚焦，等待粘贴。
+    pub fn open_profile_share_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.profile_editor = None;
+        self.profile_edit_error = None;
+        self.profile_share_mode = Some(ProfileShareMode::Import);
+        self.profile_share_code.clear();
+        self.profile_share_error = None;
+        let _ = self.profile_share_field.update(cx, |field, cx| field.clear(cx));
+        let handle = self.profile_share_field.read(cx).focus_handle().clone();
+        window.focus(&handle);
+        cx.notify();
+    }
+
+    /// 把某个方案导出成分享码：自动复制到剪贴板，并在弹窗里展示整串文本。
+    pub fn open_profile_share_export(&mut self, name: &str, cx: &mut Context<Self>) {
+        let is_silk = self.state.is_silksong();
+        let found = if is_silk {
+            self.state
+                .silk_profiles
+                .iter()
+                .find(|p| p.name == name)
+                .cloned()
+        } else {
+            self.state
+                .hollow_profiles
+                .iter()
+                .find(|p| p.name == name)
+                .cloned()
+        };
+        let Some(profile) = found else {
+            self.show_toast("没有找到要导出的方案", cx);
+            return;
+        };
+        let mods = if is_silk {
+            self.silk_profile_share_mods(&profile)
+        } else {
+            self.hollow_profile_share_mods(&profile)
+        };
+        let game = if is_silk { "ss" } else { "hk" };
+        let code = match share_code::encode_share_code(game, &profile.name, &profile.description, &mods) {
+            Ok(code) => code,
+            Err(e) => {
+                self.state.log_error(format!("生成方案分享码失败：{e}"));
+                self.show_toast(format!("生成分享码失败：{e}"), cx);
+                return;
+            }
+        };
+        self.profile_editor = None;
+        self.profile_edit_error = None;
+        self.profile_share_mode = Some(ProfileShareMode::Export);
+        self.profile_share_code = code.clone();
+        self.profile_share_error = None;
+        let _ = self
+            .profile_share_field
+            .update(cx, |field, cx| field.set_content(&code, cx));
+        cx.write_to_clipboard(ClipboardItem::new_string(code));
+        self.state.log_success(format!(
+            "已生成模组预设方案「{}」的分享码（{} 个 Mod），已复制到剪贴板",
+            profile.name,
+            mods.len()
+        ));
+        self.show_toast("分享码已复制到剪贴板", cx);
+        cx.notify();
+    }
+
+    /// 导出弹窗里的「复制分享码」：复制存储的完整文本，不受输入框里误改影响。
+    pub fn copy_profile_share_code(&mut self, cx: &mut Context<Self>) {
+        if self.profile_share_code.is_empty() {
+            self.show_toast("还没有生成分享码", cx);
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(self.profile_share_code.clone()));
+        self.show_toast("分享码已复制到剪贴板", cx);
+    }
+
+    /// 空洞骑士方案导出的 Mod 列表：当前应用的方案读扫描结果，其他方案扫描它自己的独立目录。
+    fn hollow_profile_share_mods(&self, profile: &profiles::Profile) -> Vec<String> {
+        let mut names = Vec::new();
+        if self.state.hollow_applied_profile == profile.name {
+            names.extend(self.state.local_mods.iter().map(|m| m.name.clone()));
+        } else if !self.state.game_path.trim().is_empty() {
+            let dir = crate::backend::paths::profile_dir(Path::new(&self.state.game_path), &profile.name);
+            if dir.exists() {
+                names.extend(mods::profile_mod_names(&dir));
+            } else {
+                names.extend(profile.mods.iter().cloned());
+            }
+        } else {
+            names.extend(profile.mods.iter().cloned());
+        }
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        names.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+        for name in names {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if seen.insert(crate::state::name_key(trimmed)) {
+                out.push(trimmed.to_string());
+            }
+        }
+        out
+    }
+
+    /// 丝之歌方案导出的 Mod 列表：读取该方案自己的 BepInEx 安装记录，跳过框架包和手动包，
+    /// 只保留能重新从 Thunderstore 安装的在线包（`命名空间/包名`）。
+    fn silk_profile_share_mods(&self, profile: &profiles::Profile) -> Vec<String> {
+        if self.state.silksong_game_path.trim().is_empty() {
+            return Vec::new();
+        }
+        let dir = crate::backend::paths::silk_profile_dir(
+            Path::new(&self.state.silksong_game_path),
+            &profile.name,
+        );
+        if !dir.exists() {
+            return Vec::new();
+        }
+        let dir_text = dir.to_string_lossy().into_owned();
+        let mut seen = HashSet::new();
+        let mut mods = Vec::new();
+        for record in thunderstore::load_installed(&dir_text) {
+            if record.framework || thunderstore::is_framework_key(&record.key) {
+                continue;
+            }
+            if record.key.to_ascii_lowercase().starts_with("local-") {
+                continue;
+            }
+            if matches!(record.namespace.trim(), "手动安装" | "本地安装") {
+                continue;
+            }
+            let namespace = record.namespace.trim();
+            let name = record.name.trim();
+            if namespace.is_empty() || name.is_empty() {
+                continue;
+            }
+            let item = format!("{namespace}/{name}");
+            if seen.insert(item.to_lowercase()) {
+                mods.push(item);
+            }
+        }
+        mods.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+        mods
+    }
+
+    fn restore_import_snapshot(
+        &mut self,
+        is_silk: bool,
+        snapshot: (Vec<profiles::Profile>, String, String),
+    ) {
+        if is_silk {
+            self.state.silk_profiles = snapshot.0;
+            self.state.silk_current_profile = snapshot.1;
+            self.state.silk_applied_profile = snapshot.2;
+        } else {
+            self.state.hollow_profiles = snapshot.0;
+            self.state.hollow_current_profile = snapshot.1;
+            self.state.hollow_applied_profile = snapshot.2;
+        }
+    }
+
+    fn remove_imported_profile_dir(&mut self, is_silk: bool, game_path: &str, name: &str) {
+        let _ = if is_silk {
+            profile_store::remove_silk_profile_dir(game_path, name)
+        } else {
+            profile_store::remove_profile_dir(game_path, name)
+        };
+    }
+
+    /// 粘贴并导入方案分享码：新建方案、应用它，再在后台按列表逐个安装 Mod。
+    pub fn commit_profile_share_import(&mut self, cx: &mut Context<Self>) {
+        if self.profile_share_mode != Some(ProfileShareMode::Import) {
+            return;
+        }
+        let raw = self.profile_share_field.read(cx).content();
+        let shared = match share_code::decode_share_code(&raw) {
+            Ok(shared) => shared,
+            Err(e) => {
+                self.profile_share_error = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        let is_silk = self.state.is_silksong();
+        let code_is_silk = shared.game == "ss";
+        if is_silk != code_is_silk {
+            self.profile_share_error = Some(format!(
+                "这是《{}》的方案分享码，请先切换到《{}》再导入",
+                share_code::game_label(&shared.game),
+                share_code::game_label(if is_silk { "ss" } else { "hk" }),
+            ));
+            cx.notify();
+            return;
+        }
+        if self.share_import_active {
+            self.profile_share_error =
+                Some("上一份分享码还在安装 Mod，请等安装完成后再导入".to_string());
+            cx.notify();
+            return;
+        }
+        if is_silk {
+            if self.state.silksong_game_path.trim().is_empty() {
+                self.profile_share_error =
+                    Some("请先在首页选择《丝之歌》游戏目录，再导入方案分享码".to_string());
+                cx.notify();
+                return;
+            }
+        } else if self.state.game_path.trim().is_empty() {
+            self.profile_share_error =
+                Some("请先在首页选择《空洞骑士》游戏目录，再导入方案分享码".to_string());
+            cx.notify();
+            return;
+        } else if !self.state.version.ok {
+            self.profile_share_error = Some(
+                "当前《空洞骑士》游戏目录未通过 1.5.78 版本校验，无法导入并安装 Mod".to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let game_path = if is_silk {
+            self.state.silksong_game_path.clone()
+        } else {
+            self.state.game_path.clone()
+        };
+        let (name, first_profile) = {
+            let existing = if is_silk {
+                &self.state.silk_profiles
+            } else {
+                &self.state.hollow_profiles
+            };
+            (
+                profiles::unique_profile_name(existing, &shared.name),
+                existing.is_empty(),
+            )
+        };
+        let snapshot = if is_silk {
+            (
+                self.state.silk_profiles.clone(),
+                self.state.silk_current_profile.clone(),
+                self.state.silk_applied_profile.clone(),
+            )
+        } else {
+            (
+                self.state.hollow_profiles.clone(),
+                self.state.hollow_current_profile.clone(),
+                self.state.hollow_applied_profile.clone(),
+            )
+        };
+        let _watch = WatchPauseGuard::new();
+        let dir_result = if is_silk {
+            if first_profile {
+                profile_store::enter_silk_profile_mode(&game_path, &name)
+            } else {
+                profile_store::create_silk_profile_dir(&game_path, &name)
+            }
+        } else if first_profile {
+            profile_store::enter_profile_mode(&game_path, &name)
+        } else {
+            profile_store::create_profile_dir(&game_path, &name)
+        };
+        if let Err(e) = dir_result {
+            self.profile_share_error = Some(format!("创建方案目录失败：{e}"));
+            cx.notify();
+            return;
+        }
+        let new_profile = profiles::Profile {
+            name: name.clone(),
+            description: shared.description.clone(),
+            mods: shared.mods.clone(),
+        };
+        if is_silk {
+            self.state.silk_profiles.push(new_profile);
+            self.state.silk_current_profile = name.clone();
+            self.state.silk_applied_profile = name.clone();
+        } else {
+            self.state.hollow_profiles.push(new_profile);
+            self.state.hollow_current_profile = name.clone();
+            self.state.hollow_applied_profile = name.clone();
+        }
+        if let Err(e) = self.state.save_profiles() {
+            self.restore_import_snapshot(is_silk, snapshot);
+            if !first_profile {
+                self.remove_imported_profile_dir(is_silk, &game_path, &name);
+            }
+            self.profile_share_error = Some(format!("保存方案失败：{e}"));
+            cx.notify();
+            return;
+        }
+        let switch_result = if is_silk {
+            profile_store::switch_silk_to(&game_path, &name)
+        } else {
+            profile_store::switch_to(&game_path, &name)
+        };
+        if let Err(e) = switch_result {
+            self.restore_import_snapshot(is_silk, snapshot);
+            let _ = self.state.save_profiles();
+            if !first_profile {
+                self.remove_imported_profile_dir(is_silk, &game_path, &name);
+            }
+            self.profile_share_error = Some(format!("切换方案目录失败：{e}"));
+            cx.notify();
+            return;
+        }
+        drop(_watch);
+
+        self.close_profile_modal(cx);
+        let total = shared.mods.len();
+        self.state
+            .log_success(format!("已导入模组预设方案「{name}」（{} 个 Mod）", total));
+        if is_silk {
+            self.state.refresh_silk_installed();
+        } else {
+            self.state.refresh_mods();
+        }
+        if total == 0 {
+            self.show_toast(format!("已导入方案「{name}」"), cx);
+            cx.notify();
+            return;
+        }
+        self.share_import_progress = Some(ShareImportProgress::new(
+            name.clone(),
+            is_silk,
+            &shared.mods,
+        ));
+        self.share_import_minimized = false;
+        self.show_toast(format!("已导入方案「{name}」，正在安装 {total} 个 Mod…"), cx);
+        if is_silk {
+            self.start_silk_share_install(shared.mods, cx);
+        } else {
+            self.start_hollow_share_install(shared.mods, cx);
+        }
+        cx.notify();
+    }
+
+    /// 后台按分享码里的 Mod 名逐个走空洞骑士在线安装流程。
+    fn start_hollow_share_install(&mut self, mods: Vec<String>, cx: &mut Context<Self>) {
+        if mods.is_empty() || self.share_import_active {
+            return;
+        }
+        self.share_import_active = true;
+        let game_path = self.state.game_path.clone();
+        let catalog = self.state.online.mods.clone();
+        let (tx, rx) = mpsc::channel::<ShareInstallEvent>();
+        let worker_tx = tx.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let mut all = catalog;
+                if all.is_empty() {
+                    all = net::load_cached_modlinks().unwrap_or_default();
+                }
+                if all.is_empty() {
+                    let _ = worker_tx
+                        .send(ShareInstallEvent::Stage("正在获取在线 Mod 目录…".to_string()));
+                    if let Ok(net::ModlinksFetch::Updated {
+                        xml,
+                        translations,
+                        mods,
+                        ..
+                    }) = net::fetch_modlinks_forced()
+                    {
+                        net::save_cached_modlinks(&xml, Some(&translations));
+                        all = mods;
+                    }
+                }
+                let mut installed = 0usize;
+                let mut skipped = Vec::new();
+                let mut failed = Vec::new();
+                for (index, name) in mods.iter().enumerate() {
+                    let key = crate::state::name_key(name);
+                    let target = all
+                        .iter()
+                        .find(|m| crate::state::name_key(&m.name) == key)
+                        .cloned();
+                    let Some(target) = target else {
+                        skipped.push(name.clone());
+                        let _ = worker_tx.send(ShareInstallEvent::Skipped {
+                            index,
+                            label: name.clone(),
+                            detail: "不在在线 Mod 目录".to_string(),
+                        });
+                        continue;
+                    };
+                    // 用目录里的英文原名（与本地列表、分享码里的名字保持一致），
+                    // 不要用 display_name()，否则已导入项会突然变成中文名。
+                    let display = target.name.clone();
+                    let _ = worker_tx.send(ShareInstallEvent::Start {
+                        index,
+                        display: display.clone(),
+                    });
+                    let label = display;
+                    let report_tx = worker_tx.clone();
+                    let mut report = move |msg: Msg| {
+                        if msg.level == crate::backend::MsgLevel::Warning {
+                            let _ = report_tx.send(ShareInstallEvent::Msg(msg));
+                        }
+                    };
+                    let progress_tx = worker_tx.clone();
+                    let mut last_pct = u32::MAX;
+                    let mut progress = move |done: u64, total: u64| {
+                        let pct = if total == 0 {
+                            0
+                        } else {
+                            ((done.min(total) as f64 / total as f64) * 100.0).round() as u32
+                        };
+                        if pct != last_pct {
+                            last_pct = pct;
+                            let _ = progress_tx.send(ShareInstallEvent::Progress {
+                                index,
+                                pct: pct.min(100),
+                            });
+                        }
+                    };
+                    let control = DownloadControl::default();
+                    let result = online_install::install(
+                        &game_path,
+                        &all,
+                        &target,
+                        false,
+                        &mut report,
+                        &mut progress,
+                        &control,
+                    );
+                    match result {
+                        Ok(done) => {
+                            installed += 1;
+                            let _ = worker_tx.send(ShareInstallEvent::Done {
+                                index,
+                                label: format!("{} v{}", done.name, done.version),
+                                detail: format!("v{}", done.version),
+                                result: Ok(()),
+                            });
+                        }
+                        Err(e) => {
+                            failed.push(name.clone());
+                            let _ = worker_tx.send(ShareInstallEvent::Done {
+                                index,
+                                label: label.clone(),
+                                detail: e.clone(),
+                                result: Err(e),
+                            });
+                        }
+                    }
+                }
+                let _ = worker_tx.send(ShareInstallEvent::Finished {
+                    installed,
+                    skipped,
+                    failed,
+                });
+            })
+            .detach();
+        self.spawn_share_install_receiver(rx, false, cx);
+    }
+
+    /// 后台按分享码里的 `命名空间/包名` 逐个走丝之歌 Thunderstore 安装流程。
+    fn start_silk_share_install(&mut self, mods: Vec<String>, cx: &mut Context<Self>) {
+        if mods.is_empty() || self.share_import_active {
+            return;
+        }
+        self.share_import_active = true;
+        let game_path = self.state.silksong_game_path.clone();
+        let (tx, rx) = mpsc::channel::<ShareInstallEvent>();
+        let worker_tx = tx.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let mut known: HashSet<String> = thunderstore::load_installed(&game_path)
+                    .into_iter()
+                    .map(|record| record.key.to_ascii_lowercase())
+                    .collect();
+                let mut installed = 0usize;
+                let mut skipped = Vec::new();
+                let mut failed = Vec::new();
+                for (index, item) in mods.iter().enumerate() {
+                    let Some((namespace, name)) = item.split_once('/') else {
+                        skipped.push(item.clone());
+                        let _ = worker_tx.send(ShareInstallEvent::Skipped {
+                            index,
+                            label: item.clone(),
+                            detail: "格式无效".to_string(),
+                        });
+                        continue;
+                    };
+                    let key = format!("{namespace}-{name}").to_ascii_lowercase();
+                    if known.contains(&key) {
+                        installed += 1;
+                        let _ = worker_tx.send(ShareInstallEvent::Skipped {
+                            index,
+                            label: item.clone(),
+                            detail: "已安装，跳过".to_string(),
+                        });
+                        continue;
+                    }
+                    let _ = worker_tx.send(ShareInstallEvent::Start {
+                        index,
+                        display: item.clone(),
+                    });
+                    let target = thunderstore::ThunderMod {
+                        namespace: namespace.to_string(),
+                        name: name.to_string(),
+                        ..Default::default()
+                    };
+                    let report_tx = worker_tx.clone();
+                    let mut report = move |msg: Msg| {
+                        if msg.level == crate::backend::MsgLevel::Warning {
+                            let _ = report_tx.send(ShareInstallEvent::Msg(msg));
+                        }
+                    };
+                    let progress_tx = worker_tx.clone();
+                    let mut last_pct = u32::MAX;
+                    let mut progress = move |done: u64, total: u64| {
+                        let pct = if total == 0 {
+                            0
+                        } else {
+                            ((done.min(total) as f64 / total as f64) * 100.0).round() as u32
+                        };
+                        if pct != last_pct {
+                            last_pct = pct;
+                            let _ = progress_tx.send(ShareInstallEvent::Progress {
+                                index,
+                                pct: pct.min(100),
+                            });
+                        }
+                    };
+                    let control = DownloadControl::default();
+                    let result = thunderstore::install_from_thunderstore(
+                        &target,
+                        &game_path,
+                        &mut report,
+                        &mut progress,
+                        &control,
+                    );
+                    match result {
+                        Ok(record) => {
+                            installed += 1;
+                            known.insert(key);
+                            let _ = worker_tx.send(ShareInstallEvent::Done {
+                                index,
+                                label: format!("{} v{}", record.name, record.version),
+                                detail: format!("v{}", record.version),
+                                result: Ok(()),
+                            });
+                        }
+                        Err(e) => {
+                            failed.push(item.clone());
+                            let _ = worker_tx.send(ShareInstallEvent::Done {
+                                index,
+                                label: item.clone(),
+                                detail: e.clone(),
+                                result: Err(e),
+                            });
+                        }
+                    }
+                }
+                let _ = worker_tx.send(ShareInstallEvent::Finished {
+                    installed,
+                    skipped,
+                    failed,
+                });
+            })
+            .detach();
+        self.spawn_share_install_receiver(rx, true, cx);
+    }
+
+    /// 接收导入安装的进度事件：写日志、逐个刷新本地列表，结束后弹 toast 汇总。
+    fn spawn_share_install_receiver(
+        &mut self,
+        rx: mpsc::Receiver<ShareInstallEvent>,
+        is_silk: bool,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let mut done_ok = 0usize;
+            let mut done_failed: Vec<String> = Vec::new();
+            let mut closed = false;
+            loop {
+                let mut events = Vec::new();
+                loop {
+                    match rx.try_recv() {
+                        Ok(event) => events.push(event),
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            closed = true;
+                            break;
+                        }
+                    }
+                }
+                let finished = events
+                    .iter()
+                    .any(|event| matches!(event, ShareInstallEvent::Finished { .. }));
+                if closed && !finished {
+                    events.push(ShareInstallEvent::Finished {
+                        installed: done_ok,
+                        skipped: Vec::new(),
+                        failed: if done_failed.is_empty() {
+                            vec!["后台安装任务异常退出".to_string()]
+                        } else {
+                            done_failed.clone()
+                        },
+                    });
+                }
+                if events.is_empty() {
+                    if closed {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(150))
+                        .await;
+                    continue;
+                }
+                let applied = this.update(cx, |this, cx| {
+                    for event in events {
+                        match event {
+                            ShareInstallEvent::Stage(text) => {
+                                if let Some(progress) = this.share_import_progress.as_mut() {
+                                    if !progress.finished {
+                                        progress.phase = text.clone();
+                                    }
+                                }
+                                this.state.log_info(text);
+                            }
+                            ShareInstallEvent::Start { index, display } => {
+                                let total = this
+                                    .share_import_progress
+                                    .as_ref()
+                                    .map(|progress| progress.total)
+                                    .unwrap_or(0);
+                                if let Some(progress) = this.share_import_progress.as_mut() {
+                                    if let Some(item) = progress.items.get_mut(index) {
+                                        item.name = display.clone();
+                                        item.status = ShareImportStatus::Installing;
+                                        item.progress_pct = Some(0);
+                                        item.detail = None;
+                                    }
+                                    if !progress.finished {
+                                        progress.phase = format!(
+                                            "正在安装 {}/{}：{}",
+                                            index + 1,
+                                            total,
+                                            display
+                                        );
+                                    }
+                                }
+                                this.state.log_info(format!(
+                                    "导入安装 {}/{}：{}",
+                                    index + 1,
+                                    total,
+                                    display
+                                ));
+                            }
+                            ShareInstallEvent::Progress { index, pct } => {
+                                if let Some(progress) = this.share_import_progress.as_mut() {
+                                    if let Some(item) = progress.items.get_mut(index) {
+                                        if item.status == ShareImportStatus::Installing {
+                                            item.progress_pct = Some(pct.min(100));
+                                        }
+                                    }
+                                }
+                            }
+                            ShareInstallEvent::Msg(msg) => this.state.push_msg(msg),
+                            ShareInstallEvent::Done {
+                                index,
+                                label,
+                                detail,
+                                result,
+                            } => match result {
+                                Ok(()) => {
+                                    done_ok += 1;
+                                    if let Some(progress) = this.share_import_progress.as_mut() {
+                                        if let Some(item) = progress.items.get_mut(index) {
+                                            item.status = ShareImportStatus::Installed;
+                                            item.progress_pct = Some(100);
+                                            item.detail = Some(detail);
+                                        }
+                                    }
+                                    this.state.log_success(format!("已安装 {label}"));
+                                }
+                                Err(e) => {
+                                    done_failed.push(label.clone());
+                                    if let Some(progress) = this.share_import_progress.as_mut() {
+                                        if let Some(item) = progress.items.get_mut(index) {
+                                            item.status = ShareImportStatus::Failed;
+                                            item.progress_pct = None;
+                                            item.detail = Some(detail);
+                                        }
+                                    }
+                                    this.state.log_error(format!("安装 {label} 失败：{e}"));
+                                }
+                            },
+                            ShareInstallEvent::Skipped {
+                                index,
+                                label,
+                                detail,
+                            } => {
+                                if let Some(progress) = this.share_import_progress.as_mut() {
+                                    if let Some(item) = progress.items.get_mut(index) {
+                                        item.status = ShareImportStatus::Skipped;
+                                        item.progress_pct = None;
+                                        item.detail = Some(detail.clone());
+                                    }
+                                }
+                                this.state.log_info(format!("跳过 {label}：{detail}"));
+                            }
+                            ShareInstallEvent::Finished {
+                                installed,
+                                skipped,
+                                failed,
+                            } => {
+                                this.share_import_active = false;
+                                if is_silk {
+                                    this.state.refresh_silk_installed();
+                                } else {
+                                    this.state.refresh_mods();
+                                }
+                                let total = installed + skipped.len() + failed.len();
+                                let summary = if total == 0 {
+                                    "方案导入完成：没有需要安装的 Mod".to_string()
+                                } else {
+                                    let mut text = format!("方案导入完成：成功 {installed} 个");
+                                    if !skipped.is_empty() {
+                                        text.push_str(&format!(
+                                            "，跳过 {} 个（{}）",
+                                            skipped.len(),
+                                            skipped.join("、")
+                                        ));
+                                    }
+                                    if !failed.is_empty() {
+                                        text.push_str(&format!(
+                                            "，失败 {} 个（{}）",
+                                            failed.len(),
+                                            failed.join("、")
+                                        ));
+                                    }
+                                    text
+                                };
+                                if let Some(progress) = this.share_import_progress.as_mut() {
+                                    progress.finished = true;
+                                    progress.phase = if failed.is_empty() {
+                                        "全部处理完成".to_string()
+                                    } else {
+                                        format!("安装完成，{} 个失败", failed.len())
+                                    };
+                                    for item in progress.items.iter_mut() {
+                                        match item.status {
+                                            ShareImportStatus::Pending => {
+                                                item.status = ShareImportStatus::Skipped;
+                                                item.detail = Some("未处理".to_string());
+                                            }
+                                            ShareImportStatus::Installing => {
+                                                item.status = ShareImportStatus::Failed;
+                                                item.progress_pct = None;
+                                                item.detail = Some("安装中断".to_string());
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                if failed.is_empty() {
+                                    this.state.log_success(summary.clone());
+                                } else {
+                                    this.state.log_error(summary.clone());
+                                }
+                                this.show_toast(summary, cx);
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+                if applied.is_err() || finished || closed {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    /// 关闭导入进度弹窗：安装进行中不允许关闭，结束后才可关闭。
+    pub fn close_share_import_progress(&mut self, cx: &mut Context<Self>) {
+        if self.share_import_active {
+            return;
+        }
+        self.share_import_progress = None;
+        self.share_import_minimized = false;
+        cx.notify();
+    }
+
+    /// 最小化导入进度弹窗：隐藏遮罩，在右下角显示悬浮进度条，后续可正常操作软件。
+    pub fn minimize_share_import_progress(&mut self, cx: &mut Context<Self>) {
+        if self.share_import_progress.is_some() {
+            self.share_import_minimized = true;
+            cx.notify();
+        }
+    }
+
+    /// 从右下角悬浮进度条恢复完整进度弹窗。
+    pub fn restore_share_import_progress(&mut self, cx: &mut Context<Self>) {
+        if self.share_import_progress.is_some() {
+            self.share_import_minimized = false;
+            cx.notify();
+        }
+    }
+
+    /// 最小化后的右下角悬浮进度条：显示总体进度和当前正在安装的 Mod，点击恢复完整弹窗。
+    fn share_import_mini_progress(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let Some(progress) = self.share_import_progress.clone() else {
+            return div().id("share-import-mini-empty");
+        };
+        let pct = progress.percent();
+        let done = progress.done_count();
+        let finished = progress.finished;
+        let title = if finished {
+            "方案导入完成".to_string()
+        } else {
+            format!("正在导入方案 {done}/{}", progress.total)
+        };
+        let detail = if finished {
+            format!(
+                "成功 {} · 跳过 {} · 失败 {}",
+                progress.count(ShareImportStatus::Installed),
+                progress.count(ShareImportStatus::Skipped),
+                progress.count(ShareImportStatus::Failed)
+            )
+        } else {
+            progress.phase.clone()
+        };
+        let bottom = if self.state.log_open { 152. + 16. } else { 32. + 16. };
+        row()
+            .id("share-import-mini")
+            .absolute()
+            .bottom(px(bottom))
+            .right(px(20.))
+            .w(px(300.))
+            .gap(px(10.))
+            .items_center()
+            .p(px(12.))
+            .rounded(px(R_LG))
+            .bg(rgb(BG))
+            .border_1()
+            .border_color(if finished { rgb(SUCCESS) } else { rgb(BORDER_STRONG) })
+            .shadow(vec![BoxShadow {
+                color: gpui::rgba(0x00000073).into(),
+                offset: gpui::point(px(0.), px(8.)),
+                blur_radius: px(24.),
+                spread_radius: px(0.),
+            }])
+            .cursor_pointer()
+            .hover(|s| s.border_color(rgb(ACCENT)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.restore_share_import_progress(cx);
+            }))
+            .child(icon(
+                if finished { "check" } else { "download" },
+                16.,
+                if finished { SUCCESS } else { ACCENT },
+            ))
+            .child(
+                col()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .gap(px(4.))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(px(8.))
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .text_size(px(FS_SM))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(TEXT))
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(FS_XS))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(ACCENT))
+                                    .child(format!("{pct}%")),
+                            ),
+                    )
+                    .child(progress_bar(pct))
+                    .child(
+                        div()
+                            .text_size(px(FS_XS))
+                            .text_color(rgb(TEXT_MUTED))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(detail),
+                    ),
+            )
+            .child(icon("chevron-up", 14., TEXT_MUTED))
+    }
+
+    /// 分享码导入进度弹窗：显示总 Mod 数、总体进度条，以及每个 Mod 的等待 / 安装中 / 已安装 / 跳过 / 失败状态。
+    fn share_import_progress_modal(&mut self, cx: &mut Context<Self>) -> Div {
+        let Some(progress) = self.share_import_progress.clone() else {
+            return div();
+        };
+        let pct = progress.percent();
+        let done = progress.done_count();
+        let installed = progress.count(ShareImportStatus::Installed);
+        let skipped = progress.count(ShareImportStatus::Skipped);
+        let failed = progress.count(ShareImportStatus::Failed);
+        let title = if progress.finished {
+            "方案导入完成"
+        } else {
+            "正在导入方案"
+        };
+        let game = if progress.is_silk { "丝之歌" } else { "空洞骑士" };
+        let subtitle = format!(
+            "《{}》方案「{}」 · 共 {} 个 Mod",
+            game, progress.profile_name, progress.total
+        );
+        let phase = if progress.phase.is_empty() {
+            "正在准备安装…".to_string()
+        } else {
+            progress.phase.clone()
+        };
+
+        let mut list = col().w_full().gap(px(6.));
+        for item in &progress.items {
+            let (icon_name, icon_color, row_bg, status_text, status_color) = match item.status {
+                ShareImportStatus::Pending => (
+                    "clock",
+                    TEXT_FAINT,
+                    BG_SOFT,
+                    "等待安装".to_string(),
+                    TEXT_MUTED,
+                ),
+                ShareImportStatus::Installing => (
+                    "refresh",
+                    ACCENT,
+                    ACCENT_SOFT,
+                    match item.progress_pct {
+                        Some(p) => format!("安装中 {p}%"),
+                        None => "安装中".to_string(),
+                    },
+                    ACCENT_HOVER,
+                ),
+                ShareImportStatus::Installed => (
+                    "check",
+                    SUCCESS,
+                    SUCCESS_SOFT,
+                    item.detail.clone().unwrap_or_else(|| "已安装".to_string()),
+                    SUCCESS,
+                ),
+                ShareImportStatus::Skipped => (
+                    "alert",
+                    WARNING,
+                    RAISED,
+                    item.detail.clone().unwrap_or_else(|| "已跳过".to_string()),
+                    WARNING,
+                ),
+                ShareImportStatus::Failed => (
+                    "alert",
+                    DANGER,
+                    DANGER_SOFT,
+                    "安装失败".to_string(),
+                    DANGER,
+                ),
+            };
+            let name_color = match item.status {
+                ShareImportStatus::Pending | ShareImportStatus::Skipped => TEXT_MUTED,
+                _ => TEXT,
+            };
+            let mut text_col = col().flex_1().min_w(px(0.)).gap(px(2.)).child(
+                div()
+                    .text_size(px(FS_SM))
+                    .font_weight(if item.status == ShareImportStatus::Installing {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(rgb(name_color))
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .child(item.name.clone()),
+            );
+            if item.status == ShareImportStatus::Failed {
+                if let Some(detail) = item.detail.clone() {
+                    text_col = text_col.child(
+                        div()
+                            .text_size(px(FS_XS))
+                            .line_height(px(16.))
+                            .text_color(rgb(DANGER))
+                            .whitespace_normal()
+                            .child(detail),
+                    );
+                }
+            }
+            list = list.child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .gap(px(9.))
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(R_SM))
+                    .bg(rgb(row_bg))
+                    .child(icon(icon_name, 13., icon_color))
+                    .child(text_col)
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(FS_XS))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(status_color))
+                            .whitespace_nowrap()
+                            .child(status_text),
+                    ),
+            );
+        }
+        let list_el = div()
+            .id("share-import-list")
+            .w_full()
+            .max_h(px(260.))
+            .overflow_y_scroll()
+            .child(list);
+
+        let chip = |text: String, color: u32| {
+            div()
+                .px(px(8.))
+                .py(px(2.))
+                .rounded(px(999.))
+                .bg(rgb(RAISED))
+                .text_size(px(FS_XS))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(color))
+                .child(text)
+        };
+        let stats = if progress.finished {
+            row()
+                .w_full()
+                .gap(px(8.))
+                .items_center()
+                .child(chip(format!("成功 {installed}"), SUCCESS))
+                .child(chip(format!("跳过 {skipped}"), WARNING))
+                .child(chip(format!("失败 {failed}"), DANGER))
+        } else {
+            row()
+                .w_full()
+                .gap(px(8.))
+                .items_center()
+                .child(
+                    div()
+                        .text_size(px(FS_XS))
+                        .text_color(rgb(TEXT_MUTED))
+                        .child(format!("已完成 {done}/{}", progress.total)),
+                )
+        };
+
+        div()
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x000000AA))
+            .on_any_mouse_down(cx.listener(|this, _, _, cx| {
+                this.close_share_import_progress(cx);
+            }))
+            .child(
+                col()
+                    .w(px(560.))
+                    .gap(px(12.))
+                    .p(px(20.))
+                    .rounded(px(R_XL))
+                    .bg(rgb(BG))
+                    .border_1()
+                    .border_color(rgb(BORDER_STRONG))
+                    .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        row()
+                            .gap(px(9.))
+                            .items_center()
+                            .child(icon(
+                                if progress.finished { "check" } else { "download" },
+                                18.,
+                                ACCENT,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(FS_LG))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(TEXT))
+                                    .child(title),
+                            )
+                            .child(div().flex_1())
+                            .when(progress.finished, |bar| {
+                                bar.child(
+                                    icon_button("close", TEXT_MUTED)
+                                        .id("btn-share-import-close")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.close_share_import_progress(cx);
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(divider())
+                    .child(
+                        div()
+                            .text_size(px(FS_SM))
+                            .line_height(px(20.))
+                            .text_color(rgb(TEXT_MUTED))
+                            .whitespace_normal()
+                            .child(subtitle),
+                    )
+                    .child(
+                        col()
+                            .w_full()
+                            .gap(px(6.))
+                            .child(progress_label(phase, pct))
+                            .child(progress_bar(pct)),
+                    )
+                    .child(stats)
+                    .child(list_el)
+                    .child(if progress.finished {
+                        row().w_full().justify_end().child(
+                            btn_icon("完成", "check", Btn::Primary)
+                                .id("btn-share-import-done")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_share_import_progress(cx);
+                                })),
+                        )
+                    } else {
+                        row()
+                            .w_full()
+                            .gap(px(8.))
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .text_size(px(FS_XS))
+                                    .line_height(px(17.))
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .whitespace_normal()
+                                    .child("最小化后可以继续操作软件，安装会在后台继续"),
+                            )
+                            .child(
+                                btn_icon("最小化", "chevron-down", Btn::Subtle)
+                                    .id("btn-share-import-minimize")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.minimize_share_import_progress(cx);
+                                    })),
+                            )
+                    }),
+            )
+    }
+
+    /// 方案分享码弹窗：导出时展示并复制分享码，导入时粘贴输入并触发导入安装。
+    fn profile_share_modal(&mut self, cx: &mut Context<Self>) -> Div {
+        let Some(mode) = self.profile_share_mode else {
+            return div();
+        };
+        let is_export = mode == ProfileShareMode::Export;
+        let heading = if is_export {
+            "导出方案分享码"
+        } else {
+            "导入方案分享码"
+        };
+        let hint = if is_export {
+            let name = self
+                .profile_selected
+                .iter()
+                .next()
+                .cloned()
+                .unwrap_or_else(|| "当前方案".to_string());
+            format!(
+                "方案「{name}」的分享码已复制到剪贴板。发给好友后，对方在「导入分享码」里粘贴，就能获得同款方案（共 {} 个字符）。",
+                self.profile_share_code.chars().count()
+            )
+        } else {
+            "粘贴好友发来的方案分享码（KM1- 开头）。导入后会新建并应用同名方案，再自动从在线目录安装里面的 Mod。"
+                .to_string()
+        };
+        let error = self.profile_share_error.clone();
+        let field = self.profile_share_field.clone();
+
+        div()
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x000000AA))
+            .on_any_mouse_down(cx.listener(|this, _, _, cx| {
+                this.close_profile_share(cx);
+            }))
+            .child(
+                col()
+                    .w(px(520.))
+                    .gap(px(14.))
+                    .p(px(20.))
+                    .rounded(px(R_XL))
+                    .bg(rgb(BG))
+                    .border_1()
+                    .border_color(rgb(BORDER_STRONG))
+                    .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        row()
+                            .gap(px(9.))
+                            .child(icon("share", 18., ACCENT))
+                            .child(
+                                div()
+                                    .text_size(px(FS_LG))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(TEXT))
+                                    .child(heading),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                icon_button("close", TEXT_MUTED)
+                                    .id("btn-profile-share-close")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_profile_share(cx);
+                                    })),
+                            ),
+                    )
+                    .child(divider())
+                    .child(
+                        div()
+                            .text_size(px(FS_SM))
+                            .line_height(px(20.))
+                            .text_color(rgb(TEXT_MUTED))
+                            .whitespace_normal()
+                            .child(hint),
+                    )
+                    .child(div().w_full().h(px(180.)).child(field))
+                    .when_some(error, |modal, err| {
+                        modal.child(
+                            div()
+                                .text_size(px(FS_SM))
+                                .line_height(px(19.))
+                                .text_color(rgb(DANGER))
+                                .whitespace_normal()
+                                .child(err),
+                        )
+                    })
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .justify_end()
+                            .when(is_export, |bar| {
+                                bar.child(
+                                    btn_icon("关闭", "close", Btn::Subtle)
+                                        .id("btn-profile-share-cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.close_profile_share(cx);
+                                        })),
+                                )
+                                .child(
+                                    btn_icon("复制分享码", "copy", Btn::Primary)
+                                        .id("btn-profile-share-copy")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.copy_profile_share_code(cx);
+                                        })),
+                                )
+                            })
+                            .when(!is_export, |bar| {
+                                bar.child(
+                                    btn_icon("取消", "close", Btn::Subtle)
+                                        .id("btn-profile-share-cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.close_profile_share(cx);
+                                        })),
+                                )
+                                .child(
+                                    btn_icon("导入", "download", Btn::Primary)
+                                        .id("btn-profile-share-import")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.commit_profile_share_import(cx);
+                                        })),
+                                )
+                            }),
+                    ),
+            )
     }
 
     fn dialog_overlay(&mut self, cx: &mut Context<Self>) -> Div {        let Some(dialog) = self.state.dialog.as_ref() else {
@@ -9472,9 +10930,6 @@ impl Render for AppRoot {
         if let Some(popover) = self.notice_overlay(cx) {
             root = root.child(popover);
         }
-        if self.state.ai_drawer_open {
-            root = root.child(self.ai_drawer_overlay(cx));
-        }
         if self.state.video_submit_open {
             root = root.child(self.video_submit_overlay(cx));
         }
@@ -9490,6 +10945,9 @@ impl Render for AppRoot {
             if self.profile_editor.is_some() {
                 root = root.child(self.profile_edit_modal(cx));
             }
+            if self.profile_share_mode.is_some() {
+                root = root.child(self.profile_share_modal(cx));
+            }
         }
         if self.state.dialog.is_some() {
             root = root.child(self.dialog_overlay(cx));
@@ -9499,6 +10957,27 @@ impl Render for AppRoot {
         }
         if QUARK_LOGIN_UI_ENABLED && self.state.login_open {
             root = root.child(self.login_overlay(cx));
+        }
+        if self.share_import_progress.is_some() {
+            root = if self.share_import_minimized {
+                root.child(self.share_import_mini_progress(cx))
+            } else {
+                root.child(self.share_import_progress_modal(cx))
+            };
+        }
+        // toast 永远画在最后一层（所有弹窗/遮罩之上），避免被方案弹窗等盖住。
+        if let Some(toast) = self.state.toast.clone() {
+            let bottom = if self.state.log_open { 152. + 24. } else { 32. + 24. };
+            root = root.child(
+                div()
+                    .absolute()
+                    .bottom(px(bottom))
+                    .left(px(0.))
+                    .right(px(0.))
+                    .flex()
+                    .justify_center()
+                    .child(toast_pill(toast)),
+            );
         }
         root
     }
@@ -9936,8 +11415,8 @@ mod tests {
     }
 
     #[test]
-    fn app_version_is_2_5_0() {
-        assert_eq!(APP_VERSION, "2.5.0");
+    fn app_version_is_2_6_0() {
+        assert_eq!(APP_VERSION, "2.6.0");
     }
 
     #[test]
@@ -11123,15 +12602,15 @@ mod tests {
 
         let current = APP_VERSION;
         let fake = UpdateInfo {
-            version: "2.5.1".into(),
+            version: "2.6.1".into(),
             changelog: "修好了下载，界面也更好用了。".into(),
             link: "https://example.com/KnightModder.exe".into(),
             release_page: String::new(),
         };
         let (body, url) = AppRoot::startup_update_payload(&fake, current)
             .expect("发现新版本时应生成弹窗内容");
-        assert!(body.contains("v2.5.1"));
-        assert!(body.contains("v2.5.0"));
+        assert!(body.contains("v2.6.1"));
+        assert!(body.contains("v2.6.0"));
         assert!(body.contains("修好了下载"));
         assert!(url.as_ref().unwrap().contains("example.com"));
 
@@ -11140,7 +12619,7 @@ mod tests {
         state.show_update_available(body, url);
         let dialog = state.dialog.as_ref().expect("新版本应自动弹出更新窗口");
         assert_eq!(dialog.title, "发现新版本");
-        assert!(dialog.body.contains("v2.5.0"));
+        assert!(dialog.body.contains("v2.6.0"));
         assert!(matches!(
             dialog.action,
             crate::state::DialogAction::ShowQr(_)

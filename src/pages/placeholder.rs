@@ -66,15 +66,64 @@ fn preview_newer_version(version: &str) -> String {
         .join(".")
 }
 
-fn plugin_game_label(value: &str, current: &str) -> String {
-    if value.eq_ignore_ascii_case("both")
-        || value.eq_ignore_ascii_case("all")
-        || value.trim() == "*"
-    {
-        "HK / SS".to_string()
-    } else {
-        current.to_uppercase()
+/// 插件支持的游戏归一化成 `hk` / `ss` / `both`，界面再拆成独立颜色标签显示。
+fn plugin_game_key(value: &str, current: &str) -> String {
+    let value = value.trim().to_ascii_lowercase();
+    match value.as_str() {
+        "both" | "all" | "*" => "both".to_string(),
+        "hk" | "hollow" => "hk".to_string(),
+        "ss" | "silksong" => "ss".to_string(),
+        _ => current.to_ascii_lowercase(),
     }
+}
+
+/// 游戏标签使用固定色（不随丝之歌主题变色）：HK 绿色、SS 红色。
+fn game_badge(label: &'static str, fg: u32, bg: u32) -> Div {
+    div()
+        .px(px(6.))
+        .py(px(1.))
+        .rounded(px(R_SM))
+        .bg(raw_rgb(bg))
+        .font_family(MONO_FONT)
+        .text_size(px(FS_XS))
+        .font_weight(FontWeight::NORMAL)
+        .text_color(raw_rgb(fg))
+        .whitespace_nowrap()
+        .child(label)
+}
+
+/// 插件中心统一实心按钮：高度 32、圆角 6、白字白图标，与「更新」按钮保持一致，
+/// 各按钮只在宽度（flex / 内边距）和底色上不同。
+fn plugin_action_btn(
+    label: impl Into<gpui::SharedString>,
+    icon_name: &'static str,
+    bg: u32,
+    hover_bg: u32,
+) -> Div {
+    let label = label.into();
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
+        .h(px(32.))
+        .px(px(10.))
+        .rounded(px(R_MD))
+        .bg(rgb(bg))
+        .border_1()
+        .border_color(rgb(bg))
+        .text_size(px(FS_BASE))
+        .font_weight(FontWeight::NORMAL)
+        .text_color(rgb(0xFFFFFF))
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .hover(move |s| {
+            s.bg(rgb(hover_bg))
+                .border_color(rgb(hover_bg))
+                .text_color(rgb(0xFFFFFF))
+        })
+        .child(icon(icon_name, 16., 0xFFFFFF))
+        .child(label)
 }
 
 impl AppRoot {
@@ -122,7 +171,7 @@ impl AppRoot {
                 cloud_version,
                 installed_version,
                 has_update,
-                game: plugin_game_label(&entry.game, game),
+                game: plugin_game_key(&entry.game, game),
                 tags: entry.tags.clone(),
                 installed: installed_flag,
                 url: entry.quark_url.clone(),
@@ -148,7 +197,7 @@ impl AppRoot {
                 cloud_version,
                 installed_version,
                 has_update,
-                game: plugin_game_label(&plugin.info.game, game),
+                game: plugin_game_key(&plugin.info.game, game),
                 tags: Vec::new(),
                 installed: true,
                 url: String::new(),
@@ -171,7 +220,7 @@ impl AppRoot {
                             .text_color(rgb(TEXT))
                             .child("暂无可选插件"),
                     )
-                    .child(muted("点右上角「+ 安装插件」安装插件包。")),
+                    .child(muted("点右上角「安装插件」安装插件包。")),
             );
         } else {
             for (index, item) in cards.iter().enumerate() {
@@ -180,6 +229,8 @@ impl AppRoot {
                     value.eq_ignore_ascii_case("hk")
                         || value.eq_ignore_ascii_case("ss")
                         || value.eq_ignore_ascii_case("hk / ss")
+                        || value.eq_ignore_ascii_case("both")
+                        || value.eq_ignore_ascii_case("all")
                         || value == item.game
                 };
                 let mut tags = row().gap(px(6.)).h(px(22.)).overflow_hidden();
@@ -198,13 +249,17 @@ impl AppRoot {
                 if item.installed {
                     if let Some(plugin) = item.package.clone() {
                         actions = actions.child(
-                            btn("打开插件", Btn::Open)
-                                .h(px(32.))
-                                .flex_1()
-                                .id(("plugin-open", index))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_plugin(plugin.clone(), window, cx);
-                                })),
+                            plugin_action_btn(
+                                "打开插件",
+                                "play",
+                                INSTALL_BG,
+                                INSTALL_BG_HOVER,
+                            )
+                            .flex_1()
+                            .id(("plugin-open", index))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_plugin(plugin.clone(), window, cx);
+                            })),
                         );
                     }
                     if item.has_update {
@@ -212,9 +267,14 @@ impl AppRoot {
                         let url = item.url.clone();
                         let new_version = item.cloud_version.clone();
                         actions = actions.child(
-                            btn_icon("更新", "refresh", Btn::Warning)
-                                .id(("plugin-update", index))
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                            plugin_action_btn(
+                                "更新",
+                                "refresh",
+                                WARNING_BTN_BG,
+                                WARNING_BTN_BG_HOVER,
+                            )
+                            .id(("plugin-update", index))
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                     if url.trim().is_empty() {
                                         this.state.show_error(
                                             "下载链接缺失",
@@ -236,7 +296,7 @@ impl AppRoot {
                     }
                     let id = item.id.clone();
                     actions = actions.child(
-                        btn("卸载", Btn::Ghost)
+                        plugin_action_btn("卸载", "trash", DANGER_DEEP, DANGER)
                             .id(("plugin-uninstall", index))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.uninstall_plugin(id.clone(), cx);
@@ -246,10 +306,15 @@ impl AppRoot {
                     let name = item.name.clone();
                     let url = item.url.clone();
                     actions = actions.child(
-                        btn("扫码下载", Btn::Subtle)
-                            .flex_1()
-                            .id(("plugin-qr", index))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                        plugin_action_btn(
+                            "扫码下载",
+                            "download",
+                            INSTALL_BG,
+                            INSTALL_BG_HOVER,
+                        )
+                        .flex_1()
+                        .id(("plugin-qr", index))
+                        .on_click(cx.listener(move |this, _, _, cx| {
                                 if url.trim().is_empty() {
                                     this.state.show_error(
                                         "下载链接缺失",
@@ -321,7 +386,14 @@ impl AppRoot {
                                     RAISED,
                                 ))
                             })
-                            .child(badge(item.game.clone(), CYAN, CYAN_SOFT)),
+                            .when(
+                                item.game == "hk" || item.game == "both",
+                                |d| d.child(game_badge("HK", SUCCESS, SUCCESS_SOFT)),
+                            )
+                            .when(
+                                item.game == "ss" || item.game == "both",
+                                |d| d.child(game_badge("SS", DANGER, DANGER_SOFT)),
+                            ),
                     )
                     .child(actions);
                 grid = grid.child(card_el);
@@ -346,7 +418,12 @@ impl AppRoot {
                     )
                     .child(div().flex_1())
                     .child(
-                        btn("刷新", Btn::Ghost)
+                        plugin_action_btn(
+                            "刷新",
+                            "refresh",
+                            0x334155,
+                            0x475569,
+                        )
                             .id("plugin-refresh")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.refresh_plugins();
@@ -355,8 +432,12 @@ impl AppRoot {
                             })),
                     )
                     .child(
-                        btn("+ 安装插件", Btn::Open)
-                            .h(px(32.))
+                        plugin_action_btn(
+                            "安装插件",
+                            "plus",
+                            INSTALL_BG,
+                            INSTALL_BG_HOVER,
+                        )
                             .id("plugin-install-package")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.pick_plugin_package(cx);
@@ -519,7 +600,6 @@ impl AppRoot {
             || self.state.notice_open
             || self.state.profile_modal_open
             || self.state.note_editor.is_some()
-            || self.state.ai_drawer_open
             || self.state.video_submit_open
             || (crate::app::QUARK_LOGIN_UI_ENABLED && self.state.login_open);
         if !is_web || self.state.plugin_view.is_none() || overlay_open {
@@ -1021,18 +1101,6 @@ impl AppRoot {
                         plugin_scrollbar_drag,
                     )),
             )
-            .when_some(self.state.toast.clone(), |d, toast| {
-                d.child(
-                    div()
-                        .absolute()
-                        .bottom(px(24.))
-                        .left(px(0.))
-                        .right(px(0.))
-                        .flex()
-                        .justify_center()
-                        .child(toast_pill(toast)),
-                )
-            })
     }
 
     /// 渲染 DLL 返回的单个 section：横幅 / 操作条 / 旧版通用组件 / 卡片列表。
@@ -1759,98 +1827,6 @@ impl AppRoot {
             self.state.show_error("打开链接失败", e);
         }
         cx.notify();
-    }
-
-    /// AI 找 Mod 右侧 360px 抽屉（占位）：标题栏齿轮打开 AI 设置占位，关闭按钮在最右。
-    pub(crate) fn ai_drawer_overlay(&mut self, cx: &mut Context<Self>) -> Div {
-        let backdrop = div()
-            .absolute()
-            .top(px(0.))
-            .left(px(0.))
-            .size_full()
-            .bg(rgba(0x05070C80))
-            .on_any_mouse_down(cx.listener(|this, _, _, cx| {
-                this.state.ai_drawer_open = false;
-                cx.stop_propagation();
-                cx.notify();
-            }));
-        let drawer = col()
-            .absolute()
-            .top(px(0.))
-            .right(px(0.))
-            .h_full()
-            .w(px(360.))
-            .bg(rgb(BG))
-            .border_l_1()
-            .border_color(rgb(BORDER_STRONG))
-            .shadow(vec![gpui::BoxShadow {
-                color: gpui::rgba(0x00000066).into(),
-                offset: gpui::point(px(-6.), px(0.)),
-                blur_radius: px(24.),
-                spread_radius: px(0.),
-            }])
-            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
-            .child(
-                row()
-                    .h(px(48.))
-                    .flex_shrink_0()
-                    .gap(px(8.))
-                    .px(px(12.))
-                    .bg(rgb(PANEL))
-                    .border_b_1()
-                    .border_color(rgb(BORDER))
-                    .child(icon("sparkle", 16., ACCENT))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT))
-                            .child("AI 找 Mod"),
-                    )
-                    .child(
-                        icon_button("sliders", TEXT_MUTED)
-                            .id("ai-settings")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.show_info("AI 设置", "AI 设置功能建设中，敬请期待。");
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        icon_button("close", TEXT_MUTED)
-                            .id("ai-close")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.ai_drawer_open = false;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                col()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .items_center()
-                    .justify_center()
-                    .gap(px(10.))
-                    .p(px(16.))
-                    .child(icon("sparkle", 26., ACCENT_HOVER))
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT))
-                            .child("建设中"),
-                    )
-                    .child(muted("AI 找 Mod 功能正在建设中，敬请期待。")),
-            );
-
-        div()
-            .absolute()
-            .top(px(0.))
-            .left(px(0.))
-            .size_full()
-            .child(backdrop)
-            .child(drawer)
     }
 }
 

@@ -520,7 +520,11 @@ impl Element for TextElement {
         let cursor = input.cursor_offset();
         let style = window.text_style();
 
-        let (display_text, text_color) = if content.is_empty() {
+        let display_cursor = cursor;
+        let display_selected = selected_range;
+        let display_marked = input.marked_range.clone();
+
+        let (display_text, text_color): (SharedString, gpui::Rgba) = if content.is_empty() {
             (input.placeholder.clone(), rgb(TEXT_FAINT))
         } else {
             (content, rgb(TEXT))
@@ -534,7 +538,7 @@ impl Element for TextElement {
             underline: None,
             strikethrough: None,
         };
-        let runs = if let Some(marked_range) = input.marked_range.as_ref() {
+        let runs = if let Some(marked_range) = display_marked {
             vec![
                 TextRun { len: marked_range.start, ..run.clone() },
                 TextRun {
@@ -563,12 +567,12 @@ impl Element for TextElement {
         // 文本超过输入框可视宽度时横向滚动，避免文字冲出边框；
         // 偏移固定让光标保持在右缘内，光标靠前时自动回到左侧。
         let view_width = f32::from(bounds.size.width).max(0.);
-        let caret_x = f32::from(line.x_for_index(cursor));
+        let caret_x = f32::from(line.x_for_index(display_cursor));
         let max_scroll = (f32::from(line.width) - view_width).max(0.);
         let scroll_x = px((caret_x + 2. - view_width).clamp(0., max_scroll));
 
-        let cursor_x = line.x_for_index(cursor) - scroll_x;
-        let (selection, cursor) = if selected_range.is_empty() {
+        let cursor_x = line.x_for_index(display_cursor) - scroll_x;
+        let (selection, cursor) = if display_selected.is_empty() {
             (
                 None,
                 Some(fill(
@@ -584,11 +588,11 @@ impl Element for TextElement {
                 Some(fill(
                     Bounds::from_corners(
                         point(
-                            bounds.left() + line.x_for_index(selected_range.start) - scroll_x,
+                            bounds.left() + line.x_for_index(display_selected.start) - scroll_x,
                             bounds.top(),
                         ),
                         point(
-                            bounds.left() + line.x_for_index(selected_range.end) - scroll_x,
+                            bounds.left() + line.x_for_index(display_selected.end) - scroll_x,
                             bounds.bottom(),
                         ),
                     ),

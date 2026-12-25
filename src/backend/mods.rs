@@ -110,6 +110,15 @@ fn has_direct_dll(dir: &Path) -> bool {
     })
 }
 
+/// 扫描某个方案独立目录里实际存在的 Mod 名（含 Disabled），分享码导出时用它避免
+/// 把已经手动删掉的旧记录带给别人。
+pub fn profile_mod_names(dir: &Path) -> Vec<String> {
+    let mut mods = Vec::new();
+    collect(dir, true, &mut mods);
+    collect(&dir.join("Disabled"), false, &mut mods);
+    mods.into_iter().map(|m| m.name).collect()
+}
+
 fn read_metadata(root: &Path) -> serde_json::Map<String, Value> {
     std::fs::read_to_string(metadata_file(root))
         .ok()

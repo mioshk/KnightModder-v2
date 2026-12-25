@@ -1,6 +1,6 @@
 {
-  "version": "2.5.0",
-  "release_date": "2026-12-22",
-  "changelog": "- 新增创建游戏实例插件。你可以通过Steam创建多个游戏实例。一个电脑运行多个版本的游戏。\n- 更改了软件toast的样式。\n- 优化了游戏自动检测路径的逻辑，现在检测游戏目录更彻底。",
+  "version": "2.6.0",
+  "release_date": "2026-12-25",
+  "changelog": "- 圣诞快乐！\n- 增加了方案导入和导出功能，你可以一键分享给你的小伙伴你使用的Mod方案！",
   "download_url": "https://pan.quark.cn/s/c81e42a30c29"
 }

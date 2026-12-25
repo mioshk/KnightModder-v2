@@ -384,6 +384,11 @@ pub(crate) fn agent_for(url: &str) -> ureq::Agent {
     }
 }
 
+/// 指定超时的 agent，按 URL 决定是否走系统代理；供 AI 接口这类需要更长等待时间的请求使用。
+pub(crate) fn agent_for_timeout(url: &str, timeout: Duration) -> ureq::Agent {
+    agent_with(agent_builder(timeout), url)
+}
+
 fn download_agent_for_timeout(url: &str, timeout: Duration) -> ureq::Agent {
     if bypass_system_proxy(url) {
         agent_builder(timeout).build()
