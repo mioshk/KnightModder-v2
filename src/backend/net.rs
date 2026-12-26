@@ -1017,14 +1017,6 @@ pub fn fetch_notices_repo() -> Result<(String, String), String> {
     fetch_repo_from(repo_sources(&owner_repo, "notices.json"))
 }
 
-/// 拉取精彩视频的 `videos.json`：与公告共用 refs 的更新仓库根目录。
-pub fn fetch_videos_repo() -> Result<(String, String), String> {
-    let refs = refs::load();
-    let (owner, repo) = refs.update_owner_repo();
-    let owner_repo = format!("{owner}/{repo}");
-    fetch_repo_from(repo_sources(&owner_repo, "videos.json"))
-}
-
 /// 第三方页面 / 接口用的浏览器 UA（B 站等平台会拒绝非浏览器请求）。
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 

@@ -9,10 +9,10 @@ use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 
 use gpui::{
-    div, fill, linear_color_stop, linear_gradient, point, prelude::*, px, App, Bounds, BoxShadow,
-    Div, Element, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId,
-    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollHandle,
-    Stateful, Style, Svg, Window,
+    div, fill, linear_color_stop, linear_gradient, point, prelude::*, px, radians, Animation,
+    AnimationExt, App, Bounds, BoxShadow, Div, Element, FontWeight, GlobalElementId, Hitbox,
+    HitboxBehavior, InspectorElementId, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, ScrollHandle, Stateful, Style, Svg, Transformation, Window,
 };
 use image::{DynamicImage, ImageFormat as ImgFormat, Rgba, RgbaImage};
 use qrcode::{Color, QrCode};
@@ -548,11 +548,742 @@ pub fn installed_dot() -> Div {
         .child(icon("check", 10., INSTALLED_FG))
 }
 
-/// 分类标签：颜色按 `theme::tag_color` 的关键字规则取。
+/// 细节 UI 的固定语义色板：标签、状态胶囊与按钮共用。
+/// 颜色含义固定，不随空洞骑士 / 丝之歌主题映射；只有 Neutral 跟随主题表面色。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Green,
+    Amber,
+    Red,
+    Blue,
+    Violet,
+    /// 笔记专属：与详情页笔记按钮同色，跟随主题强调色（HK 蓝 / SS 红）。
+    Note,
+    Cyan,
+    Teal,
+    Pink,
+    Orange,
+    Neutral,
+}
+
+impl Tone {
+    pub fn fg_hex(self) -> u32 {
+        match self {
+            Tone::Green => ST_GREEN,
+            Tone::Amber => ST_AMBER,
+            Tone::Red => ST_RED,
+            Tone::Blue => ST_BLUE,
+            Tone::Violet => ST_VIOLET,
+            Tone::Note => RAIL_ICON,
+            Tone::Cyan => ST_CYAN,
+            Tone::Teal => ST_TEAL,
+            Tone::Pink => ST_PINK,
+            Tone::Orange => ST_ORANGE,
+            Tone::Neutral => TEXT_MUTED,
+        }
+    }
+
+    /// (前景, 柔色底, 描边)。彩色语义固定使用原始色值，Neutral 跟随主题表面。
+    pub fn colors(self) -> (gpui::Rgba, gpui::Rgba, gpui::Rgba) {
+        let raw = |fg: u32, bg: u32, bd: u32| (raw_rgb(fg), raw_rgb(bg), raw_rgb(bd));
+        match self {
+            Tone::Green => raw(ST_GREEN, ST_GREEN_BG, ST_GREEN_BD),
+            Tone::Amber => raw(ST_AMBER, ST_AMBER_BG, ST_AMBER_BD),
+            Tone::Red => raw(ST_RED, ST_RED_BG, ST_RED_BD),
+            Tone::Blue => raw(ST_BLUE, ST_BLUE_BG, ST_BLUE_BD),
+            Tone::Violet => raw(ST_VIOLET, ST_VIOLET_BG, ST_VIOLET_BD),
+            Tone::Note => (
+                rgb(RAIL_ICON),
+                rgb(ACCENT_SOFT),
+                rgba(with_alpha(ACCENT, 0x73)),
+            ),
+            Tone::Cyan => raw(ST_CYAN, ST_CYAN_BG, ST_CYAN_BD),
+            Tone::Teal => raw(ST_TEAL, ST_TEAL_BG, ST_TEAL_BD),
+            Tone::Pink => raw(ST_PINK, ST_PINK_BG, ST_PINK_BD),
+            Tone::Orange => raw(ST_ORANGE, ST_ORANGE_BG, ST_ORANGE_BD),
+            Tone::Neutral => (rgb(TEXT_MUTED), rgb(RAISED), rgb(BORDER_STRONG)),
+        }
+    }
+
+    /// 筛选胶囊上的状态圆点：彩色语义用原始色，Neutral 用弱化灰。
+    pub fn dot_rgba(self) -> gpui::Rgba {
+        match self {
+            Tone::Neutral => rgb(TEXT_FAINT),
+            Tone::Note => rgb(RAIL_ICON),
+            other => raw_rgb(other.fg_hex()),
+        }
+    }
+}
+
+/// 不随主题映射的图标（固定语义色）。
+pub fn icon_fixed(name: &str, size: f32, color: u32) -> Svg {
+    gpui::svg()
+        .path(format!("icons/{name}.svg"))
+        .w(px(size))
+        .h(px(size))
+        .flex_shrink_0()
+        .text_color(raw_rgb(color))
+}
+
+/// 旋转圆环加载指示器：与设计稿「安装中」按钮一致，0.9 秒一圈循环旋转。
+pub fn spinner(size: f32, color: u32) -> impl IntoElement {
+    icon_fixed("spinner", size, color).with_animation(
+        "spinner-rotate",
+        Animation::new(std::time::Duration::from_millis(900)).repeat(),
+        |svg, delta| {
+            svg.with_transformation(Transformation::rotate(radians(
+                delta * std::f32::consts::TAU,
+            )))
+        },
+    )
+}
+
+fn tone_icon(name: &str, size: f32, tone: Tone) -> Svg {
+    match tone {
+        Tone::Neutral => icon(name, size, TEXT_MUTED),
+        _ => icon_fixed(name, size, tone.fg_hex()),
+    }
+}
+
+/// 细节 UI 标签：高 21、圆角 6、11px/500、柔色底 + 同色细描边，可带 11px 图标或等宽字体。
+pub fn tone_tag(
+    text: impl Into<gpui::SharedString>,
+    tone: Tone,
+    icon_name: Option<&str>,
+    mono: bool,
+) -> Div {
+    let (fg, bg, bd) = tone.colors();
+    let mut d = div()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .h(px(TAG_H))
+        .px(px(7.))
+        .rounded(px(TAG_R))
+        .border_1()
+        .border_color(bd)
+        .bg(bg)
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .whitespace_nowrap()
+        .flex_shrink_0();
+    if mono {
+        d = d.font_family(MONO_FONT);
+    }
+    if let Some(name) = icon_name {
+        d = d.child(tone_icon(name, 11., tone));
+    }
+    d.child(text.into())
+}
+
+/// 无图标语义标签。
+pub fn tone_label(text: impl Into<gpui::SharedString>, tone: Tone) -> Div {
+    tone_tag(text, tone, None, false)
+}
+
+/// 带图标的语义徽章（来源 / 更新 / 笔记 / 游戏 / 已是最新）。
+pub fn icon_tag(
+    text: impl Into<gpui::SharedString>,
+    icon_name: &str,
+    tone: Tone,
+) -> Div {
+    tone_tag(text, tone, Some(icon_name), false)
+}
+
+/// 本地状态弱化标签：保留绿/琥珀色相，只降低饱和与亮度。
+fn soft_tag(text: impl Into<gpui::SharedString>, icon_name: Option<&str>, fg: u32, bg: u32, bd: u32) -> Div {
+    let mut d = div()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .h(px(TAG_H))
+        .px(px(7.))
+        .rounded(px(TAG_R))
+        .border_1()
+        .border_color(raw_rgb(bd))
+        .bg(raw_rgb(bg))
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(raw_rgb(fg))
+        .whitespace_nowrap()
+        .flex_shrink_0();
+    if let Some(name) = icon_name {
+        d = d.child(icon_fixed(name, 11., fg));
+    }
+    d.child(text.into())
+}
+
+/// 弱化绿标签（已是最新 / 前置框架等本地提示）。
+pub fn soft_green_tag(text: impl Into<gpui::SharedString>, icon_name: Option<&str>) -> Div {
+    soft_tag(text, icon_name, ST_SOFT_GREEN, ST_SOFT_GREEN_BG, ST_SOFT_GREEN_BD)
+}
+
+/// 弱化琥珀标签（本地可更新提示）。
+pub fn soft_amber_tag(text: impl Into<gpui::SharedString>, icon_name: Option<&str>) -> Div {
+    soft_tag(text, icon_name, ST_SOFT_AMBER, ST_SOFT_AMBER_BG, ST_SOFT_AMBER_BD)
+}
+
+/// 纯文字元信息（来源 / 版本号 / 大小）：11px、21px 行高，不带底色与描边。
+fn meta_text(text: impl Into<gpui::SharedString>, mono: bool, color: u32) -> Div {
+    let mut d = div()
+        .flex()
+        .items_center()
+        .h(px(TAG_H))
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(color))
+        .whitespace_nowrap()
+        .flex_shrink_0();
+    if mono {
+        d = d.font_family(MONO_FONT);
+    }
+    d.child(text.into())
+}
+
+/// 来源元信息（一键安装 / 手动安装）：muted 纯文字，无胶囊。
+pub fn meta_source(text: impl Into<gpui::SharedString>) -> Div {
+    meta_text(text, false, TEXT_MUTED)
+}
+
+/// 版本号元信息（列表用）：等宽纯文字，TEXT_MUTED。
+pub fn meta_version(text: impl Into<gpui::SharedString>) -> Div {
+    meta_text(text, true, TEXT_MUTED)
+}
+
+/// 大小元信息（列表用）：等宽纯文字，TEXT_FAINT。
+pub fn meta_size(text: impl Into<gpui::SharedString>) -> Div {
+    meta_text(text, true, TEXT_FAINT)
+}
+
+/// 元信息之间的分隔细点：`·`，BORDER_STRONG 色。
+pub fn meta_sep() -> Div {
+    div()
+        .flex()
+        .items_center()
+        .h(px(TAG_H))
+        .text_size(px(11.))
+        .text_color(rgb(BORDER_STRONG))
+        .whitespace_nowrap()
+        .flex_shrink_0()
+        .child("·")
+}
+
+/// 等宽小标签（版本号 / 大小）：版本号沿用中性灰，大小使用低饱和钢蓝。
+pub fn mono_tag(text: impl Into<gpui::SharedString>, tone: Tone) -> Div {
+    tone_tag(text, tone, None, true)
+}
+
+/// 大小标签（详情页用）：固定低饱和钢蓝，等宽字体，与分类和版本号错开。
+pub fn tag_size(text: impl Into<gpui::SharedString>) -> Div {
+    let text: gpui::SharedString = text.into();
+    div()
+        .flex()
+        .items_center()
+        .h(px(TAG_H))
+        .px(px(7.))
+        .rounded(px(TAG_R))
+        .border_1()
+        .border_color(raw_rgb(ST_SIZE_BD))
+        .bg(raw_rgb(ST_SIZE_BG))
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .font_family(MONO_FONT)
+        .text_color(raw_rgb(ST_SIZE))
+        .whitespace_nowrap()
+        .flex_shrink_0()
+        .child(text)
+}
+
+/// 版本号标签（详情页用）：中性灰等宽胶囊。
+pub fn tag_version(text: impl Into<gpui::SharedString>) -> Div {
+    mono_tag(text, Tone::Neutral)
+}
+
+/// 按关键字取标签语义色：分类标签颜色含义固定，不随主题映射。
+pub fn tag_tone(tag: &str) -> Tone {
+    let tag = tag.trim();
+    let lower = tag.to_lowercase();
+    if tag.contains("BOSS") || tag.contains("Boss") || tag.contains("敌人") {
+        Tone::Red
+    } else if tag.contains("玩法") {
+        Tone::Violet
+    } else if tag.contains("挑战") || tag.contains("版本管理") {
+        Tone::Amber
+    } else if tag.contains("装饰") || tag.contains("皮肤") || tag.contains("外观") {
+        Tone::Pink
+    } else if tag.contains("前置") || tag.contains("依赖") {
+        Tone::Teal
+    } else if tag.contains("工具") || tag.contains("辅助") {
+        Tone::Blue
+    } else if tag.contains("优化") {
+        Tone::Teal
+    } else if tag.contains("音乐") || tag.contains("音频") || lower.contains("steam") {
+        Tone::Cyan
+    } else if tag.contains("地图") || tag.contains("场景") || tag.contains("多版本") {
+        Tone::Orange
+    } else if lower.contains("custom knight") {
+        Tone::Violet
+    } else {
+        const FALLBACK: &[Tone] = &[
+            Tone::Blue,
+            Tone::Violet,
+            Tone::Cyan,
+            Tone::Orange,
+            Tone::Pink,
+            Tone::Teal,
+            Tone::Amber,
+        ];
+        let hash = tag
+            .bytes()
+            .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+        FALLBACK[hash % FALLBACK.len()]
+    }
+}
+
+/// 分类标签：按关键词使用柔色，区别于版本号（中性灰）与大小（钢蓝）。
+pub fn category_tag(text: impl Into<gpui::SharedString>) -> Div {
+    let text: gpui::SharedString = text.into();
+    let tone = tag_tone(&text);
+    tone_tag(text, tone, None, false)
+}
+
+/// 分类标签旧入口：保留中性灰版本给插件标签等非分类场景。
 pub fn tag(text: impl Into<gpui::SharedString>) -> Div {
-    let text = text.into();
-    let (fg, bg) = tag_color(text.as_ref());
-    badge(text, fg, bg)
+    let text: gpui::SharedString = text.into();
+    div()
+        .flex()
+        .items_center()
+        .h(px(TAG_H))
+        .px(px(7.))
+        .rounded(px(TAG_R))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .bg(rgb(PANEL_HOVER))
+        .text_size(px(11.))
+        .font_weight(FontWeight::NORMAL)
+        .text_color(rgb(TEXT_MUTED))
+        .whitespace_nowrap()
+        .flex_shrink_0()
+        .child(text)
+}
+
+fn status_shell(fg: gpui::Rgba, bg: gpui::Rgba, bd: gpui::Rgba) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .h(px(STATUS_H))
+        .px(px(9.))
+        .rounded_full()
+        .border_1()
+        .border_color(bd)
+        .bg(bg)
+        .text_size(px(11.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(fg)
+        .whitespace_nowrap()
+        .flex_shrink_0()
+}
+
+fn status_dot(tone: Tone) -> Div {
+    div()
+        .size(px(6.))
+        .rounded_full()
+        .flex_shrink_0()
+        .bg(tone.dot_rgba())
+}
+
+/// 实心圆点状态胶囊：已启用（绿）/ 可更新（琥珀）。
+pub fn status_dot_pill(text: impl Into<gpui::SharedString>, tone: Tone) -> Div {
+    let (fg, bg, bd) = tone.colors();
+    status_shell(fg, bg, bd)
+        .child(status_dot(tone))
+        .child(text.into())
+}
+
+/// 本地列表的弱化「已启用」胶囊：低饱和绿、5px 圆点、字重 500。
+pub fn status_soft_on(text: impl Into<gpui::SharedString>) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .h(px(STATUS_H))
+        .px(px(9.))
+        .rounded_full()
+        .border_1()
+        .border_color(raw_rgb(ST_SOFT_GREEN_BD))
+        .bg(raw_rgb(ST_SOFT_GREEN_BG))
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(raw_rgb(ST_SOFT_GREEN))
+        .whitespace_nowrap()
+        .flex_shrink_0()
+        .child(
+            div()
+                .size(px(5.))
+                .rounded_full()
+                .flex_shrink_0()
+                .bg(raw_rgb(ST_SOFT_GREEN)),
+        )
+        .child(text.into())
+}
+
+/// 本地列表的「笔记」胶囊：与详情页笔记按钮同色（主题强调色，不再紫色）。
+pub fn status_note_pill(text: impl Into<gpui::SharedString>) -> Div {
+    let (fg, bg, border) = Tone::Note.colors();
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .h(px(STATUS_H))
+        .px(px(9.))
+        .rounded_full()
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .whitespace_nowrap()
+        .flex_shrink_0()
+        .child(
+            div()
+                .size(px(5.))
+                .rounded_full()
+                .flex_shrink_0()
+                .bg(fg),
+        )
+        .child(text.into())
+}
+
+/// 空心圆点状态胶囊：已停用 / 未安装（灰）。
+pub fn status_off(text: impl Into<gpui::SharedString>) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .h(px(STATUS_H))
+        .px(px(9.))
+        .rounded_full()
+        .border_1()
+        .border_color(rgb(BORDER_STRONG))
+        .bg(rgb(RAISED))
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(TEXT_FAINT))
+        .whitespace_nowrap()
+        .flex_shrink_0()
+        .child(
+            div()
+                .size(px(6.))
+                .rounded_full()
+                .border_1()
+                .border_color(rgb(TEXT_FAINT))
+                .flex_shrink_0(),
+        )
+        .child(text.into())
+}
+
+/// 对勾状态胶囊：已安装（绿）。
+pub fn status_check_pill(text: impl Into<gpui::SharedString>) -> Div {
+    let (fg, bg, bd) = Tone::Green.colors();
+    status_shell(fg, bg, bd)
+        .gap(px(5.))
+        .child(icon_fixed("check", 11., ST_GREEN))
+        .child(text.into())
+}
+
+/// 下载中状态胶囊：序号等宽小胶囊（名称前）+ Mod 名称（超长省略）+ 蓝点 + 文字 + 迷你进度条 + 等宽百分比。
+pub fn status_download_pill(
+    name: impl Into<gpui::SharedString>,
+    index: usize,
+    total: usize,
+    pct: u32,
+) -> Div {
+    let name: gpui::SharedString = name.into();
+    let pct = pct.min(100);
+    let total = total.max(1);
+    let index = index.clamp(1, total);
+    let (fg, bg, bd) = Tone::Blue.colors();
+    status_shell(fg, bg, bd)
+        .child(
+            div()
+                .font_family(MONO_FONT)
+                .text_size(px(10.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .line_height(px(10.))
+                .px(px(4.))
+                .py(px(3.))
+                .rounded(px(4.))
+                .bg(gpui::rgba(0x6FA0FF2E))
+                .text_color(fg)
+                .flex_shrink_0()
+                .child(format!("{index}/{total}")),
+        )
+        .child(
+            div()
+                .max_w(px(112.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(fg)
+                .child(name),
+        )
+        .child(status_dot(Tone::Blue))
+        .child("下载中")
+        .child(
+            div()
+                .w(px(54.))
+                .h(px(4.))
+                .rounded_full()
+                .overflow_hidden()
+                .bg(gpui::rgba(0x6FA0FF38))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .h(px(4.))
+                        .w(gpui::relative(pct.max(2) as f32 / 100.))
+                        .rounded_full()
+                        .bg(linear_gradient(
+                            90.,
+                            linear_color_stop(raw_rgb(0x6FA0FF), 0.),
+                            linear_color_stop(raw_rgb(0x9BC0FF), 1.),
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .font_family(MONO_FONT)
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .child(format!("{pct}%")),
+        )
+}
+
+/// 轻量勾选项（如「总是打开一键翻译」）：14×14 小方框 + 11.5px 文字。
+pub fn option_checkbox(checked: bool, label: &str) -> Div {
+    let checkbox = div()
+        .size(px(14.))
+        .rounded(px(4.))
+        .border_1()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(checked, |d| {
+            d.bg(raw_rgb(ST_GREEN))
+                .border_color(raw_rgb(ST_GREEN))
+                .child(icon_fixed("check", 10., 0x08120D))
+        })
+        .when(!checked, |d| {
+            d.bg(rgb(FIELD)).border_color(rgb(BORDER_STRONG))
+        });
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .h(px(24.))
+        .cursor_pointer()
+        .text_size(px(11.5))
+        .text_color(if checked { rgb(TEXT) } else { rgb(TEXT_MUTED) })
+        .child(checkbox)
+        .child(label.to_string())
+}
+
+/// 统计型筛选胶囊：高 30、圆角 8、可选语义圆点与右侧等宽计数小胶囊。
+pub fn filter_chip(label: &str, count: usize, active: bool, dot: Option<Tone>) -> Div {
+    let base = div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .h(px(CHIP_H))
+        .pl(px(10.))
+        .pr(px(9.))
+        .rounded(px(8.))
+        .border_1()
+        .text_size(px(12.))
+        .whitespace_nowrap()
+        .flex_shrink_0()
+        .cursor_pointer();
+    let base = if active {
+        base.bg(rgb(ACCENT_SOFT))
+            .border_color(rgb(ACCENT))
+            .text_color(rgb(TEXT))
+            .font_weight(FontWeight::SEMIBOLD)
+    } else {
+        base.bg(rgb(PANEL))
+            .border_color(rgb(BORDER))
+            .text_color(rgb(TEXT_MUTED))
+            .font_weight(FontWeight::MEDIUM)
+            .hover(|s| {
+                s.bg(rgb(PANEL_HOVER))
+                    .border_color(rgb(BORDER_STRONG))
+                    .text_color(rgb(TEXT))
+            })
+    };
+    let mut d = base;
+    if let Some(tone) = dot {
+        d = d.child(status_dot(tone));
+    }
+    d = d.child(label.to_string());
+    let count_pill = div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .min_w(px(20.))
+        .h(px(17.))
+        .px(px(5.))
+        .rounded(px(5.))
+        .font_family(MONO_FONT)
+        .text_size(px(10.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .when(active, |p| {
+            p.bg(rgb(ACCENT)).text_color(rgb(0xFFFFFF))
+        })
+        .when(!active, |p| {
+            p.bg(rgb(BORDER_STRONG)).text_color(rgb(TEXT_MUTED))
+        })
+        .child(count.to_string());
+    d.child(count_pill)
+}
+
+/// 详情卡 2×2 次级操作按钮：30px 高、圆角 7、12px/600、图标 13px 的中性按钮。
+pub fn btn_grid_icon(text: impl Into<gpui::SharedString>, icon_name: &str) -> Div {
+    neutral_surface(
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(6.))
+            .h(px(30.))
+            .px(px(8.))
+            .rounded(px(7.))
+            .text_size(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .whitespace_nowrap()
+            .cursor_pointer(),
+    )
+    .child(icon(icon_name, 13., TEXT_MUTED))
+    .child(text.into())
+}
+
+/// 详情卡次级轻量操作：无底无框的「图标 + 文字」文字链，悬停才显底色，
+/// 用来替代一排排带边框的按钮，降低本地详情操作区的视觉负担。
+pub fn btn_detail_link(text: impl Into<gpui::SharedString>, icon_name: &str) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
+        .h(px(30.))
+        .px(px(8.))
+        .rounded(px(7.))
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(TEXT_MUTED))
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(PANEL_HOVER)).text_color(rgb(TEXT)))
+        .child(icon(icon_name, 13., TEXT_MUTED))
+        .child(text.into())
+}
+
+/// 详情卡次级轻量操作的禁用态：同尺寸、同布局，纯弱色文字链。
+pub fn btn_detail_link_disabled(text: impl Into<gpui::SharedString>, icon_name: &str) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
+        .h(px(30.))
+        .px(px(8.))
+        .rounded(px(7.))
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(TEXT_FAINT))
+        .whitespace_nowrap()
+        .child(icon(icon_name, 13., TEXT_FAINT))
+        .child(text.into())
+}
+
+/// 详情卡 2×2 次级操作按钮的禁用态：同尺寸，中性灰不发虚。
+pub fn btn_grid_disabled(text: impl Into<gpui::SharedString>, icon_name: &str) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
+        .h(px(30.))
+        .px(px(8.))
+        .rounded(px(7.))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .bg(rgb(RAISED))
+        .text_size(px(12.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(TEXT_FAINT))
+        .whitespace_nowrap()
+        .child(icon(icon_name, 13., TEXT_FAINT))
+        .child(text.into())
+}
+
+/// 详情卡底栏「删除这个 Mod」：28px 柔红按钮（红字 + 柔红底 + 红描边）。
+pub fn btn_danger_soft_sm(text: impl Into<gpui::SharedString>, icon_name: &str) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(5.))
+        .h(px(28.))
+        .px(px(11.))
+        .rounded(px(7.))
+        .border_1()
+        .border_color(raw_rgb(ST_RED_BD))
+        .bg(raw_rgb(ST_RED_BG))
+        .text_size(px(12.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(raw_rgb(ST_RED))
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .hover(|s| {
+            s.bg(gpui::rgb(0x5D292E))
+                .border_color(raw_rgb(ST_RED))
+                .text_color(raw_rgb(ST_RED))
+        })
+        .child(icon_fixed(icon_name, 13., ST_RED))
+        .child(text.into())
+}
+
+/// 工具栏排序小按钮：中性 28px 按钮 + 等宽排序名 + 下拉箭头。
+pub fn btn_sort_small(label: &str) -> Div {
+    neutral_surface(
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(5.))
+            .h(px(28.))
+            .px(px(11.))
+            .rounded(px(7.))
+            .text_size(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .whitespace_nowrap()
+            .cursor_pointer(),
+    )
+    .child(icon("sliders", 13., TEXT_MUTED))
+    .child("排序")
+    .child(
+        div()
+            .font_family(MONO_FONT)
+            .text_size(px(10.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(TEXT_MUTED))
+            .child(label.to_string()),
+    )
+    .child(icon("chevron-down", 11., TEXT_MUTED))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -563,71 +1294,106 @@ pub enum Btn {
     Install,
     Success,
     Subtle,
-    /// 下载暂停 / 继续 / 取消等控制按钮：ACCENT_SOFT 底 + ACCENT 描边，避免融进列表/进度背景。
+    /// 下载暂停 / 继续 / 取消等控制按钮：与中性按钮同一表面。
     Control,
     Ghost,
     Warning,
     Danger,
+    /// 柔红按钮（详情卡「删除这个 Mod」）：红字 + 柔红底 + 红描边。
+    DangerSoft,
 }
 
-/// 所有按钮共用的尺寸与圆角，对齐 SpaceKnife 的 32px 控件高度与 6px 圆角。
+/// 所有按钮共用的尺寸与圆角：高 32px、圆角 8px、12.5px/600、图标与文字间距 7px。
 fn btn_shape() -> Div {
     div()
         .flex()
         .items_center()
         .justify_center()
-        .gap(px(8.))
+        .gap(px(7.))
         .h(px(32.))
         .px(px(14.))
-        .rounded(px(R_MD))
-        .text_size(px(FS_BASE))
-        .font_weight(FontWeight::NORMAL)
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgba(0x00000000))
+        .text_size(px(12.5))
+        .font_weight(FontWeight::SEMIBOLD)
         .whitespace_nowrap()
+}
+
+fn vgrad(top: u32, bottom: u32) -> gpui::Background {
+    linear_gradient(
+        180.,
+        linear_color_stop(raw_rgb(top), 0.),
+        linear_color_stop(raw_rgb(bottom), 1.),
+    )
+}
+
+fn button_shadow(color: u32, blur: f32) -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: gpui::rgba(color).into(),
+        offset: point(px(0.), px(3.)),
+        blur_radius: px(blur),
+        spread_radius: px(0.),
+    }]
+}
+
+/// 中性表面：上亮下暗微渐变 + 细描边；悬停只亮起主题色描边。
+fn neutral_surface(base: Div) -> Div {
+    base.bg(linear_gradient(
+        180.,
+        linear_color_stop(rgb(RAISED), 0.),
+        linear_color_stop(rgb(PANEL), 1.),
+    ))
+    .border_1()
+    .border_color(rgb(BORDER_STRONG))
+    .text_color(rgb(TEXT))
+    .hover(|s| {
+        s.bg(rgb(PANEL_HOVER))
+            .border_color(rgb(ACCENT))
+            .text_color(rgb(TEXT))
+    })
 }
 
 fn btn_surface(kind: Btn) -> Div {
     let base = btn_shape().cursor_pointer();
 
-    // 安装 / 已安装 / 更新为实色亮底 + 白字白图标（两套主题共用）；
-    // Primary / Danger / Subtle / Ghost 保持深色语义底 + 同色系文字。
+    // 实色按钮颜色含义固定（蓝=安装/打开、琥珀=更新、红=删除、青=下载、绿=安装插件），
+    // 上亮下暗微渐变 + 同色柔和投影；其余按钮走中性 / 柔和 / 幽灵层级。
     match kind {
         Btn::Primary => base
             .bg(rgb(ACCENT_SOFT))
-            .border_1()
-            .border_color(rgb(ACCENT_SOFT))
+            .border_color(rgba(with_alpha(ACCENT, 0x73)))
             .text_color(rgb(ACCENT_HOVER))
             .hover(|s| {
                 s.bg(rgb(ACCENT_SOFT_HOVER))
-                    .border_color(rgb(ACCENT_SOFT_HOVER))
+                    .border_color(rgba(with_alpha(ACCENT, 0x99)))
                     .text_color(rgb(TEXT))
             }),
         Btn::Open => base
             .h(px(40.))
             .rounded(px(10.))
-            .bg(rgb(INSTALL_BG))
-            .border_1()
-            .border_color(rgb(INSTALL_BG))
-            .text_color(rgb(0xFFFFFF))
-            .font_weight(FontWeight::SEMIBOLD)
+            .bg(vgrad(BTN_BLUE_TOP, BTN_BLUE_BOTTOM))
+            .border_color(gpui::rgba(BTN_BLUE_BORDER))
+            .text_color(raw_rgb(0xFFFFFF))
+            .shadow(button_shadow(BTN_BLUE_SHADOW, 10.))
             .hover(|s| {
-                s.bg(rgb(INSTALL_BG_HOVER))
-                    .border_color(rgb(INSTALL_BG_HOVER))
-                    .text_color(rgb(0xFFFFFF))
+                s.bg(vgrad(BTN_BLUE_HOVER_TOP, BTN_BLUE_HOVER_BOTTOM))
+                    .shadow(button_shadow(BTN_BLUE_SHADOW_HOVER, 14.))
+                    .text_color(raw_rgb(0xFFFFFF))
             }),
         Btn::Install => base
-            .bg(rgb(INSTALL_BG))
-            .border_1()
-            .border_color(rgb(INSTALL_BG))
-            .text_color(rgb(0xFFFFFF))
+            .bg(vgrad(BTN_BLUE_TOP, BTN_BLUE_BOTTOM))
+            .border_color(gpui::rgba(BTN_BLUE_BORDER))
+            .text_color(raw_rgb(0xFFFFFF))
+            .shadow(button_shadow(BTN_BLUE_SHADOW, 10.))
             .hover(|s| {
-                s.bg(rgb(INSTALL_BG_HOVER))
-                    .border_color(rgb(INSTALL_BG_HOVER))
-                    .text_color(rgb(0xFFFFFF))
+                s.bg(vgrad(BTN_BLUE_HOVER_TOP, BTN_BLUE_HOVER_BOTTOM))
+                    .shadow(button_shadow(BTN_BLUE_SHADOW_HOVER, 14.))
+                    .text_color(raw_rgb(0xFFFFFF))
             }),
         // 已安装 = 禁用按钮配色（RAISED 底 + BORDER 描边 + TEXT_FAINT 字与图标），悬停不变。
         Btn::Success => base
             .bg(rgb(RAISED))
-            .border_1()
             .border_color(rgb(BORDER))
             .text_color(rgb(TEXT_FAINT))
             .cursor(gpui::CursorStyle::Arrow)
@@ -637,51 +1403,42 @@ fn btn_surface(kind: Btn) -> Div {
                     .text_color(rgb(TEXT_FAINT))
             }),
         Btn::Warning => base
-            .bg(rgb(WARNING_BTN_BG))
-            .border_1()
-            .border_color(rgb(WARNING_BTN_BG))
-            .text_color(rgb(0xFFFFFF))
+            .bg(vgrad(BTN_AMBER_TOP, BTN_AMBER_BOTTOM))
+            .border_color(gpui::rgba(BTN_AMBER_BORDER))
+            .text_color(raw_rgb(BTN_AMBER_FG))
+            .shadow(button_shadow(BTN_AMBER_SHADOW, 10.))
             .hover(|s| {
-                s.bg(rgb(WARNING_BTN_BG_HOVER))
-                    .border_color(rgb(WARNING_BTN_BG_HOVER))
-                    .text_color(rgb(0xFFFFFF))
+                s.bg(vgrad(BTN_AMBER_HOVER_TOP, BTN_AMBER_HOVER_BOTTOM))
+                    .shadow(button_shadow(BTN_AMBER_SHADOW_HOVER, 14.))
+                    .text_color(raw_rgb(BTN_AMBER_FG))
             }),
         Btn::Danger => base
-            .bg(rgb(DANGER_SOFT))
-            .border_1()
-            .border_color(rgb(DANGER_SOFT))
-            .text_color(rgb(DANGER))
+            .bg(vgrad(BTN_RED_TOP, BTN_RED_BOTTOM))
+            .border_color(gpui::rgba(BTN_RED_BORDER))
+            .text_color(raw_rgb(0xFFFFFF))
+            .shadow(button_shadow(BTN_RED_SHADOW, 10.))
             .hover(|s| {
-                s.bg(rgb(DANGER_SOFT_HOVER))
-                    .border_color(rgb(DANGER_SOFT_HOVER))
-                    .text_color(rgb(TEXT))
+                s.bg(vgrad(BTN_RED_HOVER_TOP, BTN_RED_HOVER_BOTTOM))
+                    .shadow(button_shadow(0xCE3A4659, 14.))
+                    .text_color(raw_rgb(0xFFFFFF))
             }),
-        Btn::Subtle => base
-            .bg(rgb(RAISED))
-            .border_1()
-            .border_color(rgb(RAISED))
-            .text_color(rgb(TEXT))
-            .hover(|s| s.bg(rgb(PANEL_HOVER)).border_color(rgb(PANEL_HOVER))),
-        // 下载控制（暂停/继续/取消）：ACCENT_SOFT 底 + ACCENT 描边，保证在列表与进度条上清晰可见。
-        Btn::Control => base
-            .bg(rgb(ACCENT_SOFT))
-            .border_1()
-            .border_color(rgb(ACCENT))
-            .text_color(rgb(ACCENT_HOVER))
+        Btn::DangerSoft => base
+            .bg(raw_rgb(ST_RED_BG))
+            .border_color(raw_rgb(ST_RED_BD))
+            .text_color(raw_rgb(ST_RED))
             .hover(|s| {
-                s.bg(rgb(ACCENT_SOFT_HOVER))
-                    .border_color(rgb(ACCENT_HOVER))
-                    .text_color(rgb(TEXT))
+                s.bg(gpui::rgb(0x5D292E))
+                    .border_color(raw_rgb(ST_RED))
+                    .text_color(raw_rgb(ST_RED))
             }),
-        // 次要 / 取消：深色面板底 + 明显描边，不再透明融进背景。
+        Btn::Subtle | Btn::Control => neutral_surface(base),
         Btn::Ghost => base
-            .bg(rgb(PANEL))
-            .border_1()
-            .border_color(rgb(BORDER_STRONG))
+            .bg(rgba(0x00000000))
+            .border_color(rgba(0x00000000))
             .text_color(rgb(TEXT_MUTED))
             .hover(|s| {
-                s.bg(rgb(PANEL_HOVER))
-                    .border_color(rgb(ACCENT))
+                s.bg(rgb(RAISED))
+                    .border_color(rgba(0x00000000))
                     .text_color(rgb(TEXT))
             }),
     }
@@ -698,15 +1455,16 @@ fn btn_icon_color(kind: Btn) -> u32 {
         Btn::Open => 0xFFFFFF,
         Btn::Install => 0xFFFFFF,
         Btn::Success => TEXT_FAINT,
-        Btn::Warning => 0xFFFFFF,
-        Btn::Danger => DANGER,
-        Btn::Subtle => TEXT,
-        Btn::Control => ACCENT_HOVER,
-        Btn::Ghost => TEXT_MUTED,
+        Btn::Warning => BTN_AMBER_FG,
+        Btn::Danger => 0xFFFFFF,
+        Btn::DangerSoft => ST_RED,
+        Btn::Subtle => TEXT_MUTED,
+        Btn::Control => TEXT_MUTED,
+        Btn::Ghost => TEXT_FAINT,
     }
 }
 
-/// 带图标的按钮（图标在左）。
+/// 带图标的按钮（图标在左，统一 15px）。
 pub fn btn_icon(
     text: impl Into<gpui::SharedString>,
     icon_name: &str,
@@ -714,7 +1472,7 @@ pub fn btn_icon(
 ) -> Div {
     let color = btn_icon_color(kind);
     btn_surface(kind)
-        .child(icon(icon_name, 16., color))
+        .child(icon(icon_name, 15., color))
         .child(text.into())
 }
 
@@ -735,7 +1493,24 @@ pub fn btn_header_link(
         .child(text.into())
 }
 
-/// 在线 / 本地列表行内紧凑按钮：固定 76×28、圆角 6、12px 字、图标 13px、间距 5。
+/// 小号按钮共用外形：高 28px、圆角 7px、12px/600、内边距 11px。
+fn btn_small_shape() -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(5.))
+        .h(px(28.))
+        .px(px(11.))
+        .rounded(px(7.))
+        .border_1()
+        .border_color(rgba(0x00000000))
+        .text_size(px(12.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .whitespace_nowrap()
+}
+
+/// 在线 / 本地列表行内紧凑按钮：固定 78×28、圆角 7、12px 字、图标 13px、间距 5。
 pub fn btn_row_icon(
     text: impl Into<gpui::SharedString>,
     icon_name: &'static str,
@@ -743,16 +1518,49 @@ pub fn btn_row_icon(
 ) -> Div {
     let color = btn_icon_color(kind);
     btn_surface(kind)
-        .w(px(76.))
+        .w(px(78.))
         .h(px(28.))
         .px(px(0.))
+        .rounded(px(7.))
         .gap(px(5.))
         .text_size(px(12.))
         .child(icon(icon_name, 13., color))
         .child(text.into())
 }
 
-/// 列表行内禁用/进行中按钮（安装中 / 已应用）：安装中为亮蓝底 + 白字白图标；
+/// 28px 小号语义按钮（批量操作 / 弹窗内小按钮）：图标 13px、圆角 7。
+pub fn btn_sm_icon(
+    text: impl Into<gpui::SharedString>,
+    icon_name: &'static str,
+    kind: Btn,
+) -> Div {
+    let color = btn_icon_color(kind);
+    btn_surface(kind)
+        .h(px(28.))
+        .px(px(11.))
+        .rounded(px(7.))
+        .gap(px(5.))
+        .text_size(px(12.))
+        .child(icon(icon_name, 13., color))
+        .child(text.into())
+}
+
+/// 行内 26×26 中性图标按钮（下载暂停 / 取消）。
+pub fn btn_row_icon_only(name: &'static str) -> Div {
+    neutral_surface(
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(26.))
+            .h(px(26.))
+            .rounded(px(7.))
+            .cursor_pointer(),
+    )
+    .child(icon(name, 13., TEXT_MUTED))
+}
+
+/// 列表行内禁用/进行中按钮（安装中 / 已应用）：安装中为压暗蓝渐变 + 白字白图标；
 /// 已应用等普通禁用为 RAISED 底 + BORDER 描边 + TEXT_FAINT，图标 13px。
 pub fn btn_row_disabled(
     text: impl Into<gpui::SharedString>,
@@ -760,21 +1568,20 @@ pub fn btn_row_disabled(
     install_style: bool,
 ) -> Div {
     let base = btn_shape()
-        .w(px(76.))
+        .w(px(78.))
         .h(px(28.))
         .px(px(0.))
+        .rounded(px(7.))
         .gap(px(5.))
         .text_size(px(12.));
     if install_style {
-        base.bg(rgb(INSTALL_BG))
-            .border_1()
-            .border_color(rgb(INSTALL_BG))
-            .text_color(rgb(0xFFFFFF))
-            .child(icon(icon_name, 13., 0xFFFFFF))
+        base.bg(vgrad(BTN_LOADING_TOP, BTN_LOADING_BOTTOM))
+            .border_color(gpui::rgba(BTN_LOADING_BORDER))
+            .text_color(gpui::rgba(0xFFFFFFDB))
+            .child(spinner(14., 0xFFFFFF))
             .child(text.into())
     } else {
         base.bg(rgb(RAISED))
-            .border_1()
             .border_color(rgb(BORDER))
             .text_color(rgb(TEXT_FAINT))
             .child(icon(icon_name, 13., TEXT_FAINT))
@@ -782,54 +1589,191 @@ pub fn btn_row_disabled(
     }
 }
 
-/// 列表行内收藏星标：40×28 图标按钮，Subtle 同款底色，已收藏换 star-fill + ACCENT。
+/// 列表行内收藏按钮：26×26 带中性底与细描边的小胶囊。
+/// 未收藏：中性底 + 灰描边空心星；已收藏：琥珀渐变实底 + 深色实心星，两态一眼可辨。
 pub fn btn_row_star(filled: bool) -> Div {
-    let fg = if filled { ACCENT } else { TEXT };
-    btn_shape()
-        .w(px(40.))
-        .h(px(28.))
-        .px(px(0.))
-        .gap(px(0.))
-        .cursor_pointer()
-        .bg(rgb(RAISED))
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(26.))
+        .h(px(26.))
+        .rounded(px(7.))
         .border_1()
-        .border_color(rgb(RAISED))
-        .hover(|s| s.bg(rgb(PANEL_HOVER)).border_color(rgb(PANEL_HOVER)))
-        .child(icon(if filled { "star-fill" } else { "star" }, 14., fg))
-}
-
-/// 在线页工具栏按钮底：Subtle 样式 + 1px 浅色描边（悬停描边提亮）。
-fn toolbar_btn() -> Div {
-    btn_shape()
+        .flex_shrink_0()
         .cursor_pointer()
-        .bg(rgb(RAISED))
-        .border_1()
-        .border_color(rgba(0xFFFFFF24))
-        .text_color(rgb(TEXT))
-        .hover(|s| {
-            s.bg(rgb(PANEL_HOVER))
-                .border_color(rgba(0xFFFFFF42))
+        .when(filled, |d| {
+            d.bg(vgrad(FAV_ON_TOP, FAV_ON_BOTTOM))
+                .border_color(raw_rgb(FAV_ON_BORDER))
+                .child(icon_fixed("star-fill", 14., FAV_ON_FG))
+        })
+        .when(!filled, |d| {
+            d.bg(rgb(RAISED))
+                .border_color(rgb(BORDER_STRONG))
+                .hover(|s| {
+                    s.bg(raw_rgb(ST_AMBER_BG))
+                        .border_color(raw_rgb(ST_AMBER_BD))
+                })
+                .child(icon("star", 14., FAV_STAR_IDLE))
         })
 }
 
-/// 在线页工具栏按钮（排序 / 筛选 / 一键翻译 / 刷新数据）。
+/// 右侧悬浮操作栏按钮的语义类型。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RailKind {
+    Normal,
+    Amber,
+    Blue,
+    Danger,
+    /// 启用 / 停用开关：true = 已启用（绿），false = 已停用（灰）。
+    Toggle(bool),
+}
+
+/// 详情页底部操作栏的单个按钮：默认就是完整状态（图标 + 文字常显），不再折叠成仅图标。
+pub fn rail_button(
+    label: impl Into<gpui::SharedString>,
+    icon_name: &'static str,
+    kind: RailKind,
+    is_logo: bool,
+    _expanded: bool,
+    _expand_right: bool,
+) -> Div {
+    let label: gpui::SharedString = label.into();
+    let icon_size = if is_logo { 17. } else { 15. };
+
+    // 完整圆角矩形：高 32、圆角 10、四边完整描边，图标与文字横排。
+    let mut btn = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(7.))
+        .h(px(RAIL_BTN_H))
+        .px(px(9.))
+        .flex_shrink_0()
+        .rounded(px(10.))
+        .border_1()
+        .cursor_pointer()
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .line_height(px(12.))
+        .whitespace_nowrap();
+
+    let btn_icon = match kind {
+        RailKind::Normal => {
+            btn = btn
+                .bg(rgb(RAISED))
+                .border_color(rgb(BORDER_STRONG))
+                .text_color(rgb(TEXT))
+                .hover(|s| s.bg(rgb(PANEL_HOVER)).border_color(rgb(ACCENT)));
+            icon(icon_name, icon_size, RAIL_ICON)
+        }
+        RailKind::Amber => {
+            btn = btn
+                .bg(raw_rgb(ST_AMBER_BG))
+                .border_color(raw_rgb(ST_AMBER_BD))
+                .text_color(raw_rgb(ST_AMBER))
+                .hover(|s| s.border_color(raw_rgb(0xFFD396)));
+            icon_fixed(icon_name, icon_size, ST_AMBER)
+        }
+        RailKind::Blue => {
+            btn = btn
+                .bg(raw_rgb(ST_BLUE_BG))
+                .border_color(raw_rgb(ST_BLUE_BD))
+                .text_color(raw_rgb(ST_BLUE))
+                .hover(|s| s.border_color(raw_rgb(ST_BLUE)));
+            icon_fixed(icon_name, icon_size, ST_BLUE)
+        }
+        RailKind::Danger => {
+            btn = btn
+                .bg(raw_rgb(ST_RED_BG))
+                .border_color(raw_rgb(ST_RED_BD))
+                .text_color(raw_rgb(ST_RED))
+                .hover(|s| s.border_color(raw_rgb(ST_RED)));
+            icon_fixed(icon_name, icon_size, ST_RED)
+        }
+        RailKind::Toggle(on) => {
+            btn = btn.bg(rgb(RAISED)).border_color(rgb(BORDER_STRONG));
+            if on {
+                btn = btn.text_color(raw_rgb(ST_GREEN));
+                icon_fixed(icon_name, icon_size, ST_GREEN)
+            } else {
+                btn = btn.text_color(rgb(TEXT_FAINT));
+                icon_fixed(icon_name, icon_size, TEXT_FAINT)
+            }
+        }
+    };
+    btn = btn.child(btn_icon).child(label);
+    if let RailKind::Toggle(on) = kind {
+        let knob = div()
+            .size(px(11.))
+            .rounded_full()
+            .flex_shrink_0()
+            .bg(raw_rgb(if on { 0xFFFFFF } else { TEXT_FAINT }));
+        let track = div()
+            .w(px(26.))
+            .h(px(15.))
+            .flex_shrink_0()
+            .flex()
+            .when(on, |t| t.justify_end())
+            .when(!on, |t| t.justify_start())
+            .items_center()
+            .px(px(2.))
+            .rounded_full()
+            .bg(raw_rgb(if on { ST_GREEN } else { RAISED }))
+            .when(!on, |t| t.border_1().border_color(rgb(BORDER_STRONG)))
+            .child(knob);
+        btn = btn.child(track);
+    }
+    btn
+}
+
+/// 在线页工具栏按钮底：中性小号按钮（上亮下暗微渐变 + 细描边）。
+fn toolbar_btn() -> Div {
+    neutral_surface(btn_small_shape().cursor_pointer())
+}
+
+/// 在线页工具栏按钮（排序 / 筛选 / 一键翻译 / 刷新数据）：28px 中性小按钮，图标 13px。
 pub fn btn_toolbar_icon(
     text: impl Into<gpui::SharedString>,
     icon_name: &'static str,
 ) -> Div {
     toolbar_btn()
-        .child(icon(icon_name, 16., TEXT))
+        .child(icon(icon_name, 13., TEXT_MUTED))
         .child(text.into())
 }
 
-/// 工具栏「收藏夹」按钮：Subtle 样式 + 浅描边，文字后带当前游戏已收藏的 Mod 数量；
-/// 只看收藏开启时文字与 star-fill 转 ACCENT。
+/// 工具栏按钮内的计数胶囊：与筛选胶囊的计数样式一致（等宽、最小宽 20、圆角 5、RAISED 底 + FAINT 字）。
+pub fn toolbar_count_pill(count: usize) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .min_w(px(20.))
+        .h(px(17.))
+        .px(px(5.))
+        .rounded(px(5.))
+        .bg(rgb(BORDER_STRONG))
+        .text_color(rgb(TEXT_MUTED))
+        .font_family(MONO_FONT)
+        .text_size(px(10.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(count.to_string())
+}
+
+/// 工具栏「收藏夹」按钮：小号中性按钮，未开启时星标也是柔和金色空心星，
+/// 开启收藏夹后整颗按钮转为琥珀柔底 + 实心星 + 琥珀文字。
 pub fn btn_favorite(active: bool, count: usize) -> Div {
-    let fg = if active { ACCENT } else { TEXT };
-    toolbar_btn()
-        .text_color(rgb(fg))
-        .child(icon(if active { "star-fill" } else { "star" }, 16., fg))
-        .child(format!("收藏夹 {count}"))
+    let base = toolbar_btn();
+    let d = if active {
+        base.bg(raw_rgb(ST_AMBER_BG))
+            .border_color(raw_rgb(ST_AMBER_BD))
+            .text_color(raw_rgb(ST_AMBER))
+            .child(icon_fixed("star-fill", 13., ST_AMBER))
+    } else {
+        base.child(icon_fixed("star", 13., 0xC9A45E))
+    };
+    d.child("收藏夹").child(toolbar_count_pill(count))
 }
 
 /// 侧边栏通栏启动按钮：鲜艳渐变 42px 高、白字常规字重，带柔和投影。
@@ -941,22 +1885,19 @@ pub fn dialog_close_btn() -> Div {
         .child(icon("close", 11., 0xFFFFFF))
 }
 
-/// 只有图标的方形按钮，用于工具栏：统一深色底，悬停换成面板悬停色。
+/// 只有图标的方形按钮，用于工具栏：30×30、圆角 8、中性表面。
 pub fn icon_button(name: &'static str, _color: u32) -> Div {
-    btn_shape()
-        .w(px(32.))
-        .px(px(0.))
-        .cursor_pointer()
-        .bg(rgb(RAISED))
-        .border_1()
-        .border_color(rgb(RAISED))
-        .text_color(rgb(TEXT_MUTED))
-        .hover(|s| {
-            s.bg(rgb(PANEL_HOVER))
-                .border_color(rgb(PANEL_HOVER))
-                .text_color(rgb(TEXT))
-        })
-        .child(icon(name, 16., TEXT_MUTED))
+    neutral_surface(
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(30.))
+            .h(px(30.))
+            .rounded(px(8.))
+            .cursor_pointer(),
+    )
+    .child(icon(name, 15., TEXT_MUTED))
 }
 
 /// API 进度条内的 26px 圆形控制按钮（暂停/继续、取消）：白色半透明底 + 白色描边与图标，
@@ -1053,11 +1994,10 @@ pub fn path_box(text: impl Into<gpui::SharedString>) -> Div {
         .child(text.into())
 }
 
-/// 不可点击的按钮（版本不符 / 有任务在执行）：深色实底 + 暗字，保持可见但不抢眼。
+/// 不可点击的按钮（版本不符 / 有任务在执行）：中性底 + 暗字，保持可见但不抢眼。
 pub fn btn_disabled(text: impl Into<gpui::SharedString>) -> Div {
     btn_shape()
         .bg(rgb(RAISED))
-        .border_1()
         .border_color(rgb(BORDER))
         .text_color(rgb(TEXT_FAINT))
         .child(text.into())
@@ -1067,10 +2007,9 @@ pub fn btn_disabled(text: impl Into<gpui::SharedString>) -> Div {
 pub fn btn_disabled_icon(text: impl Into<gpui::SharedString>, icon_name: &'static str) -> Div {
     btn_shape()
         .bg(rgb(RAISED))
-        .border_1()
         .border_color(rgb(BORDER))
         .text_color(rgb(TEXT_FAINT))
-        .child(icon(icon_name, 16., TEXT_FAINT))
+        .child(icon(icon_name, 15., TEXT_FAINT))
         .child(text.into())
 }
 
@@ -1120,14 +2059,14 @@ pub fn progress_label(status: impl Into<gpui::SharedString>, pct: u32) -> Div {
         )
 }
 
-/// 两游戏行内下载进度统一组件：状态行（含百分比）+ 进度条。
-/// 直接收任务，阶段文字用 `stage_text()`（不带百分比），百分比只在这里显示一次。
+/// 两游戏行内下载进度统一组件：状态行（阶段与当前 Mod 名 + 百分比）+ 进度条。
+/// 直接收任务，百分比只在这里显示一次；当前包名随本体/前置依赖切换。
 pub fn task_progress(task: &DownloadTask) -> Div {
     let pct = task.percent();
     col()
         .w_full()
         .gap(px(4.))
-        .child(progress_label(task.stage_text(), pct))
+        .child(progress_label(task.progress_text(), pct))
         .child(progress_bar(pct))
 }
 
@@ -1226,13 +2165,15 @@ mod tests {
         let code = src.split("#[cfg(test)]").next().unwrap_or(src);
 
         let shape_start = code.find("fn btn_shape(").expect("应有按钮统一外形");
-        let shape_end = code.find("fn btn_surface(").expect("应有按钮样式入口");
+        let shape_end = code.find("fn vgrad(").expect("应有按钮渐变底色");
         let shape = &code[shape_start..shape_end];
         assert!(shape.contains(".h(px(32.))"));
-        assert!(shape.contains(".rounded(px(R_MD))"));
-        assert!(shape.contains(".font_weight(FontWeight::NORMAL)"));
+        assert!(shape.contains(".rounded(px(8.))"));
+        assert!(shape.contains(".font_weight(FontWeight::SEMIBOLD)"));
+        assert!(shape.contains(".gap(px(7.))"));
+        assert!(shape.contains(".text_size(px(12.5))"));
 
-        let start = shape_end;
+        let start = code.find("fn btn_surface(").expect("应有按钮样式入口");
         let end = code.find("pub fn btn(").expect("应有按钮组件");
         let block = &code[start..end];
         let names = [
@@ -1242,6 +2183,7 @@ mod tests {
             "Btn::Success",
             "Btn::Warning",
             "Btn::Danger",
+            "Btn::DangerSoft",
             "Btn::Subtle",
             "Btn::Control",
             "Btn::Ghost",
@@ -1250,59 +2192,45 @@ mod tests {
             .iter()
             .map(|name| block.find(name).unwrap_or_else(|| panic!("缺少 {name}")))
             .collect();
-        // 按钮不使用渐变；安装 / 已安装 / 更新为实色亮底白字，其余保持深色语义底。
+        // 实色主按钮统一用上亮下暗微渐变 + 同色描边 + 同色投影。
+        for (index, name) in [
+            (1usize, "Btn::Open"),
+            (2, "Btn::Install"),
+            (4, "Btn::Warning"),
+            (5, "Btn::Danger"),
+        ] {
+            let end_ix = positions.get(index + 1).copied().unwrap_or(block.len());
+            let variant = &block[positions[index]..end_ix];
+            assert!(
+                variant.contains(".bg(vgrad(")
+                    && variant.contains(".border_color(")
+                    && variant.contains(".shadow(button_shadow("),
+                "{name} 应为渐变实色按钮 + 同色描边与投影"
+            );
+        }
+        let blue = &block[positions[1]..positions[3]];
         assert!(
-            !block.contains("linear_gradient(")
-                && !block.contains("linear_color_stop(")
-                && !block.contains("ON_ACCENT")
-                && !block.contains("INSTALLED_BG")
-                && !block.contains("INSTALLED_FG"),
-            "按钮不得使用渐变或旧绿底令牌"
+            blue.contains("BTN_BLUE_TOP")
+                && blue.contains("BTN_BLUE_BOTTOM")
+                && blue.contains("BTN_BLUE_BORDER")
+                && blue.contains("BTN_BLUE_SHADOW")
+                && blue.contains("BTN_BLUE_SHADOW_HOVER"),
+            "安装 / 打开按钮应为固定蓝色渐变"
         );
-        for index in 0..names.len() {
-            let name = names[index];
-            let end_ix = positions.get(index + 1).copied().unwrap_or(block.len());
-            let variant = &block[positions[index]..end_ix];
-            assert!(variant.contains(".bg(rgb("), "{name} 应有实色底");
-            assert!(variant.contains(".border_1()"), "{name} 应有统一描边");
-        }
-        let dark_semantic = [
-            (0usize, "ACCENT_SOFT", "ACCENT_HOVER", "ACCENT_SOFT_HOVER"),
-            (5usize, "DANGER_SOFT", "DANGER", "DANGER_SOFT_HOVER"),
-        ];
-        for (index, bg, fg, hover_bg) in dark_semantic {
-            let name = names[index];
-            let end_ix = positions.get(index + 1).copied().unwrap_or(block.len());
-            let variant = &block[positions[index]..end_ix];
-            assert!(
-                variant.contains(&format!(".bg(rgb({bg}))"))
-                    && variant.contains(&format!(".text_color(rgb({fg}))")),
-                "{name} 应为深色语义底 + 同色文字"
-            );
-            assert!(
-                variant.contains(&format!(".bg(rgb({hover_bg}))")),
-                "{name} 悬停应混合同色系深底"
-            );
-        }
-        let solid = [
-            (1usize, "INSTALL_BG", "INSTALL_BG_HOVER"),
-            (2usize, "INSTALL_BG", "INSTALL_BG_HOVER"),
-            (4usize, "WARNING_BTN_BG", "WARNING_BTN_BG_HOVER"),
-        ];
-        for (index, bg, hover_bg) in solid {
-            let name = names[index];
-            let end_ix = positions.get(index + 1).copied().unwrap_or(block.len());
-            let variant = &block[positions[index]..end_ix];
-            assert!(
-                variant.contains(&format!(".bg(rgb({bg}))"))
-                    && variant.contains(".text_color(rgb(0xFFFFFF))"),
-                "{name} 应为实色亮底 + 白字"
-            );
-            assert!(
-                variant.contains(&format!(".bg(rgb({hover_bg}))")),
-                "{name} 悬停应提亮实色底"
-            );
-        }
+        let warning = &block[positions[4]..positions[5]];
+        assert!(
+            warning.contains("BTN_AMBER_TOP")
+                && warning.contains("BTN_AMBER_BOTTOM")
+                && warning.contains("text_color(raw_rgb(BTN_AMBER_FG))"),
+            "更新按钮应为琥珀渐变 + 深色字"
+        );
+        let danger = &block[positions[5]..positions[6]];
+        assert!(
+            danger.contains("BTN_RED_TOP")
+                && danger.contains("BTN_RED_BOTTOM")
+                && danger.contains("text_color(raw_rgb(0xFFFFFF))"),
+            "删除按钮应为红色渐变 + 白字"
+        );
         let success = &block[positions[3]..positions[4]];
         assert!(
             success.contains(".bg(rgb(RAISED))")
@@ -1310,24 +2238,41 @@ mod tests {
                 && success.contains(".text_color(rgb(TEXT_FAINT))"),
             "已安装应沿用禁用按钮配色（RAISED 底 + BORDER 边 + TEXT_FAINT 字）"
         );
-        let subtle = &block[positions[6]..positions[7]];
+        let primary = &block[positions[0]..positions[1]];
         assert!(
-            subtle.contains(".bg(rgb(RAISED))") && subtle.contains(".text_color(rgb(TEXT))"),
-            "次级按钮应为深色实底 + 亮色文字"
+            primary.contains(".bg(rgb(ACCENT_SOFT))")
+                && primary.contains(".text_color(rgb(ACCENT_HOVER))"),
+            "Primary 应为柔强调表面"
         );
-        let control = &block[positions[7]..positions[8]];
+        let danger_soft = &block[positions[6]..positions[7]];
         assert!(
-            control.contains(".bg(rgb(ACCENT_SOFT))")
-                && control.contains(".border_color(rgb(ACCENT))")
-                && control.contains(".text_color(rgb(ACCENT_HOVER))"),
-            "暂停 / 取消控制按钮应为 ACCENT_SOFT 底 + ACCENT 描边 + ACCENT_HOVER 字，不能和背景同色"
+            danger_soft.contains("ST_RED_BG")
+                && danger_soft.contains("ST_RED_BD")
+                && danger_soft.contains("text_color(raw_rgb(ST_RED))"),
+            "DangerSoft 应为红字 + 柔红底 + 红描边"
         );
-        let ghost = &block[positions[8]..block.len()];
+        let neutral = &block[positions[7]..positions[9]];
         assert!(
-            ghost.contains(".bg(rgb(PANEL))")
-                && ghost.contains(".border_color(rgb(BORDER_STRONG))")
-                && ghost.contains(".text_color(rgb(TEXT_MUTED))"),
-            "取消 / 次要按钮必须有可见的深色底和描边，不能透明融进背景"
+            neutral.contains("neutral_surface(base)"),
+            "Subtle / Control 应使用统一中性表面"
+        );
+        let ghost = &block[positions[9]..block.len()];
+        assert!(
+            ghost.contains(".bg(rgba(0x00000000))")
+                && ghost.contains(".text_color(rgb(TEXT_MUTED))")
+                && ghost.contains(".hover(|s| {")
+                && ghost.contains(".bg(rgb(RAISED))"),
+            "幽灵按钮应透明底，悬停用 RAISED 底"
+        );
+        let neutral_fn_start = code.find("fn neutral_surface(").expect("应有中性表面");
+        let neutral_fn_end = code.find("fn btn_surface(").expect("应有按钮样式入口");
+        let neutral_fn = &code[neutral_fn_start..neutral_fn_end];
+        assert!(
+            neutral_fn.contains("linear_gradient(")
+                && neutral_fn.contains(".border_color(rgb(BORDER_STRONG))")
+                && neutral_fn.contains(".hover(|s| {")
+                && neutral_fn.contains(".border_color(rgb(ACCENT))"),
+            "中性表面应为上下微渐变 + BORDER_STRONG 边，悬停转主题色描边"
         );
         let header_start = code.find("pub fn btn_header_link(").expect("应有顶栏无按钮样式操作");
         let header_end = code.find("pub fn btn_row_icon(").expect("应有列表行内按钮");
@@ -1358,11 +2303,12 @@ mod tests {
             "Btn::Open => 0xFFFFFF",
             "Btn::Install => 0xFFFFFF",
             "Btn::Success => TEXT_FAINT",
-            "Btn::Warning => 0xFFFFFF",
-            "Btn::Danger => DANGER",
-            "Btn::Subtle => TEXT",
-            "Btn::Control => ACCENT_HOVER",
-            "Btn::Ghost => TEXT_MUTED",
+            "Btn::Warning => BTN_AMBER_FG",
+            "Btn::Danger => 0xFFFFFF",
+            "Btn::DangerSoft => ST_RED",
+            "Btn::Subtle => TEXT_MUTED",
+            "Btn::Control => TEXT_MUTED",
+            "Btn::Ghost => TEXT_FAINT",
         ] {
             assert!(icon_block.contains(needle), "图标按钮配色应与深色文字同色系: {needle}");
         }
@@ -1370,8 +2316,8 @@ mod tests {
         let icon_only_end = code.find("pub fn chip(").expect("应有 chip 组件");
         let icon_only = &code[icon_only_start..icon_only_end];
         assert!(
-            icon_only.contains(".bg(rgb(RAISED))") && icon_only.contains("rgb(PANEL_HOVER)"),
-            "纯图标按钮也要统一深色底"
+            icon_only.contains("neutral_surface(") && icon_only.contains(".rounded(px(8.))"),
+            "纯图标按钮也要统一为 30×30 圆角 8 的中性表面"
         );
     }
 
@@ -1397,7 +2343,7 @@ mod tests {
             .map(|offset| start + offset + 3)
             .unwrap_or(code.len());
         let block = &code[start..end];
-        assert!(block.contains("task.stage_text()"), "状态行只用阶段文字");
+        assert!(block.contains("task.progress_text()"), "状态行须显示阶段与当前 Mod 名");
         assert!(
             !block.contains("status_text()"),
             "进度组件不能再拿带百分比的状态文字，否则会出现两个百分比"

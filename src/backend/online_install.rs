@@ -125,6 +125,11 @@ pub fn install(
         if index > 0 {
             report(Msg::info(format!("接着安装依赖：{}", task.display_name())));
         }
+        report(Msg::info(format!(
+            "正在下载 {} v{}…",
+            task.display_name(),
+            task.version
+        )));
         if migrate_legacy_install(game_path, task, &mods_dir) {
             report(Msg::success(format!(
                 "已把旧安装目录 {} 改名为 {}，无需重新下载",
@@ -224,7 +229,7 @@ pub fn migrate_legacy_installs(game_path: &str, online_mods: &[OnlineMod]) -> us
 /// 从目录登记的 Link 下载（GitHub 地址自动走代理候选），带进度回调，落盘前用 `.part` 避免半包。
 fn download_package(
     online: &OnlineMod,
-    report: Reporter<'_>,
+    _report: Reporter<'_>,
     progress: &mut dyn FnMut(u64, u64),
     control: &DownloadControl,
 ) -> Result<PathBuf, String> {
@@ -238,11 +243,6 @@ fn download_package(
     let dest = dir.join(&name);
     let part = dir.join(format!("{name}.part"));
 
-    report(Msg::info(format!(
-        "正在下载 {} v{}…",
-        online.display_name(),
-        online.version
-    )));
     let bytes = match net::fetch_bytes_with_progress_control(link, progress, control) {
         Ok(bytes) => bytes,
         Err(e) if net::is_cancelled(&e) => {

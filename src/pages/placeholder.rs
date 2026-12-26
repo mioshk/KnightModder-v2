@@ -308,9 +308,9 @@ impl AppRoot {
                     actions = actions.child(
                         plugin_action_btn(
                             "扫码下载",
-                            "download",
-                            INSTALL_BG,
-                            INSTALL_BG_HOVER,
+                            "scan",
+                            DOWNLOAD_BTN_BG,
+                            DOWNLOAD_BTN_BG_HOVER,
                         )
                         .flex_1()
                         .id(("plugin-qr", index))
@@ -435,8 +435,8 @@ impl AppRoot {
                         plugin_action_btn(
                             "安装插件",
                             "plus",
-                            INSTALL_BG,
-                            INSTALL_BG_HOVER,
+                            PLUGIN_ADD_BTN_BG,
+                            PLUGIN_ADD_BTN_BG_HOVER,
                         )
                             .id("plugin-install-package")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -600,7 +600,6 @@ impl AppRoot {
             || self.state.notice_open
             || self.state.profile_modal_open
             || self.state.note_editor.is_some()
-            || self.state.video_submit_open
             || (crate::app::QUARK_LOGIN_UI_ENABLED && self.state.login_open);
         if !is_web || self.state.plugin_view.is_none() || overlay_open {
             web.hide();

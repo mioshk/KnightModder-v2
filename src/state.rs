@@ -9,7 +9,7 @@ use std::path::Path;
 use crate::backend::net::DownloadControl;
 use crate::backend::{
     api, config, favorites, mods, net, online_install, paths, plugins, profile_store, profiles,
-    thunderstore, version, videos,
+    thunderstore, version,
 };
 use crate::backend::{MsgLevel, Msg};
 
@@ -18,6 +18,8 @@ use crate::backend::{MsgLevel, Msg};
 pub struct DownloadTask {
     pub label: String,
     pub stage: String,
+    /// 当前正在下载的 Mod 名（本体或前置依赖），下载多个包时随安装计划切换。
+    pub current: String,
     pub done: u64,
     pub total: u64,
     pub paused: bool,
@@ -42,6 +44,17 @@ impl DownloadTask {
         }
     }
 
+    /// 进度条上方展示的「阶段 · 当前 Mod 名」；没有当前包名时退回纯阶段文字。
+    pub fn progress_text(&self) -> String {
+        let base = self.stage_text();
+        let name = self.current.trim();
+        if name.is_empty() || base.contains(name) {
+            base
+        } else {
+            format!("{base} · {name}")
+        }
+    }
+
     /// 汇总条等没有独立百分比文字的地方才用这个带百分比的版本。
     pub fn status_text(&self) -> String {
         if !self.paused && self.stage == "下载中" && self.total > 0 {
@@ -50,6 +63,27 @@ impl DownloadTask {
             self.stage_text()
         }
     }
+}
+
+/// 从安装日志里提取当前正在下载/准备的 Mod 名，进度条据此显示本体或前置依赖名。
+pub fn download_item_name(text: &str) -> Option<String> {
+    for prefix in [
+        "开始下载 ",
+        "正在下载 ",
+        "接着安装依赖：",
+        "正在准备 ",
+        "正在安装 ",
+    ] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            let rest = rest.trim_end_matches('…').trim();
+            let name = rest.rsplit_once(" v").map(|(name, _)| name).unwrap_or(rest);
+            let name = name.trim();
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// 统一的体积文案：上游没给大小时明确写“未知大小”，不要伪造 0 MB。
@@ -123,12 +157,11 @@ pub enum Page {
     Local,
     Online,
     Plugins,
-    Videos,
 }
 
 impl Page {
-    pub fn all() -> [Page; 5] {
-        [Page::Local, Page::Online, Page::Plugins, Page::Videos, Page::Home]
+    pub fn all() -> [Page; 4] {
+        [Page::Local, Page::Online, Page::Plugins, Page::Home]
     }
 
     pub fn title(self) -> &'static str {
@@ -137,7 +170,6 @@ impl Page {
             Page::Local => "本地模组",
             Page::Online => "在线模组",
             Page::Plugins => "插件中心",
-            Page::Videos => "精彩视频",
         }
     }
 
@@ -147,7 +179,6 @@ impl Page {
             Page::Local => "管理已安装到 Managed 目录的 Mod",
             Page::Online => "从社区目录挑选 Mod",
             Page::Plugins => "更多插件与工具即将上线",
-            Page::Videos => "高手操作与视频教程即将上线",
         }
     }
 }
@@ -354,6 +385,8 @@ pub struct OnlineState {
     pub progress: Option<(u64, u64)>,
     /// 按 Mod 名称索引的并发下载任务。
     pub tasks: HashMap<String, DownloadTask>,
+    /// 下载任务入队顺序，决定进度胶囊里的「第几个 / 总数」序号。
+    pub task_order: Vec<String>,
     /// Mod 体积缓存：启动时从本地读，后台用 HEAD/Range 预取，下载时也会回填。
     pub sizes: HashMap<String, u64>,
     /// 体积预取是否仍在进行，详情据此显示“大小获取中”。
@@ -421,6 +454,8 @@ pub struct SilkState {
     pub progress: Option<(u64, u64)>,
     /// 按 `namespace-name` 索引的并发下载任务。
     pub tasks: HashMap<String, DownloadTask>,
+    /// 下载任务入队顺序，决定进度胶囊里的「第几个 / 总数」序号。
+    pub task_order: Vec<String>,
     pub error: String,
     /// 列表 Mod 名译文缓存：key 为 `namespace-name`，只在当前会话有效。
     pub translated_names: HashMap<String, String>,
@@ -703,6 +738,8 @@ pub enum DialogAction {
     CheckUpdate,
     /// 自动检测到的游戏目录：每个候选都有独立按钮，点了才写入路径。
     UseDetectedDir { game: Game, path: String },
+    /// 删除某条 Mod 笔记（笔记抽屉顶部「删除」确认后触发）。
+    DeleteNote { game_path: String, name: String },
 }
 
 pub struct Dialog {
@@ -838,26 +875,6 @@ pub struct AppState {
     pub plugin_view: Option<plugins::PluginView>,
     /// 通用插件操作进度：key 为 plugin_id + op_id，宿主不认识任何具体插件。
     pub plugin_ops: HashMap<String, PluginOp>,
-    /// 精彩视频：云端视频列表、分类、搜索词、分类筛选与已展示数量（无限滚动）。
-    pub videos: Vec<videos::Video>,
-    pub video_categories: Vec<String>,
-    pub video_submit_url: String,
-    /// 投稿中转地址（Cloudflare Worker，issue_endpoint），来自云端 videos.json。
-    pub video_issue_endpoint: String,
-    pub video_query: String,
-    pub video_category: String,
-    pub video_limit: usize,
-    pub video_loading: bool,
-    /// 投稿弹窗：开关、自动获取的视频信息、获取/提交状态、错误提示与分类选择。
-    pub video_submit_open: bool,
-    pub video_submit_loading: bool,
-    pub video_submit_busy: bool,
-    pub video_submit_meta: Option<videos::VideoMeta>,
-    pub video_submit_error: Option<String>,
-    pub video_submit_category: String,
-    /// 投稿所属游戏大类：`hollow` / `silksong` / `both`。
-    pub video_submit_game: String,
-    pub video_submit_request_new: bool,
     /// 空洞骑士本地详情页打开的多行笔记编辑器；丝之歌页面不设置这个字段。
     pub note_editor: Option<NoteEditorState>,
     /// 夸克账号昵称（验证通过后才有）
@@ -963,37 +980,6 @@ impl AppState {
         }
     }
 
-    /// 精彩视频列表：按当前管理器（空洞骑士 / 丝之歌）自动过滤游戏大类，
-    /// 再按搜索词（标题 / UP 主 / 分类 / 平台）与分类筛选。
-    pub fn filtered_videos(&self) -> Vec<&videos::Video> {
-        let query = self.video_query.trim().to_lowercase();
-        let current_game = if self.is_silksong() {
-            videos::GAME_SILKSONG
-        } else {
-            videos::GAME_HOLLOW
-        };
-        self.videos
-            .iter()
-            .filter(|video| {
-                if !self.video_category.is_empty() && video.category != self.video_category {
-                    return false;
-                }
-                if !videos::game_matches(&video.game, current_game) {
-                    return false;
-                }
-                if query.is_empty() {
-                    return true;
-                }
-                video.title.to_lowercase().contains(&query)
-                    || video.author.to_lowercase().contains(&query)
-                    || video.category.to_lowercase().contains(&query)
-                    || videos::platform_label(&video.platform)
-                        .to_lowercase()
-                        .contains(&query)
-            })
-            .collect()
-    }
-
     pub fn load() -> Self {
         let game_path = config::game_path();
         let silksong_game_path = config::silksong_game_path();
@@ -1037,7 +1023,6 @@ impl AppState {
             all.extend(favorites::load("silk", &silksong_game_path));
             all.into_iter().collect()
         };
-        let video_board = videos::load_cached();
 
         let mut state = Self {
             game: Some(last_game),
@@ -1122,22 +1107,6 @@ impl AppState {
             active_plugin: None,
             plugin_view: None,
             plugin_ops: HashMap::new(),
-            videos: video_board.videos,
-            video_categories: video_board.categories,
-            video_submit_url: video_board.submit_url,
-            video_issue_endpoint: video_board.issue_endpoint,
-            video_query: String::new(),
-            video_category: String::new(),
-            video_limit: 16,
-            video_loading: false,
-            video_submit_open: false,
-            video_submit_loading: false,
-            video_submit_busy: false,
-            video_submit_meta: None,
-            video_submit_error: None,
-            video_submit_category: String::new(),
-            video_submit_game: String::new(),
-            video_submit_request_new: false,
             note_editor: None,
             quark_account: None,
             login_open: false,
@@ -1166,7 +1135,6 @@ impl AppState {
                 "online" => Page::Online,
                 "silk" => Page::Online,
                 "plugins" => Page::Plugins,
-                "videos" => Page::Videos,
                 _ => Page::Home,
             };
         }
@@ -1931,6 +1899,42 @@ impl AppState {
             .map(|(_, task)| task)
     }
 
+    /// 当前 Mod 在下载队列里的位置 (第几个, 总数)，用于进度胶囊的 `2/4` 序号。
+    pub fn online_task_position(&self, name: &str) -> (usize, usize) {
+        let key = name_key(name);
+        let ordered: Vec<&String> = self
+            .online
+            .task_order
+            .iter()
+            .filter(|k| self.online.tasks.contains_key(*k))
+            .collect();
+        let total = ordered.len().max(self.online.tasks.len()).max(1);
+        let pos = ordered
+            .iter()
+            .position(|k| name_key(k) == key)
+            .map(|i| i + 1)
+            .unwrap_or(1);
+        (pos, total)
+    }
+
+    /// 丝之歌下载任务在队列里的位置 (第几个, 总数)。
+    pub fn silk_task_position(&self, key: &str) -> (usize, usize) {
+        let target = key.trim().to_ascii_lowercase();
+        let ordered: Vec<&String> = self
+            .silk
+            .task_order
+            .iter()
+            .filter(|k| self.silk.tasks.contains_key(*k))
+            .collect();
+        let total = ordered.len().max(self.silk.tasks.len()).max(1);
+        let pos = ordered
+            .iter()
+            .position(|k| k.trim().to_ascii_lowercase() == target)
+            .map(|i| i + 1)
+            .unwrap_or(1);
+        (pos, total)
+    }
+
     /// 本地已装的同名 Mod（忽略大小写/空格/连字符），给「已安装 / 重新安装」用。
     pub fn installed_version(&self, name: &str) -> Option<String> {
         self.local_mod(name).map(|m| m.version.clone())
@@ -2387,9 +2391,9 @@ pub fn version_transition(local_version: &str, update: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_size, install_filter_labels, update_version_for, version_gt, version_transition,
-        AppState, DetailTarget, DialogAction, DownloadTask, Filter, Game, LocalSort, Mode,
-        OnlineInstallFilter, Page, SilkOrdering, SilkState, SilkTranslateField,
+        download_item_name, format_size, install_filter_labels, update_version_for, version_gt,
+        version_transition, AppState, DetailTarget, DialogAction, DownloadTask, Filter, Game,
+        LocalSort, Mode, OnlineInstallFilter, Page, SilkOrdering, SilkState, SilkTranslateField,
         MODPACKS_SECTION_UUID,
     };
     use crate::backend::mods::LocalMod;
@@ -2585,6 +2589,7 @@ mod tests {
         let mut task = DownloadTask {
             label: "Alpha".into(),
             stage: "下载中".into(),
+            current: "Alpha".into(),
             done: 50,
             total: 100,
             paused: false,
@@ -2592,10 +2597,15 @@ mod tests {
         };
         assert_eq!(task.percent(), 50);
         assert_eq!(task.stage_text(), "下载中");
+        assert_eq!(task.progress_text(), "下载中 · Alpha");
         assert_eq!(task.status_text(), "下载中 · 50%");
+        assert_eq!(download_item_name("开始下载 BepInExPack v5.4.1900"), Some("BepInExPack".into()));
+        assert_eq!(download_item_name("正在下载 Custom Knight v2.3.0…"), Some("Custom Knight".into()));
+        assert_eq!(download_item_name("接着安装依赖：BepInExPack"), Some("BepInExPack".into()));
 
         task.paused = true;
         assert_eq!(task.stage_text(), "已暂停");
+        assert_eq!(task.progress_text(), "已暂停 · Alpha");
         assert_eq!(task.status_text(), "已暂停");
 
         assert_eq!(format_size(0), "未知大小");
@@ -2689,6 +2699,7 @@ mod tests {
             DownloadTask {
                 label: "Pale Court".into(),
                 stage: "下载中".into(),
+                current: "Pale Court".into(),
                 done: 1,
                 total: 2,
                 paused: false,

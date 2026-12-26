@@ -29,7 +29,6 @@ pub mod steam;
 pub mod translate;
 pub mod translate_cache;
 pub mod version;
-pub mod videos;
 
 /// 一条给用户看的消息。界面层按 level 决定颜色。
 #[derive(Clone, Debug)]

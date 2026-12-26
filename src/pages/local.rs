@@ -53,17 +53,26 @@ impl AppRoot {
             (total, enabled, noted, outdated)
         };
 
-        let mut chips = row().gap(px(2.));
-        let labels = common::filter_labels(total, enabled, outdated, noted);
-        for (value, label) in [
-            (Filter::All, labels[0].clone()),
-            (Filter::Enabled, labels[1].clone()),
-            (Filter::Disabled, labels[2].clone()),
-            (Filter::Outdated, labels[3].clone()),
-            (Filter::Noted, labels[4].clone()),
+        let mut chips = row().gap(px(6.));
+        for (value, label, count, dot) in [
+            (Filter::All, "全部", total, None),
+            (
+                Filter::Enabled,
+                "已启用",
+                enabled,
+                Some(Tone::Green),
+            ),
+            (
+                Filter::Disabled,
+                "已停用",
+                total.saturating_sub(enabled),
+                Some(Tone::Neutral),
+            ),
+            (Filter::Outdated, "有更新", outdated, Some(Tone::Amber)),
+            (Filter::Noted, "笔记", noted, Some(Tone::Note)),
         ] {
             chips = chips.child(
-                chip(label, filter == value)
+                filter_chip(label, count, filter == value, dot)
                     .id(("chip", value as usize))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.local_filter = value;
@@ -88,14 +97,14 @@ impl AppRoot {
                 )
             })
             .collect();
+        let visible_names: Vec<String> = visible
+            .iter()
+            .map(|(name, _, _, _, _, _)| name.clone())
+            .collect();
         // 目录里已拉过时，逐行标出「在线有更新」
         let updates: Vec<Option<String>> = visible
             .iter()
             .map(|(name, _, _, _, _, _)| self.state.online_update_for(name))
-            .collect();
-        let visible_names: Vec<String> = visible
-            .iter()
-            .map(|(name, _, _, _, _, _)| name.clone())
             .collect();
 
         let local_scroll = self.local_scroll.clone();
@@ -116,7 +125,7 @@ impl AppRoot {
             );
         }
 
-        for (index, ((name, cn, is_enabled, _version, _is_dir, source), update_to)) in
+        for (index, ((name, cn, is_enabled, version, _is_dir, source), update_to)) in
             visible.into_iter().zip(updates).enumerate()
         {
             let is_selected = self
@@ -127,32 +136,84 @@ impl AppRoot {
             let names_for_click = visible_names.clone();
             let names_for_drag = visible_names.clone();
             let name_for_right = name.clone();
-            let name_for_update = name.clone();
             let name_for_detail = name.clone();
+            let row_task = self.state.online_task_for(&name);
+            let row_downloading = row_task.is_some();
+            let row_paused = row_task.map(|task| task.paused).unwrap_or(false);
+            let row_percent = row_task.map(|task| task.percent()).unwrap_or(0);
 
-            // 与丝之歌本地页保持一致：行内不再放版本文字徽章，
-            // 有更新只由左侧「更新」按钮表达。
-            let mut badges: Vec<AnyElement> = Vec::new();
-            badges.push(common::source_badge(source));
-            // 下载期间把「更新」按钮换成行内进度；两者都放在行最左侧，
-            // 不挤占右侧「一键安装 / 手动安装」来源徽章的位置。
-            let update = if let Some(task) = self.state.online_task_for(&name) {
-                Some(
-                    div()
-                        .w(px(140.))
+            // 两行结构：第一行名称 + 中文名，第二行徽章（来源 / 版本）；笔记胶囊放行尾「已启用」之前。
+            let mut tags: Vec<AnyElement> = Vec::new();
+            tags.push(common::source_meta(source));
+            if !version.trim().is_empty() {
+                tags.push(meta_sep().into_any_element());
+                tags.push(meta_version(format!("v{version}")).into_any_element());
+            }
+            let note_status = if mods::has_note_data(&game_path, &name) {
+                Some(status_note_pill("笔记").into_any_element())
+            } else {
+                None
+            };
+            // 有更新且不在下载中时，行尾显示「可更新」状态胶囊 + 行内「更新」按钮（与在线模组位置一致）。
+            let update_action = if !row_downloading {
+                update_to.clone().map(|update| {
+                    let text = crate::state::version_transition(&version, Some(&update));
+                    let name_for_update = name.clone();
+                    row()
+                        .gap(px(8.))
                         .flex_shrink_0()
-                        .child(task_progress(task))
+                        .items_center()
+                        .child(status_dot_pill(format!("可更新 {text}"), Tone::Amber))
+                        .child(
+                            btn_row_icon("更新", "refresh", Btn::Warning)
+                                .id(("mod-row-update", id))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.update_local_mod(&name_for_update, cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element()
+                })
+            } else {
+                None
+            };
+
+            // 下载中：进度胶囊放行尾（与在线模组一致），后跟暂停 / 取消按钮。
+            let downloading = if row_downloading {
+                let (pos, total) = self.state.online_task_position(&name);
+                let pause_name = name.clone();
+                let cancel_name = name.clone();
+                Some(
+                    row()
+                        .gap(px(6.))
+                        .flex_shrink_0()
+                        .items_center()
+                        .child(status_download_pill(
+                            name.clone(),
+                            pos,
+                            total,
+                            row_percent,
+                        ))
+                        .child(
+                            btn_row_icon_only(if row_paused { "play" } else { "pause" })
+                                .id(("mod-row-pause", id))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_online_pause(pause_name.clone(), cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            btn_row_icon_only("close")
+                                .id(("mod-row-cancel", id))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cancel_online(cancel_name.clone(), cx);
+                                    cx.notify();
+                                })),
+                        )
                         .into_any_element(),
                 )
             } else {
-                update_to.clone().map(|_| {
-                    let name_for_update = name_for_update.clone();
-                    common::row_update_button("update", index).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.update_local_mod(&name_for_update, cx);
-                        }))
-                        .into_any_element()
-                })
+                None
             };
 
             row_elements.push(common::local_row(
@@ -164,8 +225,10 @@ impl AppRoot {
                     leading: None,
                     primary: name.clone(),
                     secondary: cn.clone(),
-                    badges,
-                    update,
+                    tags,
+                    update_action,
+                    downloading,
+                    note_status,
                 },
                 common::LocalRowCallbacks {
                     left_down: Arc::new(
@@ -305,8 +368,9 @@ impl AppRoot {
                     .min_h(px(0.))
                     .pr(px(SCROLL_GUTTER))
                     .child(
-                        card()
-                            .p(px(6.))
+                        div()
+                            .flex()
+                            .flex_col()
                             .flex_1()
                             .min_w(px(0.))
                             .min_h(px(0.))
@@ -323,21 +387,24 @@ impl AppRoot {
             );
         let main = list_pane;
 
+        // 底部不留边距：列表滚动区直接贴住日志坞顶部。
         let content = col()
             .gap(px(12.))
-            .p(pad)
+            .pt(pad)
+            .pl(pad)
+            .pr(pad)
             .flex_1()
             .min_h(px(0.))
             .child(
                 row()
                     .gap(px(8.))
-                    .flex_wrap()
+                    .flex_nowrap()
                     .items_center()
                     .flex_shrink_0()
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(180.))
+                            .min_w(px(0.))
                             .child(self.search_field_with_clear(
                                 self.local_search.clone(),
                                 "local-search-clear",
@@ -379,7 +446,7 @@ impl AppRoot {
             .child(
                 row()
                     .gap(px(8.))
-                    .flex_wrap()
+                    .flex_nowrap()
                     .items_center()
                     .flex_shrink_0()
                     .child(
@@ -393,14 +460,17 @@ impl AppRoot {
                             cx.notify();
                         })),
                     )
-                    .child(chips)
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .flex_shrink()
+                            .overflow_hidden()
+                            .child(chips),
+                    )
                     .child(div().flex_1())
                     .child(
-                        common::sort_button(
-                            common::sort_label(self.state.local_sort.label()),
-                            "btn-local-sort",
-                        )
-                        .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                        common::sort_button(self.state.local_sort.label(), "btn-local-sort")
+                            .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
                             let was_open = this.state.local_sort_open;
                             this.state.close_dropdowns();
                             let pos = event.position();
@@ -413,152 +483,142 @@ impl AppRoot {
             )
             .child(main);
 
-        // 底栏在选中本地模组时出现：单选放单项操作，多选放批量操作。
+        // 选中后在列表底部出现操作栏：单选给这个 Mod 的启用 / 停用 / 删除，多选给批量操作；
+        // 详情抽屉底栏不再放启停与删除按钮。
         let selected = self.state.local_selected.clone();
         let has_selection = !selected.is_empty();
-        let single_name = if selected.len() == 1 {
-            selected.first().cloned()
-        } else {
-            None
-        };
         let mut bottom_bar = common::bottom_bar(pad, compact);
-        if let Some(name) = single_name {
-            let is_enabled = self
-                .state
-                .local_mods
-                .iter()
-                .find(|m| m.name == name)
-                .map(|m| m.enabled)
-                .unwrap_or(false);
-            let name_for_toggle = name.clone();
-            let name_for_delete = name;
-            bottom_bar = bottom_bar
-                .child(
-                    common::toggle_button(is_enabled, "btn-local-toggle").on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            let path = this.state.game_path.clone();
-                            let enabled_now = this
-                                .state
-                                .local_mods
-                                .iter()
-                                .find(|m| m.name == name_for_toggle)
-                                .map(|m| m.enabled)
-                                .unwrap_or(is_enabled);
-                            let target = !enabled_now;
-                            match mods::set_enabled(&path, &name_for_toggle, target) {
-                                Ok(()) => {
-                                    if enabled_now {
-                                        this.state
-                                            .log_success(format!("已停用：{name_for_toggle}"));
-                                    } else {
-                                        this.state
-                                            .log_success(format!("已启用：{name_for_toggle}"));
+        if has_selection {
+            if selected.len() == 1 {
+                let name = selected[0].clone();
+                let enabled_now = self
+                    .state
+                    .local_mods
+                    .iter()
+                    .find(|m| m.name == name)
+                    .map(|m| m.enabled)
+                    .unwrap_or(true);
+                let for_toggle = name.clone();
+                let for_delete = name.clone();
+                let toggle_button = if enabled_now {
+                    common::single_disable_button("local-disable")
+                } else {
+                    common::single_enable_button("local-enable")
+                };
+                bottom_bar = bottom_bar
+                    .child(toggle_button.on_click(cx.listener(move |this, _, _, cx| {
+                        let path = this.state.game_path.clone();
+                        let target = !enabled_now;
+                        match mods::set_enabled(&path, &for_toggle, target) {
+                            Ok(()) => {
+                                if enabled_now {
+                                    this.state.log_success(format!("已停用：{for_toggle}"));
+                                } else {
+                                    this.state.log_success(format!("已启用：{for_toggle}"));
+                                }
+                                this.state.refresh_mods();
+                            }
+                            Err(e) => this.state.show_error("操作失败", e),
+                        }
+                        cx.notify();
+                    })))
+                    .child(
+                        common::single_remove_button("local-delete").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.state.dialog = Some(Dialog {
+                                    id: this.state.next_dialog_id(),
+                                    title: "删除 Mod".to_string(),
+                                    body: format!(
+                                        "确定永久删除「{for_delete}」吗？\n\n\
+                                         会从 Mods 与 Mods/Disabled 中一并删除，无法撤销。"
+                                    ),
+                                    danger: true,
+                                    confirm_label: Some("删除".to_string()),
+                                    action: DialogAction::DeleteMod(for_delete.clone()),
+                                    choices: Vec::new(),
+                                });
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(div().w(px(1.)).h(px(20.)).bg(rgb(BORDER)))
+                    .child(common::right_click_hint());
+            } else {
+                let for_enable = selected.clone();
+                let for_disable = selected.clone();
+                let for_delete = selected.clone();
+                bottom_bar = bottom_bar
+                    .child(
+                        common::batch_enable_button("batch-enable").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                let path = this.state.game_path.clone();
+                                let mut ok = 0;
+                                let mut errors = Vec::new();
+                                for name in &for_enable {
+                                    match mods::set_enabled(&path, name, true) {
+                                        Ok(()) => ok += 1,
+                                        Err(e) => errors.push(format!("{name}：{e}")),
                                     }
-                                    this.state.refresh_mods();
                                 }
-                                Err(e) => this.state.show_error("操作失败", e),
-                            }
-                            cx.notify();
-                        }),
-                    ),
-                )
-                .child(
-                    common::delete_button("btn-local-remove").on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.state.dialog = Some(Dialog {
-                                id: this.state.next_dialog_id(),
-                                title: "删除 Mod".to_string(),
-                                body: format!(
-                                    "确定永久删除「{name_for_delete}」吗？\n\n\
-                                     会从 Mods 与 Mods/Disabled 中一并删除，无法撤销。"
-                                ),
-                                danger: true,
-                                confirm_label: Some("删除".to_string()),
-                                action: DialogAction::DeleteMod(name_for_delete.clone()),
-                                choices: Vec::new(),
-                            });
-                            cx.notify();
-                        },
-                    )),
-                )
-                .child(div().w(px(1.)).h(px(20.)).bg(rgb(BORDER)))
-                .child(common::selected_count(1))
-                .child(common::right_click_hint());
-        } else {
-            let for_enable = selected.clone();
-            let for_disable = selected.clone();
-            let for_delete = selected.clone();
-            bottom_bar = bottom_bar
-                .child(
-                    common::batch_enable_button("batch-enable").on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            let path = this.state.game_path.clone();
-                            let mut ok = 0;
-                            let mut errors = Vec::new();
-                            for name in &for_enable {
-                                match mods::set_enabled(&path, name, true) {
-                                    Ok(()) => ok += 1,
-                                    Err(e) => errors.push(format!("{name}：{e}")),
+                                this.state.refresh_mods();
+                                this.state.log_info(format!(
+                                    "批量启用 {ok} 个，失败 {} 个",
+                                    errors.len()
+                                ));
+                                for error in errors {
+                                    this.state.log_error(error);
                                 }
-                            }
-                            this.state.refresh_mods();
-                            this.state.log_info(format!(
-                                "批量启用 {ok} 个，失败 {} 个",
-                                errors.len()
-                            ));
-                            for error in errors {
-                                this.state.log_error(error);
-                            }
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    common::batch_disable_button("batch-disable").on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            let path = this.state.game_path.clone();
-                            let mut ok = 0;
-                            let mut errors = Vec::new();
-                            for name in &for_disable {
-                                match mods::set_enabled(&path, name, false) {
-                                    Ok(()) => ok += 1,
-                                    Err(e) => errors.push(format!("{name}：{e}")),
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        common::batch_disable_button("batch-disable").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                let path = this.state.game_path.clone();
+                                let mut ok = 0;
+                                let mut errors = Vec::new();
+                                for name in &for_disable {
+                                    match mods::set_enabled(&path, name, false) {
+                                        Ok(()) => ok += 1,
+                                        Err(e) => errors.push(format!("{name}：{e}")),
+                                    }
                                 }
-                            }
-                            this.state.refresh_mods();
-                            this.state.log_info(format!(
-                                "批量停用 {ok} 个，失败 {} 个",
-                                errors.len()
-                            ));
-                            for error in errors {
-                                this.state.log_error(error);
-                            }
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    common::batch_remove_button("batch-delete").on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            let names = for_delete.clone();
-                            let body = format!(
-                                "确定永久删除选中的 {} 个 Mod 吗？\n\n\
-                                 会从 Mods 与 Mods/Disabled 中一并删除，无法撤销。",
-                                names.len()
-                            );
-                            this.state.dialog = Some(Dialog {
-                                id: this.state.next_dialog_id(),
-                                title: "批量删除 Mod".to_string(),
-                                body,
-                                danger: true,
-                                confirm_label: Some("删除".to_string()),
-                                action: DialogAction::DeleteMods(names),
-                                choices: Vec::new(),
-                            });
-                            cx.notify();
-                        })),
-                )
-                .child(div().w(px(1.)).h(px(20.)).bg(rgb(BORDER)))
-                .child(common::selected_count(selected.len()))
-                .child(common::right_click_hint());
+                                this.state.refresh_mods();
+                                this.state.log_info(format!(
+                                    "批量停用 {ok} 个，失败 {} 个",
+                                    errors.len()
+                                ));
+                                for error in errors {
+                                    this.state.log_error(error);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        common::batch_remove_button("batch-delete").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                let names = for_delete.clone();
+                                let body = format!(
+                                    "确定永久删除选中的 {} 个 Mod 吗？\n\n\
+                                     会从 Mods 与 Mods/Disabled 中一并删除，无法撤销。",
+                                    names.len()
+                                );
+                                this.state.dialog = Some(Dialog {
+                                    id: this.state.next_dialog_id(),
+                                    title: "批量删除 Mod".to_string(),
+                                    body,
+                                    danger: true,
+                                    confirm_label: Some("删除".to_string()),
+                                    action: DialogAction::DeleteMods(names),
+                                    choices: Vec::new(),
+                                });
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().w(px(1.)).h(px(20.)).bg(rgb(BORDER)))
+                    .child(common::selected_count(selected.len()))
+                    .child(common::right_click_hint());
+            }
         }
         div()
             .id("local-page")
@@ -585,21 +645,20 @@ impl AppRoot {
             return DetailSections {
                 body: common::empty_detail("Mod 已不存在", "它可能被删除或移出了 Mods 目录。")
                     .into_any_element(),
-                actions: div().into_any_element(),
+                rail: div().into_any_element(),
+                translate: div().into_any_element(),
+                note_entry: div().into_any_element(),
             };
         };
 
         let name = item.name.clone();
         let cn_name = self.state.local_cn_name(&name);
-        let is_enabled = item.enabled;
         let update_to = self.state.online_update_for(&name);
-        let version = crate::state::version_transition(&item.version, update_to.as_deref());
         let game_path = self.state.game_path.clone();
         let path = mods::mod_path(&game_path, &name);
         let config_file = mods::find_config_file(&game_path, &name);
-        let note = mods::read_note_data(&game_path, &name);
-        let has_note = !note.is_empty();
-        let card = self.note_detail_card(&note, "note-detail-image", cx);
+        let has_note = mods::has_note_data(&game_path, &name);
+        let note_entry = self.note_entry_button(has_note, cx);
         let summary = self.state.local_summary(&name);
         let summary_text = if summary.is_empty() {
             "这个 Mod 没有填写简介。".to_string()
@@ -713,11 +772,11 @@ impl AppRoot {
                         row()
                             .gap(px(5.))
                             .flex_wrap()
-                            .child(badge(version, ACCENT_HOVER, ACCENT_SOFT))
-                            .child(if is_enabled {
-                                badge("已启用", SUCCESS, SUCCESS_SOFT)
-                            } else {
-                                badge("已停用", TEXT_MUTED, RAISED)
+                            .when(update_to.is_some(), |r| {
+                                r.child(soft_amber_tag(
+                                    format!("可更新 v{}", update_to.clone().unwrap_or_default()),
+                                    None,
+                                ))
                             })
                             .child(common::source_badge(item.source)),
                     ),
@@ -726,18 +785,9 @@ impl AppRoot {
             .child(description_box(summary_text))
             .child(divider())
             .child(section_head("book", "说明（README）"))
-            .child(readme_body)
-            .when(has_note, |d| d.child(card));
+            .child(readme_body);
 
         let auto_translate = self.state.settings.hollow_detail_auto_translate;
-        let translate_label = if readme_translating {
-            "翻译中…"
-        } else if showing_translated {
-            "显示原文"
-        } else {
-            "一键翻译"
-        }
-        .to_string();
         let translate_key = cache_key.clone();
         let translate_target = DetailTarget::HollowLocal(name.clone());
         let mut repo = self.state.online_repository_for(&name);
@@ -746,94 +796,148 @@ impl AppRoot {
                 .map(|(_, _, _, repo)| repo)
                 .unwrap_or_default();
         }
-        let actions = col()
-            .w_full()
-            .gap(px(7.))
-            .child(
-                row()
-                    .id("hollow-local-auto-translate")
-                    .h(px(28.))
-                    .gap(px(8.))
-                    .items_center()
-                    .cursor_pointer()
-                    .px(px(2.))
-                    .rounded(px(R_SM))
-                    .hover(|s| s.bg(rgb(RAISED)))
-                    .child(filter_checkbox(auto_translate))
-                    .child(
-                        div()
-                            .text_size(px(FS_SM))
-                            .text_color(rgb(if auto_translate { SUCCESS } else { TEXT_MUTED }))
-                            .child("总是打开一键翻译"),
+        let task = self.state.online_task_for(&name).cloned();
+        let hovered = self.detail_rail_hover;
+        let translate_hovered = self.detail_translate_open();
+        let mut rail = row().gap(px(6.)).items_center();
+        if let Some(task) = task {
+            let pause_key = name.clone();
+            let cancel_key = name.clone();
+            let paused = task.paused;
+            rail = rail
+                .child(
+                    common::detail_rail_button(
+                        cx,
+                        hovered,
+                        "btn-local-pause",
+                        if paused { "继续下载" } else { "暂停下载" },
+                        if paused { "play" } else { "pause" },
+                        RailKind::Normal,
+                        false,
+                        false,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_hollow_detail_auto_translate(cx);
-                    })),
-            )
-            .child({
-                let button = common::open_mod_folder_button("btn-local-folder");
-                if let Some(target) = path.clone() {
-                    let dir = if target.is_dir() {
-                        target
-                    } else {
-                        target.parent().map(|p| p.to_path_buf()).unwrap_or_default()
-                    };
-                    button
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_in_shell(Some(dir.clone()), "Mod 文件夹");
-                            cx.notify();
-                        }))
-                        .into_any_element()
-                } else {
-                    button.text_color(rgb(TEXT_FAINT)).into_any_element()
-                }
-            })
-            .child(common::config_file_button(
-                config_file,
-                "btn-local-config",
-                cx,
-            ))
-            .when(!repo.trim().is_empty(), |actions| {
-                let repo = repo.clone();
-                actions.child(
-                    btn_icon("在 GitHub 打开", "external", Btn::Subtle)
-                        .h(px(34.))
-                        .rounded(px(7.))
-                        .w_full()
-                        .id("hollow-local-github")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Err(e) = crate::backend::launch::open_url_direct(&repo) {
-                                this.state.log_error(e);
-                            }
-                            cx.notify();
-                        })),
-                )
-            })
-            .child(
-                btn_icon(translate_label, "sparkle", Btn::Subtle)
-                    .h(px(34.))
-                    .rounded(px(7.))
-                    .w_full()
-                    .id("hollow-local-translate")
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_local_detail_translate(
-                            translate_key.clone(),
-                            readme_plain.clone(),
-                            translate_target.clone(),
-                            cx,
-                        );
+                        this.toggle_online_pause(pause_key.clone(), cx);
                     })),
-            )
-            .child(self.note_edit_button(
-                "btn-local-note",
-                name.clone(),
-                game_path.clone(),
+                )
+                .child(
+                    common::detail_rail_button(
+                        cx,
+                        hovered,
+                        "btn-local-cancel",
+                        "取消下载",
+                        "close",
+                        RailKind::Danger,
+                        false,
+                        false,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.cancel_online(cancel_key.clone(), cx);
+                    })),
+                );
+        } else {
+            let folder_btn = if let Some(target) = path.clone() {
+                let dir = if target.is_dir() {
+                    target
+                } else {
+                    target.parent().map(|p| p.to_path_buf()).unwrap_or_default()
+                };
+                common::detail_rail_button(
+                    cx,
+                    hovered,
+                    "btn-local-folder",
+                    "打开",
+                    "folder",
+                    RailKind::Normal,
+                    false,
+                    true,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_in_shell(Some(dir.clone()), "Mod 文件夹");
+                    cx.notify();
+                }))
+            } else {
+                common::detail_rail_button(
+                    cx,
+                    hovered,
+                    "btn-local-folder",
+                    "打开",
+                    "folder",
+                    RailKind::Normal,
+                    false,
+                    true,
+                )
+                .opacity(0.55)
+            };
+            rail = rail.child(folder_btn);
+            rail = rail.child(common::detail_rail_config(
                 cx,
+                hovered,
+                "btn-local-config",
+                config_file,
+                true,
             ));
-
+            let github_btn = if repo.trim().is_empty() {
+                common::detail_rail_button(
+                    cx,
+                    hovered,
+                    "hollow-local-github",
+                    "GitHub",
+                    "github",
+                    RailKind::Normal,
+                    true,
+                    true,
+                )
+                .opacity(0.55)
+            } else {
+                let repo = repo.clone();
+                common::detail_rail_button(
+                    cx,
+                    hovered,
+                    "hollow-local-github",
+                    "GitHub",
+                    "github",
+                    RailKind::Normal,
+                    true,
+                    true,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Err(e) = crate::backend::launch::open_url_direct(&repo) {
+                        this.state.log_error(e);
+                    }
+                    cx.notify();
+                }))
+            };
+            rail = rail.child(github_btn);
+        }
+        let translate = common::detail_translate_rail(
+            cx,
+            common::TranslateRailState {
+                hovered: translate_hovered,
+                translating: readme_translating,
+                showing_translated,
+                auto: auto_translate,
+                pos: self.detail_translate_pos.unwrap_or_else(|| {
+                    common::default_translate_pos(self.detail_viewport_h)
+                }),
+            },
+            move |this, cx| {
+                this.toggle_local_detail_translate(
+                    translate_key.clone(),
+                    readme_plain.clone(),
+                    translate_target.clone(),
+                    cx,
+                );
+            },
+            |this, cx| {
+                this.toggle_hollow_detail_auto_translate(cx);
+            },
+        );
         DetailSections {
             body: body.into_any_element(),
-            actions: actions.into_any_element(),
+            rail: rail.into_any_element(),
+            translate,
+            note_entry,
         }
     }
 }

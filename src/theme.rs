@@ -59,6 +59,12 @@ pub const INSTALL_BG: u32 = 0x2E7DFF;
 pub const INSTALL_BG_HOVER: u32 = 0x4A91FF;
 pub const WARNING_BTN_BG: u32 = 0xE07B1F;
 pub const WARNING_BTN_BG_HOVER: u32 = 0xF08E2E;
+/// 插件中心「扫码下载」按钮（青色）：云端获取，与蓝色「打开插件」、绿色「安装插件」区分。
+pub const DOWNLOAD_BTN_BG: u32 = 0x0E93A8;
+pub const DOWNLOAD_BTN_BG_HOVER: u32 = 0x15A8BF;
+/// 插件中心「安装插件」按钮（绿）：本地新增/安装。
+pub const PLUGIN_ADD_BTN_BG: u32 = 0x178A5E;
+pub const PLUGIN_ADD_BTN_BG_HOVER: u32 = 0x1FA16F;
 pub const DANGER: u32 = 0xF0616A;
 pub const DANGER_DEEP: u32 = 0xCF414B;
 pub const DANGER_SOFT: u32 = 0x2E181C;
@@ -75,6 +81,113 @@ pub const TEAL_SOFT: u32 = 0x0F2A29;
 /// 滚动条滑块：保持原冷蓝半透明观感所需的底色。
 pub const SCROLL_THUMB: u32 = 0x9AB4FF;
 pub const SCROLL_THUMB_HOVER: u32 = 0xB8C8FF;
+
+// ---------------- 细节 UI 固定语义色 ----------------
+//
+// 标签、状态胶囊与实色按钮的颜色含义固定，不参与丝之歌主题映射：
+// 绿色永远是「已启用 / 已安装 / 已是最新」，琥珀永远是「可更新」，
+// 红色永远是「危险 / 删除」，蓝色是「安装 / 打开」，青色是「大小 / 下载」，
+// 主题色只负责选中行、当前筛选胶囊与聚焦描边等「当前位置」提示。
+pub const ST_GREEN: u32 = 0x3DDC97;
+pub const ST_GREEN_BG: u32 = 0x0F3826;
+pub const ST_GREEN_BD: u32 = 0x1C9668;
+pub const ST_AMBER: u32 = 0xFFBC4A;
+pub const ST_AMBER_BG: u32 = 0x3B2A0B;
+pub const ST_AMBER_BD: u32 = 0x94691A;
+pub const ST_RED: u32 = 0xFF6470;
+pub const ST_RED_BG: u32 = 0x40161E;
+pub const ST_RED_BD: u32 = 0x9C3540;
+pub const ST_BLUE: u32 = 0x5FA6FF;
+pub const ST_BLUE_BG: u32 = 0x132A55;
+pub const ST_BLUE_BD: u32 = 0x3565C2;
+pub const ST_VIOLET: u32 = 0xB58CFF;
+pub const ST_VIOLET_BG: u32 = 0x2A1C56;
+pub const ST_VIOLET_BD: u32 = 0x6446C6;
+pub const ST_CYAN: u32 = 0x35DFF5;
+pub const ST_CYAN_BG: u32 = 0x0B3442;
+pub const ST_CYAN_BD: u32 = 0x18829B;
+pub const ST_TEAL: u32 = 0x2FE3D0;
+pub const ST_TEAL_BG: u32 = 0x0A3635;
+pub const ST_TEAL_BD: u32 = 0x14827A;
+pub const ST_PINK: u32 = 0xFF78BC;
+pub const ST_PINK_BG: u32 = 0x3D132F;
+pub const ST_PINK_BD: u32 = 0x9E3C73;
+pub const ST_ORANGE: u32 = 0xFF9647;
+pub const ST_ORANGE_BG: u32 = 0x421E09;
+pub const ST_ORANGE_BD: u32 = 0xA55520;
+/// 大小标签：低饱和钢蓝，与版本号、分类柔色错开。
+pub const ST_SIZE: u32 = 0x7FA8BA;
+pub const ST_SIZE_BG: u32 = 0x131F27;
+pub const ST_SIZE_BD: u32 = 0x29414D;
+/// 本地状态弱化色：保留色相但降低饱和与亮度，不抢 Mod 名。
+pub const ST_SOFT_GREEN: u32 = 0x4AD9A2;
+pub const ST_SOFT_GREEN_BG: u32 = 0x0D3327;
+pub const ST_SOFT_GREEN_BD: u32 = 0x1F855E;
+pub const ST_SOFT_AMBER: u32 = 0xF6B24F;
+pub const ST_SOFT_AMBER_BG: u32 = 0x35240A;
+pub const ST_SOFT_AMBER_BD: u32 = 0x8C641B;
+/// 收藏按钮：未收藏灰空心星 / 已收藏琥珀实色底 + 深色实心星。
+pub const FAV_STAR_IDLE: u32 = 0x6B7890;
+pub const FAV_ON_TOP: u32 = 0xF5C065;
+pub const FAV_ON_BOTTOM: u32 = 0xDE982B;
+pub const FAV_ON_BORDER: u32 = 0xFFD28A;
+pub const FAV_ON_FG: u32 = 0x241405;
+/// 详情右侧悬浮操作栏尺寸。
+pub const RAIL_W_COLLAPSED: f32 = 40.0;
+pub const RAIL_W_EXPANDED: f32 = 186.0;
+/// 折叠态操作栏按钮高度（完整圆角矩形，不触底，在 44px 底栏内上下居中）。
+pub const RAIL_BTN_H: f32 = 32.0;
+/// 展开浮层高度。
+pub const RAIL_H: f32 = 28.0;
+/// 操作栏中性图标色：与「总是翻译」开关同色（主题强调色 ACCENT），丝之歌在 silk_color 里同步映射。
+pub const RAIL_ICON: u32 = 0x5B8CFF;
+/// 翻译悬浮按钮：默认贴右边缘半隐藏。
+pub const TRANSLATE_FAB_SIZE: f32 = 46.0;
+pub const TRANSLATE_EDGE_PEEK: f32 = 23.0;
+
+/// 实色按钮渐变端点（固定语义色，不随主题映射）。
+pub const BTN_BLUE_TOP: u32 = 0x6098FF;
+pub const BTN_BLUE_BOTTOM: u32 = 0x2E78F2;
+pub const BTN_BLUE_HOVER_TOP: u32 = 0x74A6FF;
+pub const BTN_BLUE_HOVER_BOTTOM: u32 = 0x4A8CFF;
+pub const BTN_BLUE_BORDER: u32 = 0x93BAFF8C;
+pub const BTN_BLUE_SHADOW: u32 = 0x2E78F252;
+pub const BTN_BLUE_SHADOW_HOVER: u32 = 0x2E78F26B;
+pub const BTN_AMBER_TOP: u32 = 0xF7AA4B;
+pub const BTN_AMBER_BOTTOM: u32 = 0xE27D1F;
+pub const BTN_AMBER_HOVER_TOP: u32 = 0xFFB65E;
+pub const BTN_AMBER_HOVER_BOTTOM: u32 = 0xF08E2E;
+pub const BTN_AMBER_BORDER: u32 = 0xFFD39680;
+pub const BTN_AMBER_SHADOW: u32 = 0xE27D1F4D;
+pub const BTN_AMBER_SHADOW_HOVER: u32 = 0xE27D1F66;
+/// 琥珀实色按钮使用深色文字与图标，解决白字对比度不足。
+pub const BTN_AMBER_FG: u32 = 0x241405;
+pub const BTN_RED_TOP: u32 = 0xEA5B65;
+pub const BTN_RED_BOTTOM: u32 = 0xCE3A46;
+pub const BTN_RED_HOVER_TOP: u32 = 0xF56E77;
+pub const BTN_RED_HOVER_BOTTOM: u32 = 0xDC4853;
+pub const BTN_RED_BORDER: u32 = 0xFFA0A873;
+pub const BTN_RED_SHADOW: u32 = 0xCE3A4647;
+pub const BTN_CYAN_TOP: u32 = 0x1FBBD2;
+pub const BTN_CYAN_BOTTOM: u32 = 0x0D8EA3;
+pub const BTN_CYAN_HOVER_TOP: u32 = 0x2CCBDF;
+pub const BTN_CYAN_HOVER_BOTTOM: u32 = 0x15A0B6;
+pub const BTN_CYAN_BORDER: u32 = 0x93EEFA73;
+pub const BTN_GREEN_TOP: u32 = 0x25AE78;
+pub const BTN_GREEN_BOTTOM: u32 = 0x15895B;
+pub const BTN_GREEN_HOVER_TOP: u32 = 0x2DC288;
+pub const BTN_GREEN_HOVER_BOTTOM: u32 = 0x1B9E6B;
+pub const BTN_GREEN_BORDER: u32 = 0x96F0CD6B;
+/// 加载中（安装中）按钮：压暗蓝，与可点击的亮蓝区分。
+pub const BTN_LOADING_TOP: u32 = 0x3F74CC;
+pub const BTN_LOADING_BOTTOM: u32 = 0x2B5EB1;
+pub const BTN_LOADING_BORDER: u32 = 0x93BAFF59;
+
+/// 标签圆角 / 高度：与 `docs/detail-ui-preview.html` 保持一致。
+pub const TAG_H: f32 = 21.0;
+pub const TAG_R: f32 = 6.0;
+pub const STATUS_H: f32 = 23.0;
+pub const CHIP_H: f32 = 30.0;
 
 /// 给主题感知色附加 alpha，低 8 位保持透明度。
 pub const fn with_alpha(hex: u32, alpha: u8) -> u32 {
@@ -98,8 +211,8 @@ pub const FS_XL: f32 = 18.0;
 pub const SIDEBAR_W: f32 = 226.0;
 pub const HEADER_H: f32 = 52.0;
 /// 本地 / 在线模组页共用：详情卡宽度与列表间距，保证切页时宽度不跳。
-/// 右侧详情抽屉：占满整列高度，宽度收窄后把空间还给列表。
-pub const DETAIL_DRAWER_W: f32 = 360.0;
+/// 右侧详情抽屉：占满整列高度，加宽以容纳更舒展的 README / 译文阅读宽度。
+pub const DETAIL_DRAWER_W: f32 = 440.0;
 /// 插件独立页面顶部宿主返回栏高度（WebView 从它下方开始覆盖内容区）。
 /// 按钮 pt(14) + 高 32 = 46，余下 16px 作为按钮与插件内容之间的固定间距。
 pub const PLUGIN_WEB_BACK_H: f32 = 104.0;
@@ -212,6 +325,8 @@ fn silk_color(hex: u32) -> u32 {
         TEXT => 0xF7EDF0,
         TEXT_MUTED => 0xBCA4AB,
         TEXT_FAINT | TEXT_DISABLED => 0x866E76,
+        // 收藏按钮未收藏星标：冷蓝灰 → 丝之歌暖灰，避免暗红底上残留冷蓝。
+        FAV_STAR_IDLE => 0xA38B93,
         // 强调：冷蓝 → 亮红；hover/深/软 配套
         ACCENT => 0xF2544E,
         ACCENT_HOVER => 0xFF746E,
@@ -223,6 +338,7 @@ fn silk_color(hex: u32) -> u32 {
         VIOLET_SOFT => 0x3A1F17,
         CYAN => 0x72C6F2,
         CYAN_SOFT => 0x132836,
+        // 详情操作栏中性图标（RAIL_ICON）与 ACCENT 同值，随上面的 ACCENT 映射为丝之歌强调色。
         // 语义色：空洞骑士绿/金保持不变语义；丝之歌改用莓果粉 / 柔橙，去掉绿金紫。
         SUCCESS => 0xEC6F8E,
         SUCCESS_SOFT => 0x31171F,

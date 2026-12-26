@@ -3,6 +3,7 @@ use gpui::{
 };
 
 use crate::app::AppRoot;
+use crate::backend::mods;
 use crate::pages::detail::DetailSections;
 use crate::pages::local_common as common;
 use crate::state::{format_size, DetailTarget, OnlineInstallFilter};
@@ -14,36 +15,46 @@ impl AppRoot {
         let loading = self.state.online.loading;
         let loaded = !self.state.online.mods.is_empty();
         let total = self.state.online.mods.len();
-        let source = self.state.online.source.clone();
         let error = self.state.online.error.clone();
         let query = self.state.online.query.clone();
 
-        let rows_data: Vec<(String, String, String, String)> = self
+        let rows_data: Vec<(String, String, String, String, String, String)> = self
             .state
             .online_filtered()
             .into_iter()
             .map(|m| {
+                let size = self
+                    .state
+                    .online
+                    .sizes
+                    .get(&m.name)
+                    .copied()
+                    .map(format_size)
+                    .unwrap_or_else(|| "未知大小".to_string());
                 (
                     m.display_label(),
                     m.name.clone(),
                     m.name_cn.clone(),
                     m.tags.clone(),
+                    m.version.clone(),
+                    size,
                 )
             })
             .collect();
 
         // 707 个 Mod 全量建元素会拖慢滚动，这里用 gpui 的虚拟列表：
-        // 只构建视口内的行，行高固定 54。
-        let items: std::sync::Arc<Vec<(String, String, String, String)>> =
+        // 只构建视口内的行，行高固定 52。
+        let items: std::sync::Arc<Vec<(String, String, String, String, String, String)>> =
             std::sync::Arc::new(rows_data.clone());
         let row_source = items.clone();
         let online_scroll = self.online_scroll.clone();
         let base_scroll = online_scroll.0.borrow().base_handle.clone();
         let scroll_bounds = self.online_scroll_bounds.clone();
         let list = if items.is_empty() {
-            card()
+            div()
+                .flex()
+                .flex_col()
                 .id("online-list")
-                .p(px(6.))
                 .flex_1()
                 .min_h(px(0.))
                 .child(
@@ -63,9 +74,10 @@ impl AppRoot {
                 )
                 .into_any_element()
         } else {
-            card()
+            div()
+                .flex()
+                .flex_col()
                 .id("online-list")
-                .p(px(6.))
                 .flex_1()
                 .min_h(px(0.))
                 .child(
@@ -75,7 +87,7 @@ impl AppRoot {
                         cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                             let mut rows = Vec::with_capacity(range.len());
                             for index in range {
-                                let Some((_display, name, name_cn, tags)) =
+                                let Some((_display, name, name_cn, _tags, version, size)) =
                                     row_source.get(index)
                                 else {
                                     continue;
@@ -92,114 +104,148 @@ impl AppRoot {
                                 let task = this.state.online.tasks.get(name).cloned();
                                 let installed = this.state.installed_version(name);
                                 let update_to = this.state.online_update_for(name);
-                                // 收藏星标：下载态放进进度与暂停按钮之间，平时仍在安装按钮左边。
-                                let star_key = crate::state::AppState::hk_favorite_key(&name);
+                                let star_key = crate::state::AppState::hk_favorite_key(name);
                                 let is_fav = this.state.is_favorite(&star_key);
                                 let star_name = name.clone();
-                                let make_star = move |cx: &mut Context<Self>| -> AnyElement {
-                                    let clicked_key = star_name.clone();
-                                    btn_row_star(is_fav)
-                                        .id(("online-star", index))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let key = crate::state::AppState::hk_favorite_key(&clicked_key);
-                                            let label = if this.state.is_favorite(&key) { "已取消收藏" } else { "已收藏" };
-                                            match this.state.toggle_favorite(key) {
-                                                Ok(_) => this.state.log_info(label),
-                                                Err(e) => this.state.log_error(format!("收藏失败：{e}")),
+                                let outer_star: AnyElement = btn_row_star(is_fav)
+                                    .id(("online-star", index))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let key =
+                                            crate::state::AppState::hk_favorite_key(&star_name);
+                                        let label = if this.state.is_favorite(&key) {
+                                            "已取消收藏"
+                                        } else {
+                                            "已收藏"
+                                        };
+                                        match this.state.toggle_favorite(key) {
+                                            Ok(_) => this.state.log_info(label),
+                                            Err(e) => {
+                                                this.state.log_error(format!("收藏失败：{e}"))
                                             }
-                                            cx.notify();
-                                        }))
-                                        .flex_shrink_0()
-                                        .into_any_element()
-                                };
-                                let has_task = task.is_some();
-                                // 非下载态才在行尾放收藏星标；下载态星标收进操作区，
-                                // 不占额外间距，给进度和安装按钮留出宽度。
-                                let outer_star: AnyElement = make_star(cx);
-                                // 行内动作：装 / 更新 / 自己的进度和暂停取消按钮。
-                                // 按钮与「选中区」是兄弟节点（父子都挂 click 时
-                                // gpui 的嵌套行为不可靠，实测常只有一层能收到事件）。
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .into_any_element();
+                                // 行尾：状态胶囊 + 操作按钮，按下载 / 可更新 / 已安装 / 未安装切换。
                                 let action_id = ("online-row-action", index);
-                                let action: AnyElement = if let Some(task) = task {
+                                let side: AnyElement = if let Some(task) = task {
                                     let pause_key = name.clone();
                                     let cancel_key = name.clone();
+                                    let paused = task.paused;
+                                    let (pos, total) = this.state.online_task_position(&name);
                                     row()
                                         .gap(px(6.))
-                                        // 抽屉打开后列表变窄：整组操作区可收缩，
-                                        // 进度条让出宽度，保证最右「安装中」按钮始终完整可见。
-                                        .flex_initial()
-                                        .min_w(px(0.))
+                                        .flex_shrink_0()
                                         .items_center()
+                                        .child(status_download_pill(
+                                            name.clone(),
+                                            pos,
+                                            total,
+                                            task.percent(),
+                                        ))
                                         .child(
-                                            div()
-                                                .w(px(140.))
-                                                .min_w(px(0.))
-                                                .flex_shrink()
-                                                .child(task_progress(&task)),
+                                            btn_row_icon_only(if paused { "play" } else { "pause" })
+                                                .id(("online-pause", index))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_online_pause(
+                                                        pause_key.clone(),
+                                                        cx,
+                                                    );
+                                                })),
                                         )
                                         .child(
-                                            btn_row_icon(
-                                                if task.paused { "继续" } else { "暂停" },
-                                                if task.paused { "play" } else { "pause" },
-                                                Btn::Control,
-                                            )
-                                            .flex_shrink_0()
-                                            .id(("online-pause", index))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.toggle_online_pause(pause_key.clone(), cx);
-                                            })),
-                                        )
-                                        .child(
-                                            btn_row_icon("取消", "close", Btn::Control)
-                                                .flex_shrink_0()
+                                            btn_row_icon_only("close")
                                                 .id(("online-cancel", index))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.cancel_online(cancel_key.clone(), cx);
                                                 })),
                                         )
-                                        .child(make_star(cx))
                                         .child(
                                             btn_row_disabled("安装中", "download", true)
-                                                .flex_shrink_0()
                                                 .id(action_id),
                                         )
                                         .into_any_element()
-                                } else if update_to.is_some() {
-                                    btn_row_icon("更新", "refresh", Btn::Warning)
-                                        .id(action_id)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.install_online(index, cx);
-                                            cx.notify();
-                                        }))
+                                } else if let Some(update) = update_to.clone() {
+                                    let text = crate::state::version_transition(
+                                        installed.as_deref().unwrap_or(""),
+                                        Some(&update),
+                                    );
+                                    row()
+                                        .gap(px(8.))
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .child(status_dot_pill(
+                                            format!("可更新 {text}"),
+                                            Tone::Amber,
+                                        ))
+                                        .child(
+                                            btn_row_icon("更新", "refresh", Btn::Warning)
+                                                .id(action_id)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.install_online(index, cx);
+                                                    cx.notify();
+                                                })),
+                                        )
                                         .into_any_element()
-                                } else if installed.is_some() {
-                                    btn_row_icon("已安装", "check", Btn::Success)
-                                        .id(action_id)
+                                } else if let Some(installed_v) = installed.clone() {
+                                    let _ = installed_v;
+                                    row()
+                                        .gap(px(8.))
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .child(
+                                            crate::widgets::btn_row_disabled(
+                                                "已安装",
+                                                "check",
+                                                false,
+                                            )
+                                            .id(action_id),
+                                        )
                                         .into_any_element()
                                 } else {
-                                    btn_row_icon("安装", "download", Btn::Install)
-                                        .id(action_id)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.install_online(index, cx);
-                                            cx.notify();
-                                        }))
+                                    row()
+                                        .gap(px(8.))
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .child(
+                                            btn_row_icon("安装", "download", Btn::Install)
+                                                .id(action_id)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.install_online(index, cx);
+                                                    cx.notify();
+                                                })),
+                                        )
                                         .into_any_element()
                                 };
                                 let pick_name = name.clone();
+                                // 行与行之间留 6px 间隙（行卡片高 60 + 间隙 6 = 66）的独立圆角行卡片。
                                 rows.push(
-                                    row()
-                                        .id(("online-row", index))
+                                    col()
                                         .w_full()
-                                        .h(px(54.))
-                                        .px(px(10.))
-                                        .gap(px(10.))
-                                        .rounded(px(R_MD))
-                                        .when(selected, |d| {
-                                            d.bg(rgb(ACCENT_SOFT))
+                                        .h(px(66.))
+                                        .flex_shrink_0()
+                                        .pb(px(6.))
+                                        .child(
+                                            row()
+                                                .id(("online-row", index))
+                                                .relative()
+                                                .w_full()
+                                                .h(px(60.))
+                                                .px(px(10.))
+                                                .gap(px(10.))
+                                                .rounded(px(8.))
                                                 .border_1()
-                                                .border_color(rgb(ACCENT))
+                                                .border_color(rgb(BORDER))
+                                                .bg(rgb(PANEL))
+                                        .when(selected, |d| {
+                                            d.bg(rgb(ACCENT_SOFT)).border_color(rgb(ACCENT))
                                         })
-                                        .when(!selected, |d| d.hover(|s| s.bg(rgb(PANEL_HOVER))))
+                                        .when(!selected, |d| {
+                                            d.hover(|s| {
+                                                s.bg(rgb(PANEL_HOVER)).border_color(rgb(BORDER_STRONG))
+                                            })
+                                        })
+                                        .child(outer_star)
                                         .child(
                                             row()
                                                 .id(("online-row-pick", index))
@@ -207,60 +253,59 @@ impl AppRoot {
                                                 .min_w(px(0.))
                                                 .h_full()
                                                 .gap(px(10.))
+                                                .items_center()
                                                 .overflow_hidden()
                                                 .cursor_pointer()
                                                 .child(
                                                     col()
                                                         .flex_1()
                                                         .min_w(px(0.))
-                                                        .gap(px(2.))
+                                                        .gap(px(4.))
                                                         .child(
-                                                            div()
-                                                                .w_full()
-                                                                .text_size(px(FS_BASE))
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(rgb(TEXT))
-                                                                .overflow_hidden()
-                                                                .whitespace_nowrap()
-                                                                .text_ellipsis()
-                                                                .child(name.clone()),
+                                                            row()
+                                                                .gap(px(7.))
+                                                                .min_w(px(0.))
+                                                                .items_center()
+                                                                .child(
+                                                                    div()
+                                                                        .min_w(px(0.))
+                                                                        .text_size(px(13.))
+                                                                        .font_weight(
+                                                                            FontWeight::SEMIBOLD,
+                                                                        )
+                                                                        .text_color(rgb(TEXT))
+                                                                        .overflow_hidden()
+                                                                        .whitespace_nowrap()
+                                                                        .text_ellipsis()
+                                                                        .child(name.clone()),
+                                                                )
+                                                                .when(!cn.is_empty(), |r| {
+                                                                    r.child(
+                                                                        div()
+                                                                            .flex_shrink_0()
+                                                                            .text_size(px(11.5))
+                                                                            .text_color(rgb(
+                                                                                TEXT_FAINT,
+                                                                            ))
+                                                                            .whitespace_nowrap()
+                                                                            .child(cn.to_string()),
+                                                                    )
+                                                                }),
                                                         )
-                                                        .child(
-                                                            div()
-                                                                .w_full()
-                                                                .text_size(px(FS_XS))
-                                                                .text_color(rgb(TEXT_FAINT))
-                                                                .overflow_hidden()
-                                                                .whitespace_nowrap()
-                                                                .text_ellipsis()
-                                                                .child(cn.to_string()),
-                                                        ),
-                                                )
-                                                .when_some(update_to.clone(), |d, update| {
-                                                    let installed_for_badge = installed.clone();
-                                                    d.child(badge(
-                                                        crate::state::version_transition(
-                                                            installed_for_badge
-                                                                .as_deref()
-                                                                .unwrap_or(""),
-                                                            Some(&update),
-                                                        ),
-                                                        WARNING,
-                                                        WARNING_SOFT,
-                                                    ))
-                                                })
-                                                .child(
-                                                    div().flex_shrink_0().child({
-                                                        let mut tag_row = row().gap(px(4.));
-                                                        for value in tags.split(';') {
-                                                            let value = value.trim();
-                                                            if !value.is_empty() {
-                                                                tag_row = tag_row
-                                                                    .child(tag(value.to_string()));
+                                                        .child({
+                                                            let mut badge_row = row()
+                                                                .gap(px(5.))
+                                                                .flex_nowrap()
+                                                                .overflow_hidden();
+                                                            if !version.trim().is_empty() {
+                                                                badge_row = badge_row
+                                                                    .child(meta_version(format!(
+                                                                        "v{version}"
+                                                                    )))
+                                                                    .child(meta_sep());
                                                             }
-                                                        }
-                                                        tag_row
-                                                    }),
+                                                            badge_row.child(meta_size(size.clone()))
+                                                        }),
                                                 )
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     if let Some(idx) = this
@@ -270,13 +315,15 @@ impl AppRoot {
                                                         this.state.online.selected = idx;
                                                     }
                                                     this.state.toggle_detail(
-                                                        DetailTarget::HollowOnline(pick_name.clone()),
+                                                        DetailTarget::HollowOnline(
+                                                            pick_name.clone(),
+                                                        ),
                                                     );
                                                     cx.notify();
                                                 })),
                                         )
-                                        .when(!has_task, |d| d.child(outer_star))
-                                        .child(action)
+                                        .child(side),
+                                        )
                                         .into_any_element(),
                                 );
                             }
@@ -294,13 +341,6 @@ impl AppRoot {
         let active_filters = self.state.online_included_tags.len()
             + self.state.online_excluded_tags.len();
 
-        let status_text = if loading {
-            "拉取中…".to_string()
-        } else if !source.is_empty() {
-            format!("来源 {source} · {total} 个")
-        } else {
-            "尚未拉取".to_string()
-        };
         div()
             .id("online-page")
             .size_full()
@@ -333,45 +373,47 @@ impl AppRoot {
                                     .gap(px(8.))
                                     .items_center()
                                     .child(
-                                        btn_toolbar_icon(
-                                            format!("排序：{}  ▾", self.state.online_sort.label()),
-                                            "sliders",
-                                        )
-                                        .id("btn-online-sort")
-                                        .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
-                                            let pos = event.position();
-                                            this.state.dropdown_origin = Some(gpui::point(
-                                                pos.x - px(88.),
-                                                pos.y + px(20.),
-                                            ));
-                                            this.state.online_sort_open = !this.state.online_sort_open;
-                                            this.state.local_sort_open = false;
-                                            this.state.online_filter_open = false;
-                                            cx.notify();
-                                        })),
+                                        btn_sort_small(self.state.online_sort.label())
+                                            .id("btn-online-sort")
+                                            .on_click(cx.listener(
+                                                |this, event: &gpui::ClickEvent, _, cx| {
+                                                    let pos = event.position();
+                                                    this.state.dropdown_origin =
+                                                        Some(gpui::point(
+                                                            pos.x - px(88.),
+                                                            pos.y + px(20.),
+                                                        ));
+                                                    this.state.online_sort_open =
+                                                        !this.state.online_sort_open;
+                                                    this.state.local_sort_open = false;
+                                                    this.state.online_filter_open = false;
+                                                    cx.notify();
+                                                },
+                                            )),
                                     )
-                                    .child(
-                                        btn_toolbar_icon(
-                                            if active_filters == 0 {
-                                                "筛选  ▾".to_string()
-                                            } else {
-                                                format!("筛选 {}  ▾", active_filters)
+                                    .child({
+                                        let mut filter_btn = btn_toolbar_icon("筛选", "box")
+                                            .id("btn-online-filter");
+                                        if active_filters > 0 {
+                                            filter_btn = filter_btn.child(
+                                                toolbar_count_pill(active_filters),
+                                            );
+                                        }
+                                        filter_btn.on_click(cx.listener(
+                                            |this, event: &gpui::ClickEvent, _, cx| {
+                                                let pos = event.position();
+                                                this.state.dropdown_origin = Some(gpui::point(
+                                                    pos.x - px(120.),
+                                                    pos.y + px(20.),
+                                                ));
+                                                this.state.online_filter_open =
+                                                    !this.state.online_filter_open;
+                                                this.state.local_sort_open = false;
+                                                this.state.online_sort_open = false;
+                                                cx.notify();
                                             },
-                                            "box",
-                                        )
-                                        .id("btn-online-filter")
-                                        .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
-                                            let pos = event.position();
-                                            this.state.dropdown_origin = Some(gpui::point(
-                                                pos.x - px(120.),
-                                                pos.y + px(20.),
-                                            ));
-                                            this.state.online_filter_open = !this.state.online_filter_open;
-                                            this.state.local_sort_open = false;
-                                            this.state.online_sort_open = false;
-                                            cx.notify();
-                                        })),
-                                    )
+                                        ))
+                                    })
                                     .child(
                                         btn_favorite(
                                             self.state.favorites_only,
@@ -394,15 +436,12 @@ impl AppRoot {
                                             cx.notify();
                                         })),
                                     )
-                                    .child(badge(
-                                        if loading {
-                                            format!("{total} · 拉取中")
-                                        } else {
-                                            format!("{total} 个")
-                                        },
-                                        ACCENT,
-                                        ACCENT_SOFT,
-                                    )),
+                                    .child(div().flex_1())
+                                    .child(faint(if loading {
+                                        format!("{total} · 拉取中…")
+                                    } else {
+                                        format!("共 {total} 个")
+                                    })),
                             ),
                     )
                     .child(
@@ -415,35 +454,58 @@ impl AppRoot {
                             .child(
                                 row()
                                     .gap(px(10.))
-                                    .flex_wrap()
+                                    .flex_nowrap()
                                     .items_center()
                                     .child(icon("box", 17., ACCENT))
                                     .child(title("模组列表"))
                                     // 与本地模组页一致：安装状态横排标签紧跟在标题右侧。
-                                    .child({
+                                    .child(div().min_w(px(0.)).flex_shrink().overflow_hidden().child({
                                         let labels = self.state.online_install_labels();
+                                        let counts = self.state.online_install_counts();
                                         let current = self.state.online_install_filter;
-                                        let mut chips = row().gap(px(2.));
+                                        let mut chips = row().gap(px(6.));
                                         for (index, (value, label)) in OnlineInstallFilter::ALL
                                             .iter()
                                             .zip(labels)
                                             .enumerate()
                                         {
                                             let value = *value;
+                                            let text = label
+                                                .split(' ')
+                                                .next()
+                                                .unwrap_or(label.as_str())
+                                                .to_string();
+                                            let dot = match value {
+                                                OnlineInstallFilter::All => None,
+                                                OnlineInstallFilter::Installed => {
+                                                    Some(Tone::Green)
+                                                }
+                                                OnlineInstallFilter::NotInstalled => {
+                                                    Some(Tone::Neutral)
+                                                }
+                                                OnlineInstallFilter::Outdated => {
+                                                    Some(Tone::Amber)
+                                                }
+                                            };
                                             chips = chips.child(
-                                                chip(label, current == value)
-                                                    .id(("online-install-chip", index))
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            this.state.online_install_filter = value;
-                                                            this.state.online.selected = 0;
-                                                            cx.notify();
-                                                        },
-                                                    )),
+                                                filter_chip(
+                                                    &text,
+                                                    counts[index],
+                                                    current == value,
+                                                    dot,
+                                                )
+                                                .id(("online-install-chip", index))
+                                                .on_click(cx.listener(
+                                                    move |this, _, _, cx| {
+                                                        this.state.online_install_filter = value;
+                                                        this.state.online.selected = 0;
+                                                        cx.notify();
+                                                    },
+                                                )),
                                             );
                                         }
                                         chips
-                                    }),
+                                    })),
                             )
                             .child(
                                 div()
@@ -461,8 +523,7 @@ impl AppRoot {
                                         scroll_bounds,
                                         self.online_scrollbar_drag.clone(),
                                     )),
-                            )
-                            .child(row().child(faint(status_text))),
+                            ),
                     )
                     .when(!error.is_empty(), |d| {
                         d.child(
@@ -492,15 +553,12 @@ impl AppRoot {
             return DetailSections {
                 body: common::empty_detail("Mod 已下架", "它不在当前在线目录里了。")
                     .into_any_element(),
-                actions: div().into_any_element(),
+                rail: div().into_any_element(),
+                translate: div().into_any_element(),
+                note_entry: div().into_any_element(),
             };
         };
         let name = item.name.clone();
-        let selected_index = self
-            .state
-            .online_filtered_index_of(&name)
-            .or_else(|| self.state.online_index_of(&name))
-            .unwrap_or(0);
         let cn_name = if item.name_cn.is_empty() || item.name_cn == item.name {
             "未收录中文名".to_string()
         } else {
@@ -535,15 +593,6 @@ impl AppRoot {
                     "未知大小".to_string()
                 }
             });
-        let can_install = self.state.version.ok && !self.state.game_path.is_empty();
-        let install_disabled_hint = if self.state.game_path.is_empty() {
-            "先选择游戏目录"
-        } else if !self.state.version.ok {
-            "版本不符，无法更新"
-        } else {
-            ""
-        };
-
         // 与丝之歌详情一致：分隔线 + section_head + badge 芯片，不再用竖排圆点列表。
         let mut deps_row = col().w_full().gap(px(6.));
         if !item.dependencies.is_empty() {
@@ -649,6 +698,53 @@ impl AppRoot {
             _ => String::new(),
         };
 
+        let mut header_tags = row().gap(px(5.)).flex_wrap();
+        for value in item.tags.split(';') {
+            let value = value.trim();
+            if !value.is_empty() {
+                header_tags = header_tags.child(category_tag(value.to_string()));
+            }
+        }
+        header_tags = header_tags
+            .child(tag_version(if version.is_empty() {
+                "版本未知".to_string()
+            } else {
+                format!("v{version}")
+            }))
+            .child(tag_size(size.clone()));
+
+        let mut status_row = row().gap(px(5.)).flex_wrap();
+        if let Some(task) = task.as_ref() {
+            let (pos, total) = self.state.online_task_position(&name);
+            status_row = status_row.child(status_download_pill(
+                name.clone(),
+                pos,
+                total,
+                task.percent(),
+            ));
+        } else if let Some(update) = update_to.clone() {
+            let text = crate::state::version_transition(
+                installed.as_deref().unwrap_or(""),
+                Some(&update),
+            );
+            status_row = status_row.child(status_dot_pill(format!("可更新 {text}"), Tone::Amber));
+            if let Some(installed_v) = installed.clone() {
+                let label = if installed_v.trim().is_empty() {
+                    "已安装".to_string()
+                } else {
+                    format!("已安装 v{installed_v}")
+                };
+                status_row = status_row.child(status_check_pill(label));
+            }
+        } else if let Some(installed_v) = installed.clone() {
+            let label = if installed_v.trim().is_empty() {
+                "已安装".to_string()
+            } else {
+                format!("已安装 v{installed_v}")
+            };
+            status_row = status_row.child(status_check_pill(label));
+        }
+
         let body = col()
             .w_full()
             .min_w(px(0.))
@@ -674,33 +770,11 @@ impl AppRoot {
                             .text_color(rgb(TEXT_FAINT))
                             .child(cn_name),
                     )
-                    .child(
-                        row()
-                            .gap(px(5.))
-                            .flex_wrap()
-                            .child(badge(
-                                if version.is_empty() {
-                                    "版本未知".to_string()
-                                } else {
-                                    format!("v{version}")
-                                },
-                                ACCENT_HOVER,
-                                ACCENT_SOFT,
-                            ))
-                            .when(installed.is_some(), |d| {
-                                d.child(badge("已安装", INSTALLED_FG, INSTALLED_BG))
-                            })
-                            .when(update_to.is_some(), |d| {
-                                let update = update_to.clone().unwrap_or_default();
-                                let text = crate::state::version_transition(
-                                    installed.as_deref().unwrap_or(""),
-                                    Some(&update),
-                                );
-                                d.child(badge(format!("有更新 {text}"), WARNING, WARNING_SOFT))
-                            })
-                            .child(badge(format!("大小 {size}"), TEAL, TEAL_SOFT)),
-                    ),
+                    .child(header_tags),
             )
+            .child(divider())
+            .child(status_row)
+            .child(divider())
             .child(description_box(if summary.is_empty() {
                 "这个 Mod 没有填写简介。".to_string()
             } else {
@@ -713,159 +787,106 @@ impl AppRoot {
             .child(readme_body);
 
         let translate_name = name.clone();
-        let actions = col()
-            .w_full()
-            .gap(px(8.))
-            .child(
-                row()
-                    .id("hollow-detail-auto-translate")
-                    .h(px(28.))
-                    .gap(px(8.))
-                    .items_center()
-                    .cursor_pointer()
-                    .px(px(2.))
-                    .rounded(px(R_SM))
-                    .hover(|s| s.bg(rgb(RAISED)))
-                    .child(filter_checkbox(auto_translate))
-                    .child(
-                        div()
-                            .text_size(px(FS_SM))
-                            .text_color(rgb(if auto_translate { SUCCESS } else { TEXT_MUTED }))
-                            .child("总是打开一键翻译"),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_hollow_detail_auto_translate(cx);
-                    })),
-            )
-            .child(if let Some(task) = task {
-                let pause_key = item.name.clone();
-                let cancel_key = item.name.clone();
-                let paused = task.paused;
-                col()
-                    .gap(px(6.))
-                    .child(task_progress(&task))
-                    .child(
-                        row()
-                            .gap(px(6.))
-                            .items_center()
-                            .child(div().flex_1())
-                            .child(
-                                btn_icon(
-                                    if paused { "继续" } else { "暂停" },
-                                    if paused { "play" } else { "pause" },
-                                    Btn::Control,
-                                )
-                                .flex_1()
-                                .h(px(34.))
-                                .rounded(px(7.))
-                                .id("online-detail-pause")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.toggle_online_pause(pause_key.clone(), cx);
-                                })),
-                            )
-                            .child(
-                                btn_icon("取消", "close", Btn::Control)
-                                    .flex_1()
-                                    .h(px(34.))
-                                    .rounded(px(7.))
-                                    .id("online-detail-cancel")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.cancel_online(cancel_key.clone(), cx);
-                                    })),
-                            ),
-                    )
-                    .into_any_element()
-            } else if let Some(update) = update_to.clone() {
-                if can_install {
-                    btn_icon(format!("更新到 v{update}"), "download", Btn::Warning)
-                        .h(px(34.))
-                        .rounded(px(7.))
-                        .w_full()
-                        .id("online-detail-install")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.install_online(selected_index, cx);
-                            cx.notify();
-                        }))
-                        .into_any_element()
-                } else {
-                    btn_disabled_icon(install_disabled_hint, "download")
-                        .h(px(34.))
-                        .rounded(px(7.))
-                        .w_full()
-                        .id("online-detail-install")
-                        .into_any_element()
-                }
-            } else if installed.is_some() {
-                btn_icon("已安装", "check", Btn::Success)
-                    .h(px(34.))
-                    .rounded(px(7.))
-                    .w_full()
-                    .id("online-detail-install")
-                    .into_any_element()
-            } else if can_install {
-                let install_index = selected_index;
-                btn_icon("安装", "download", Btn::Install)
-                    .h(px(34.))
-                    .rounded(px(7.))
-                    .w_full()
-                    .id("online-detail-install")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.install_online(install_index, cx);
-                        cx.notify();
-                    }))
-                    .into_any_element()
-            } else {
-                btn_disabled_icon(install_disabled_hint, "download")
-                    .h(px(34.))
-                    .rounded(px(7.))
-                    .w_full()
-                    .id("online-detail-install")
-                    .into_any_element()
-            })
-            .when(!repository.is_empty(), |actions| {
-                let repo = repository.clone();
-                actions.child(
-                    btn_icon("在 GitHub 打开", "external", Btn::Subtle)
-                        .h(px(34.))
-                        .rounded(px(7.))
-                        .w_full()
-                        .id("online-detail-open")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Err(e) = crate::backend::launch::open_url_direct(&repo) {
-                                this.state.log_error(e);
-                            }
-                            cx.notify();
-                        })),
-                )
-            })
-            .child(
-                btn_icon(
-                    if readme_translating {
-                        "翻译中…".to_string()
-                    } else if showing_readme_translated {
-                        "显示原文".to_string()
-                    } else {
-                        "一键翻译".to_string()
-                    },
-                    "sparkle",
-                    Btn::Subtle,
-                )
-                .h(px(34.))
-                .rounded(px(7.))
-                .w_full()
-                .id("hollow-detail-translate")
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.toggle_hollow_detail_translate(
-                        translate_name.clone(),
-                        translate_body.clone(),
+        let hovered = self.detail_rail_hover;
+        let translate_hovered = self.detail_translate_open();
+        let mut rail = row().gap(px(6.)).items_center();
+        if let Some(task) = task {
+            let pause_key = item.name.clone();
+            let cancel_key = item.name.clone();
+            let paused = task.paused;
+            rail = rail
+                .child(
+                    common::detail_rail_button(
                         cx,
-                    );
-                })),
-            );
+                        hovered,
+                        "online-detail-pause",
+                        if paused { "继续下载" } else { "暂停下载" },
+                        if paused { "play" } else { "pause" },
+                        RailKind::Normal,
+                        false,
+                        false,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_online_pause(pause_key.clone(), cx);
+                    })),
+                )
+                .child(
+                    common::detail_rail_button(
+                        cx,
+                        hovered,
+                        "online-detail-cancel",
+                        "取消下载",
+                        "close",
+                        RailKind::Danger,
+                        false,
+                        false,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.cancel_online(cancel_key.clone(), cx);
+                    })),
+                );
+        } else {
+            let github_btn = if repository.trim().is_empty() {
+                common::detail_rail_button(
+                    cx,
+                    hovered,
+                    "online-detail-open",
+                    "GitHub",
+                    "github",
+                    RailKind::Normal,
+                    true,
+                    false,
+                )
+                .opacity(0.55)
+            } else {
+                let repo = repository.clone();
+                common::detail_rail_button(
+                    cx,
+                    hovered,
+                    "online-detail-open",
+                    "GitHub",
+                    "github",
+                    RailKind::Normal,
+                    true,
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Err(e) = crate::backend::launch::open_url_direct(&repo) {
+                        this.state.log_error(e);
+                    }
+                    cx.notify();
+                }))
+            };
+            rail = rail.child(github_btn);
+        }
+        let translate = common::detail_translate_rail(
+            cx,
+            common::TranslateRailState {
+                hovered: translate_hovered,
+                translating: readme_translating,
+                showing_translated: showing_readme_translated,
+                auto: auto_translate,
+                pos: self.detail_translate_pos.unwrap_or_else(|| {
+                    common::default_translate_pos(self.detail_viewport_h)
+                }),
+            },
+            move |this, cx| {
+                this.toggle_hollow_detail_translate(
+                    translate_name.clone(),
+                    translate_body.clone(),
+                    cx,
+                );
+            },
+            |this, cx| {
+                this.toggle_hollow_detail_auto_translate(cx);
+            },
+        );
 
         DetailSections {
             body: body.into_any_element(),
-            actions: actions.into_any_element(),
+            rail: rail.into_any_element(),
+            translate,
+            note_entry: div().into_any_element(),
         }
     }
 }
@@ -877,31 +898,34 @@ mod tests {
         let src = include_str!("online.rs");
         let code = src.split("#[cfg(test)]").next().unwrap_or(src);
         let start = code
-            .find("let action: AnyElement = if let Some(task) = task")
+            .find("let side: AnyElement = if let Some(task) = task")
             .expect("应有下载态操作区");
         let end = code[start..]
-            .find("} else if update_to.is_some()")
+            .find("} else if let Some(update) = update_to.clone()")
             .map(|offset| start + offset)
             .unwrap_or(code.len());
         let block = &code[start..end];
-        let progress = block.find("task_progress").expect("下载态应有进度");
-        let pause = block.find("if task.paused").expect("下载态应有暂停按钮");
+        let progress = block
+            .find("status_download_pill(")
+            .expect("下载态应有进度状态胶囊");
+        let pause = block.find("if paused").expect("下载态应有暂停按钮");
         let cancel = block
-            .find("btn_row_icon(\"取消\", \"close\", Btn::Control)")
+            .find("btn_row_icon_only(\"close\")")
             .expect("下载态应有取消按钮");
-        let star = block
-            .find("make_star(cx)")
-            .expect("下载态收藏星标应在操作区内");
         let installing = block
             .find("btn_row_disabled(\"安装中\", \"download\", true)")
             .expect("最右按钮应改为安装中");
         assert!(
-            progress < pause && pause < cancel && cancel < star && star < installing,
-            "暂停/取消须在收藏左边，安装中按钮保持在最右，不影响右侧布局"
+            progress < pause && pause < cancel && cancel < installing,
+            "下载态应为 进度胶囊 → 暂停 → 取消 → 安装中"
         );
+        let row_at = code.find(".id((\"online-row\", index))").unwrap();
+        let row = &code[row_at..row_at + 4500];
         assert!(
-            block.contains(".w(px(140.))"),
-            "进度区须留足宽度，阶段文字不能被截断"
+            row.contains(".child(outer_star)")
+                && row.find(".child(outer_star)").unwrap()
+                    < row.find(".child(side)").unwrap_or(row.len()),
+            "收藏星标固定在行首，行尾为状态 + 操作"
         );
     }
 
@@ -921,7 +945,7 @@ mod tests {
             .find(".child(outer_star)")
             .expect("列表行应有收藏星标");
         let after = &code[star_at..];
-        let install_at = after.find(".child(action)").expect("星标后应紧跟安装按钮");
+        let install_at = after.find(".child(side)").expect("星标后应有行尾操作区");
         assert!(
             !after[..install_at].contains("div().w(px("),
             "间距由行外壳 gap 统一提供，不能再夹占位 div"
@@ -938,8 +962,9 @@ mod tests {
         );
         assert!(
             code.contains("online_toolbar()")
-                && code.contains(".child(badge("),
-            "工具栏应与丝之歌同款：搜索独占一行，第二行带数量徽章"
+                && code.contains("btn_sort_small(")
+                && code.contains("filter_chip("),
+            "工具栏应与丝之歌同款：搜索独占一行，第二行排序 / 筛选 / 刷新 / 数量"
         );
         let detail_start = code
             .find("pub(crate) fn hollow_online_detail(")
@@ -955,7 +980,7 @@ mod tests {
             "空洞骑士在线页不应再有全部/已安装/有更新三项状态筛选"
         );
         assert!(
-            code.contains("btn_icon(")
+            code.contains("btn_toolbar_icon(")
                 && code.contains("if loading { \"拉取中…\" } else { \"刷新数据\" },")
                 && code.contains("\"refresh\",")
                 && !code.contains("btn(\"刷新数据\""),
@@ -980,10 +1005,10 @@ mod tests {
         assert!(
             code.contains("online-install-chip")
                 && code.contains("online_install_labels()")
-                && code.contains("chip(label, current == value)")
+                && code.contains("filter_chip(")
                 && !code.contains("btn-online-install-filter")
                 && !code.contains("faint(format!(\"{} / {total}\", rows_data.len()))"),
-            "模组列表右侧应是和本地页同款的横排安装状态标签，不再是下拉或 x/total 文本"
+            "模组列表应是和本地页同款的筛选胶囊，不再是下拉或 x/total 文本"
         );
         let title_at = code
             .find("title(\"模组列表\")")
@@ -1090,19 +1115,29 @@ mod tests {
                 && !detail.contains("\"README 文档\""),
             "README 不能再靠点击按钮弹窗"
         );
+        for banned in [
+            "online-detail-install",
+            "online-detail-folder",
+            "online-detail-config",
+            "note_entry_button",
+            "更新到 v",
+            "RailKind::Amber",
+            "RailKind::Blue",
+            "\"安装\"",
+        ] {
+            assert!(
+                !detail.contains(banned),
+                "详情底部操作栏不再放安装/更新按钮（只在模组列表页）: {banned}"
+            );
+        }
         for needle in [
             ".w_full()",
-            "btn_icon(\"安装\", \"download\", Btn::Install)",
-            "btn_icon(format!(\"更新到 v{update}\"), \"download\", Btn::Warning)",
-            "btn_icon(\"已安装\", \"check\", Btn::Success)",
-            ".id(\"online-detail-install\")",
-            "btn_icon(\"在 GitHub 打开\", \"external\", Btn::Subtle)",
-            ".id(\"online-detail-open\")",
+            "common::detail_rail_button(",
+            "\"online-detail-open\"",
+            "\"github\"",
             "crate::backend::launch::open_url_direct(&repo)",
-            "id(\"hollow-detail-auto-translate\")",
-            "总是打开一键翻译",
+            "common::detail_translate_rail(",
             "toggle_hollow_detail_auto_translate(cx)",
-            "id(\"hollow-detail-translate\")",
             "toggle_hollow_detail_translate(",
         ] {
             assert!(detail.contains(needle), "详情按钮应复刻丝之歌整行样式: {needle}");

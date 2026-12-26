@@ -13,7 +13,7 @@ use gpui::{
     div, img, linear_color_stop, linear_gradient, prelude::*, px, AnyElement, App, BoxShadow,
     ClipboardEntry, ClipboardItem, Context, CursorStyle, Div, Entity, ExternalPaths, FocusHandle,
     Focusable, FontStyle, FontWeight, ImageFormat, IntoElement, MouseMoveEvent, ObjectFit, Point,
-    Pixels, Render, ScrollHandle, StrikethroughStyle, StyledText, TextRun,
+    Pixels, Render, ScrollHandle, Stateful, StrikethroughStyle, StyledText, TextRun,
     UniformListScrollHandle, UnderlineStyle, Window, WindowHandle,
 };
 
@@ -35,7 +35,7 @@ use crate::text_field::TextField;
 use crate::theme::*;
 use crate::widgets::*;
 
-pub const APP_VERSION: &str = "2.7.0";
+pub const APP_VERSION: &str = "2.8.0";
 
 /// 暂时隐藏所有夸克登录入口；以后需要恢复时改成 `true` 即可，登录实现保持原样。
 pub(crate) const QUARK_LOGIN_UI_ENABLED: bool = false;
@@ -254,6 +254,19 @@ pub fn bind_ctrl_a(cx: &mut App, window: &WindowHandle<AppRoot>) {
             && root.read(cx).note_image_viewer.is_some()
         {
             let _ = root.update(cx, |this, cx| this.close_note_image_viewer(cx));
+            cx.stop_propagation();
+            return;
+        }
+
+        // 详情笔记抽屉：Esc 先关原图查看器，再关抽屉（笔记编辑器打开时让编辑器自己处理）。
+        if stroke.key.eq_ignore_ascii_case("escape")
+            && root.read(cx).note_drawer_open
+            && root.read(cx).state.note_editor.is_none()
+        {
+            let _ = root.update(cx, |this, cx| {
+                this.note_drawer_open = false;
+                cx.notify();
+            });
             cx.stop_propagation();
             return;
         }
@@ -578,6 +591,10 @@ pub struct AppRoot {
     pub note_image_viewer: Option<(String, (u32, u32))>,
     /// 笔记编辑弹窗图片单行横向滚动的位置。
     pub note_image_scroll: ScrollHandle,
+    /// 详情右侧笔记抽屉是否打开（右上角「笔记」按钮 / 遮罩 / Esc 控制）。
+    pub note_drawer_open: bool,
+    /// 笔记抽屉正文的滚动位置。
+    pub note_drawer_scroll: ScrollHandle,
     /// 当前原图查看器展示的是开发者赞赏码：只显示图片本体，不显示尺寸小字/按钮。
     pub note_viewer_is_reward: bool,
     /// 本地模组列表左键按下位置：指针移动超过阈值才进入拖拽，避免手抖把刚打开的详情关闭。
@@ -634,6 +651,20 @@ pub struct AppRoot {
     pub detail_scroll_bounds: ScrollHandle,
     pub detail_scrollbar_drag: Arc<Mutex<Option<ScrollbarDrag>>>,
     pub detail_scroll_target: Option<DetailTarget>,
+    /// 详情右侧悬浮操作栏当前悬停的按钮 key；None 表示全部收起。
+    pub detail_rail_hover: Option<&'static str>,
+    /// 详情左下角翻译热区是否悬停；true 时整个「译」按钮与总是翻译开关滑出。
+    pub detail_translate_hover: bool,
+    /// 翻译按钮拖动后的停靠位置 (left, bottom)，None 表示默认贴左边缘居中。
+    pub detail_translate_pos: Option<(f32, f32)>,
+    /// 正在拖动翻译按钮时的起点记录：(鼠标 x, 鼠标 y, 起始 left, 起始 bottom)。
+    pub detail_translate_drag: Option<(f32, f32, f32, f32)>,
+    /// 本次按下是否已移动超过阈值（用于区分拖动与点击）。
+    pub detail_translate_moved: bool,
+    /// 翻译按钮被拖动过后保持完整按钮展开。
+    pub detail_translate_pinned: bool,
+    /// 当前窗口高度，用于计算翻译按钮默认居中位置与拖动边界。
+    pub detail_viewport_h: f32,
     pub silk_local_scroll: ScrollHandle,
     pub silk_local_scroll_bounds: ScrollHandle,
     pub silk_scrollbar_drag: Arc<Mutex<Option<ScrollbarDrag>>>,
@@ -648,20 +679,6 @@ pub struct AppRoot {
     pub silk_images: Arc<Mutex<HashMap<String, Arc<gpui::Image>>>>,
     /// 正在下载中的图标：避免列表刷新/点击详情时同一张图重复入队。
     pub silk_images_inflight: Arc<Mutex<std::collections::HashSet<String>>>,
-    /// 精彩视频页：搜索框、投稿弹窗输入框、滚动句柄与封面图缓存。
-    pub video_search: Entity<TextField>,
-    pub video_url_field: Entity<TextField>,
-    pub video_title_field: Entity<TextField>,
-    pub video_new_category_field: Entity<TextField>,
-    pub video_contact_field: Entity<TextField>,
-    pub videos_scroll: ScrollHandle,
-    /// 视频卡片标题悬停时的完整标题浮层与光标位置（窗口坐标）。
-    pub video_title_hovered: Option<String>,
-    pub video_title_hover_pos: Option<Point<Pixels>>,
-    pub video_covers: Arc<Mutex<HashMap<String, Arc<gpui::Image>>>>,
-    pub video_covers_inflight: Arc<Mutex<HashSet<String>>>,
-    /// 下载失败过的封面：记住后不再每帧重试（刷新视频列表时清空）。
-    pub video_covers_failed: Arc<Mutex<HashSet<String>>>,
     /// 取消扫码登录：后台轮询每 2 秒看一次这个标记
     pub login_cancel: Arc<AtomicBool>,
     /// 底部日志坞的可选中文本视图
@@ -758,35 +775,6 @@ impl AppRoot {
         })
         .detach();
 
-        let video_search = cx.new(|cx| {
-            TextField::new("搜索视频关键词", cx).with_right_padding(px(30.))
-        });
-        cx.observe(&video_search, |this, field, cx| {
-            let query = field.read(cx).content();
-            if this.state.video_query == query {
-                return;
-            }
-            this.state.video_query = query;
-            this.state.video_limit = 8;
-            cx.notify();
-        })
-        .detach();
-        let video_url_field = cx.new(|cx| {
-            TextField::new("粘贴视频链接，或直接输入 BV 号", cx)
-        });
-        cx.observe(&video_url_field, |this, _, cx| {
-            if this.state.video_submit_meta.is_some() || this.state.video_submit_error.is_some() {
-                this.state.video_submit_meta = None;
-                this.state.video_submit_error = None;
-                cx.notify();
-            }
-        })
-        .detach();
-        let video_title_field = cx.new(|cx| TextField::new("视频标题（自动获取，可修改）", cx));
-        let video_new_category_field = cx.new(|cx| TextField::new("输入想申请的新分类名称", cx));
-        let video_contact_field =
-            cx.new(|cx| TextField::new("联系方式（选填，QQ / 邮箱 / B站昵称）", cx));
-
         // 先把旧版散落在下载目录根部的元数据缓存搬进各自的 cache/，再加载缓存。
         config::migrate_cache_files();
         let mut state = AppState::load();
@@ -835,6 +823,8 @@ impl AppRoot {
             plugin_web_instance: 0,
             note_image_viewer: None,
             note_image_scroll: ScrollHandle::default(),
+            note_drawer_open: false,
+            note_drawer_scroll: ScrollHandle::default(),
             note_viewer_is_reward: false,
             local_drag_origin: None,
             silk_local_readmes: HashMap::new(),
@@ -869,6 +859,13 @@ impl AppRoot {
             detail_scroll_bounds: ScrollHandle::default(),
             detail_scrollbar_drag: Arc::new(Mutex::new(None)),
             detail_scroll_target: None,
+            detail_rail_hover: None,
+            detail_translate_hover: false,
+            detail_translate_pos: None,
+            detail_translate_drag: None,
+            detail_translate_moved: false,
+            detail_translate_pinned: false,
+            detail_viewport_h: 900.0,
             silk_local_scroll: ScrollHandle::default(),
             silk_local_scroll_bounds: ScrollHandle::default(),
             silk_scrollbar_drag: Arc::new(Mutex::new(None)),
@@ -879,17 +876,6 @@ impl AppRoot {
             online_filter_scrollbar_drag: Arc::new(Mutex::new(None)),
             silk_images: Arc::new(Mutex::new(HashMap::new())),
             silk_images_inflight: Arc::new(Mutex::new(std::collections::HashSet::new())),
-            video_search,
-            video_url_field,
-            video_title_field,
-            video_new_category_field,
-            video_contact_field,
-            videos_scroll: ScrollHandle::default(),
-            video_title_hovered: None,
-            video_title_hover_pos: None,
-            video_covers: Arc::new(Mutex::new(HashMap::new())),
-            video_covers_inflight: Arc::new(Mutex::new(HashSet::new())),
-            video_covers_failed: Arc::new(Mutex::new(HashSet::new())),
             login_cancel: Arc::new(AtomicBool::new(false)),
             log_view,
             log_scroll: ScrollHandle::default(),
@@ -1007,8 +993,6 @@ impl AppRoot {
         }
         // 通知中心：后台静默拉取公告，失败保留本地缓存、不打扰用户。
         self.refresh_notices(cx);
-        // 精彩视频：后台静默拉取云端分类与视频列表，缺失元数据自动抓取补全。
-        self.refresh_videos(cx);
     }
 
     /// 后台静默拉取通知中心公告；拉取失败保持现状（缓存或空列表）。
@@ -2560,12 +2544,16 @@ impl AppRoot {
         let task = DownloadTask {
             label: label.clone(),
             stage: "准备下载…".to_string(),
+            current: item.name.clone(),
             done: 0,
             total: item.size,
             paused: false,
             control: control.clone(),
         };
         self.state.silk.tasks.insert(key.clone(), task);
+        if !self.state.silk.task_order.contains(&key) {
+            self.state.silk.task_order.push(key.clone());
+        }
         self.state.silk.installing = Some(label);
         self.state.silk.stage = "准备下载…".to_string();
         self.state.silk.progress = None;
@@ -2632,6 +2620,9 @@ impl AppRoot {
                             if let Some(task) = this.state.silk.tasks.get_mut(&task_key) {
                                 if msg.level == crate::backend::MsgLevel::Info {
                                     task.stage = msg.text.clone();
+                                    if let Some(name) = crate::state::download_item_name(&msg.text) {
+                                        task.current = name;
+                                    }
                                 }
                             }
                             this.state.push_msg(msg);
@@ -2653,6 +2644,7 @@ impl AppRoot {
                         }
                         SilkEvent::Done(task_key, result) => {
                             let label = this.state.silk.tasks.remove(&task_key).map(|t| t.label);
+                            this.state.silk.task_order.retain(|k| k != &task_key);
                             if this.state.silk.tasks.is_empty() {
                                 this.state.silk.installing = None;
                                 this.state.silk.progress = None;
@@ -3682,12 +3674,16 @@ impl AppRoot {
         let task = DownloadTask {
             label: label.clone(),
             stage: "准备中…".to_string(),
+            current: target.display_name().to_string(),
             done: 0,
             total: *self.state.online.sizes.get(&target.name).unwrap_or(&0),
             paused: false,
             control: control.clone(),
         };
         self.state.online.tasks.insert(target.name.clone(), task);
+        if !self.state.online.task_order.contains(&target.name) {
+            self.state.online.task_order.push(target.name.clone());
+        }
         self.state.online.installing = Some(label);
         self.state.online.stage = "准备中…".to_string();
         self.state.online.progress = None;
@@ -3728,6 +3724,9 @@ impl AppRoot {
                             if let Some(task) = this.state.online.tasks.get_mut(&task_key) {
                                 if msg.level == crate::backend::MsgLevel::Info {
                                     task.stage = msg.text.clone();
+                                    if let Some(name) = crate::state::download_item_name(&msg.text) {
+                                        task.current = name;
+                                    }
                                 }
                             }
                             if msg.level == crate::backend::MsgLevel::Info {
@@ -3778,6 +3777,10 @@ impl AppRoot {
                         }
                         InstallEvent::Done(task_key, result) => {
                             let label = this.state.online.tasks.remove(&task_key).map(|t| t.label);
+                            this.state
+                                .online
+                                .task_order
+                                .retain(|k| k != &task_key);
                             if this.state.online.tasks.is_empty() {
                                 this.state.online.installing = None;
                                 this.state.online.progress = None;
@@ -5107,6 +5110,19 @@ impl AppRoot {
                 Game::Hollow => self.state.set_game_path(&path),
                 Game::Silksong => self.state.set_silksong_game_path(&path),
             },
+            DialogAction::DeleteNote { game_path, name } => {
+                match crate::backend::mods::write_note_data(
+                    &game_path,
+                    &name,
+                    &crate::backend::mods::ModNote::default(),
+                ) {
+                    Ok(()) => {
+                        self.state.log_warning(format!("已删除笔记：{name}"));
+                        self.show_toast("笔记已删除", cx);
+                    }
+                    Err(e) => self.state.show_error("删除笔记失败", e),
+                }
+            }
         }
         cx.notify();
     }
@@ -5121,8 +5137,10 @@ impl AppRoot {
             self.detail_scroll_target = None;
             self.detail_scroll = ScrollHandle::default();
             self.detail_scroll_bounds = ScrollHandle::default();
+            self.note_drawer_open = false;
         }
         let page_width = (f32::from(window.viewport_size().width) - SIDEBAR_W).max(0.);
+        self.detail_viewport_h = f32::from(window.viewport_size().height);
         // 打开的插件占用整个内容区成为独立页面，而不是覆盖在插件中心上的弹窗。
         let plugin_page_open =
             self.state.active_plugin.is_some() && self.state.plugin_view.is_some();
@@ -5134,7 +5152,6 @@ impl AppRoot {
                 Page::Local => self.silk_local_view(page_width, cx).into_any_element(),
                 Page::Online => self.silk_online_view(cx).into_any_element(),
                 Page::Plugins => self.plugins_view(cx).into_any_element(),
-                Page::Videos => self.videos_view(page_width, cx).into_any_element(),
             }
         } else {
             match self.state.page {
@@ -5142,7 +5159,6 @@ impl AppRoot {
                 Page::Local => self.local_view(page_width, cx).into_any_element(),
                 Page::Online => self.online_view(cx).into_any_element(),
                 Page::Plugins => self.plugins_view(cx).into_any_element(),
-                Page::Videos => self.videos_view(page_width, cx).into_any_element(),
             }
         };
 
@@ -5362,6 +5378,13 @@ impl AppRoot {
         } else {
             self.state.online.mods.len()
         };
+        // 插件中心：只数当前游戏可用的在线插件（与插件中心卡片同一筛选口径）。
+        let plugins_online_count = self
+            .state
+            .plugin_catalog
+            .iter()
+            .filter(|entry| entry.matches_game(if is_silk { "ss" } else { "hk" }))
+            .count();
 
         // 方案是「当前上下文」（新装 Mod 归到哪个方案），和当前游戏同级：
         // 常驻在侧边栏底部，任何页面都能看到并一键打开管理弹窗；两款游戏共用。
@@ -5375,7 +5398,6 @@ impl AppRoot {
                 Page::Local => "box",
                 Page::Online => "cloud",
                 Page::Plugins => "grid",
-                Page::Videos => "play",
             };
             let mut item = nav_item(icon_name, page.title(), active)
                 .id(("nav", page as usize))
@@ -5405,8 +5427,6 @@ impl AppRoot {
                     }
                     this.state.close_dropdowns();
                     this.state.close_detail();
-                    this.video_title_hovered = None;
-                    this.video_title_hover_pos = None;
                     if this.state.active_plugin.is_some() || this.state.plugin_view.is_some() {
                         this.close_plugin(cx);
                     }
@@ -5428,6 +5448,8 @@ impl AppRoot {
                 mods_count
             } else if page == Page::Online {
                 online_count
+            } else if page == Page::Plugins {
+                plugins_online_count
             } else {
                 0
             };
@@ -5816,7 +5838,6 @@ impl AppRoot {
             Page::Local => "box",
             Page::Online => "cloud",
             Page::Plugins => "grid",
-            Page::Videos => "play",
         };
         // 插件页面打开时，顶栏只显示当前插件名称；简介显示在插件详情页内，避免被顶栏宽度截断。
         let plugin_page = if self.state.active_plugin.is_some() && self.state.plugin_view.is_some() {
@@ -5834,7 +5855,6 @@ impl AppRoot {
                 Page::Local => "管理已安装到 BepInEx 的 Mod",
                 Page::Online => "从 Thunderstore 挑选 BepInEx Mod",
                 Page::Plugins => "更多插件与工具即将上线",
-                Page::Videos => "高手操作与视频教程即将上线",
             }
             .to_string()
         } else {
@@ -5889,37 +5909,11 @@ impl AppRoot {
                         }
                     }),
             )
-            // 右区固定不收缩：窄宽度下顶栏按钮「教程/更新/通知/赞赏/分享/账号」仍完整可见。
+            // 右区固定不收缩：窄宽度下顶栏按钮「更新/通知/赞赏/分享/账号」仍完整可见。
             .child(
                 row()
                     .flex_shrink_0()
                     .gap(px(0.))
-                    .child(
-                        btn_header_link("教程", "book", self.header_hover == Some("guide"))
-                            .id("btn-guide")
-                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                let next = if *hovered {
-                                    Some("guide")
-                                } else if this.header_hover == Some("guide") {
-                                    None
-                                } else {
-                                    this.header_hover
-                                };
-                                if this.header_hover != next {
-                                    this.header_hover = next;
-                                    cx.notify();
-                                }
-                            }))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let key = if this.state.is_silksong() {
-                                    "usage_silksong"
-                                } else {
-                                    "usage"
-                                };
-                                let doc = refs::load().doc(key);
-                                this.open_document("使用教程".to_string(), doc.path, doc.repo, cx);
-                            })),
-                    )
                     .child(
                         btn_header_link("更新", "refresh", self.header_hover == Some("update"))
                             .id("btn-update")
@@ -6407,98 +6401,6 @@ impl AppRoot {
         }
     }
 
-    /// HK 与丝之歌共用的笔记详情卡片，避免两边样式/行为各写一份后走偏。
-    pub(crate) fn note_detail_card(
-        &mut self,
-        note: &mods::ModNote,
-        image_id_prefix: &'static str,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let mut card = div()
-            .w_full()
-            .mt(px(2.))
-            .p(px(12.))
-            .rounded(px(R_MD))
-            .bg(rgb(ACCENT_SOFT))
-            .border_1()
-            .border_color(rgb(BORDER_STRONG))
-            .text_size(px(FS_BASE))
-            .line_height(px(19.))
-            .text_color(rgb(TEXT));
-        card = card.child(
-            div()
-                .text_size(px(FS_XS))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(ACCENT_HOVER))
-                .child("我的笔记"),
-        );
-        for (index, piece) in mods::split_note(note).into_iter().enumerate() {
-            match piece {
-                mods::NotePiece::Text(text) => {
-                    for line in text.lines() {
-                        card = card.child(div().pt(px(4.)).child(line.to_string()));
-                    }
-                }
-                mods::NotePiece::Image(url) => {
-                    let (display_width, display_height) =
-                        self.note_image_display_size(&url, 200., 160.);
-                    let Some(image) = self.note_image_asset(&url) else {
-                        continue;
-                    };
-                    let open_url = url.clone();
-                    card = card.child(
-                        div().py(px(4.)).child(
-                            div()
-                                .w(px(display_width))
-                                .h(px(display_height))
-                                .rounded(px(R_SM))
-                                .overflow_hidden()
-                                .border_1()
-                                .border_color(rgb(BORDER))
-                                .bg(rgb(BG))
-                                .cursor(CursorStyle::PointingHand)
-                                .id((image_id_prefix, index))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_note_image_viewer(open_url.clone(), cx);
-                                }))
-                                .child(
-                                    img(image)
-                                        .w_full()
-                                        .h_full()
-                                        .object_fit(ObjectFit::Contain),
-                                ),
-                        ),
-                    );
-                }
-            }
-        }
-        card
-    }
-
-    /// 两页共用的笔记编辑按钮；只由调用方提供 id、游戏路径和 Mod 名。
-
-    pub(crate) fn note_edit_button(
-        &self,
-        id: &'static str,
-        note_name: String,
-        game_path: String,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        btn_icon("为这个Mod编辑笔记", "book", Btn::Primary)
-            .w_full()
-            .id(id)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                let saved = mods::read_note_data(&game_path, &note_name);
-                this.state.note_editor = Some(NoteEditorState {
-                    game_path: game_path.clone(),
-                    name: note_name.clone(),
-                    initial: saved.text,
-                    images: saved.images,
-                });
-                cx.notify();
-            }))
-    }
-
     fn new_note_text_field(
         &self,
         text: &str,
@@ -6879,12 +6781,12 @@ impl AppRoot {
     }
 
     /// 笔记图片原图查看器：比编辑弹层更靠后绘制，点空白或 Esc 关闭。
-    fn note_image_viewer_overlay(&mut self, cx: &mut Context<Self>) -> Div {
+    fn note_image_viewer_overlay(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
         let Some((url, (width, height))) = self.note_image_viewer.clone() else {
-            return div();
+            return div().id("note-image-viewer-none");
         };
         let Some(image) = self.note_image_asset(&url) else {
-            return div();
+            return div().id("note-image-viewer-none");
         };
         let reward = self.note_viewer_is_reward;
         // 赞赏码只显示图片本体；笔记原图仍按原来的大图上限展示。
@@ -6894,20 +6796,19 @@ impl AppRoot {
             .min(1.0);
         let display_width = (width as f32 * scale).max(1.0);
         let display_height = (height as f32 * scale).max(1.0);
-        let this = cx.entity();
 
         let mut content = col()
+            .id("note-image-viewer-content")
+            // 图片本体与提示栏内的点击不关闭看图，也不穿透到下层笔记抽屉或 Mod 列表。
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
             .gap(px(10.))
             .child(
-                div()
-                    .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        img(image)
-                            .w(px(display_width))
-                            .h(px(display_height))
-                            .object_fit(ObjectFit::Contain)
-                            .rounded(px(R_SM)),
-                    ),
+                img(image)
+                    .w(px(display_width))
+                    .h(px(display_height))
+                    .object_fit(ObjectFit::Contain)
+                    .rounded(px(R_SM)),
             );
         if !reward {
             content = content.child(
@@ -6928,12 +6829,16 @@ impl AppRoot {
                             .id("note-image-viewer-close")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.close_note_image_viewer(cx);
+                                cx.stop_propagation();
                             })),
                     ),
             );
         }
 
+        // 在 click（mouse up）阶段关闭，避免 mouse down 就移除遮罩导致 mouse up 命中下层 Mod 行，
+        // 引起选中项漂移或误关笔记抽屉；关闭看图时保持 note_drawer_open 不变。
         div()
+            .id("note-image-viewer-backdrop")
             .absolute()
             .top(px(0.))
             .left(px(0.))
@@ -6942,9 +6847,11 @@ impl AppRoot {
             .items_center()
             .justify_center()
             .bg(rgba(0x000000E6))
-            .on_any_mouse_down(move |_, _, cx| {
-                let _ = this.update(cx, |this, cx| this.close_note_image_viewer(cx));
-            })
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.close_note_image_viewer(cx);
+                cx.stop_propagation();
+            }))
             .child(content)
     }
 
@@ -8074,7 +7981,7 @@ impl AppRoot {
         // 选中卡片底部：上面两个按钮（编辑 / 删除），下面一个通栏按钮（应用）。
         // 统一 34 高、圆角 9、12.5px / 500，颜色按资料卡操作区规范。
         let bottom: AnyElement = if selected {
-            let edit_btn = btn_profile_action("编辑", "edit", Btn::Subtle)
+            let edit_btn = btn_profile_action("编辑", "edit", Btn::Install)
                 .id("btn-profile-edit")
                 .flex_1()
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -8103,13 +8010,13 @@ impl AppRoot {
             let apply_btn: AnyElement = if already_applied {
                 btn_profile_disabled("已应用", "check")
                     .id("btn-profile-apply")
-                    .w_full()
+                    .flex_1()
                     .cursor(CursorStyle::Arrow)
                     .into_any_element()
             } else {
-                btn_profile_action("应用", "play", Btn::Primary)
+                btn_profile_action("应用", "play", Btn::Install)
                     .id("btn-profile-apply")
-                    .w_full()
+                    .flex_1()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.apply_hollow_profile(&apply_name, cx);
@@ -8117,13 +8024,18 @@ impl AppRoot {
                     .into_any_element()
             };
             col()
-                // 操作区位于标题行下方，上边距 12，在 148 固定高度里上下留白均衡。
-                .mt(px(12.))
+                // 操作区固定在卡片底部（由上方弹性占位撑开），不再紧贴标题居中悬浮。
                 .w_full()
                 .gap(px(8.))
                 .flex_shrink_0()
-                .child(row().w_full().gap(px(8.)).child(edit_btn).child(delete_btn))
-                .child(apply_btn)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(px(8.))
+                        .child(edit_btn)
+                        .child(delete_btn)
+                        .child(apply_btn),
+                )
                 .into_any_element()
         } else {
             Self::profile_stat_row(mods_total).into_any_element()
@@ -8183,29 +8095,29 @@ impl AppRoot {
                             .child(name),
                     ),
             )
-            .when(!selected, |d| {
-                d.child(
-                    div()
-                        .id(("profile-desc", index))
-                        .mt(px(4.))
-                        .w_full()
-                        .flex_shrink_0()
-                        // 说明行距放宽到 22px，两行文字更松快。
-                        .line_height(px(22.))
-                        .overflow_hidden()
-                        .text_size(px(13.))
-                        .text_color(rgb(if desc.is_empty() { TEXT_FAINT } else { PROFILE_CARD_MUTED }))
-                        // 固定两行，超出用省略号；完整说明在悬停浮层里显示。
-                        .h(px(44.))
-                        .line_clamp(2)
-                        .text_ellipsis()
-                        .child(if desc.is_empty() {
-                            "未填写说明".to_string()
-                        } else {
-                            desc
-                        }),
-                )
-            })
+            // 说明始终展示（选中 / 未选中都有），固定两行，超出用省略号；完整说明在悬停浮层里显示。
+            .child(
+                div()
+                    .id(("profile-desc", index))
+                    .mt(px(4.))
+                    .w_full()
+                    .flex_shrink_0()
+                    // 说明行距放宽到 22px，两行文字更松快。
+                    .line_height(px(22.))
+                    .overflow_hidden()
+                    .text_size(px(13.))
+                    .text_color(rgb(if desc.is_empty() { TEXT_FAINT } else { PROFILE_CARD_MUTED }))
+                    .h(px(44.))
+                    .line_clamp(2)
+                    .text_ellipsis()
+                    .child(if desc.is_empty() {
+                        "未填写说明".to_string()
+                    } else {
+                        desc
+                    }),
+            )
+            // 弹性占位：把底部统计行 / 操作按钮压到卡片最下方。
+            .child(div().flex_1().min_h(px(0.)))
             .child(bottom)
             .when(is_applied, |d| {
                 d.child(
@@ -10689,7 +10601,7 @@ const SILK_FILTER_LABELS: &[(&str, &str)] = &[
 
 const SILK_DEPRECATED_PREFIX: (&str, &str) = ("(Deprecated category) ", "（已弃用分类）");
 
-fn silk_filter_label(name: &str) -> String {
+pub(crate) fn silk_filter_label(name: &str) -> String {
     if let Some(rest) = name.strip_prefix(SILK_DEPRECATED_PREFIX.0) {
         return format!("{}{}", SILK_DEPRECATED_PREFIX.1, silk_filter_label(rest));
     }
@@ -10918,20 +10830,11 @@ impl Render for AppRoot {
         // 不再有选游戏页：启动直接进入 config.json 里记住的游戏，封面负责切换。
         root = root.child(self.shell(window, cx));
 
-        if self.state.page == Page::Videos && !self.state.video_submit_open {
-            if let Some(tip) = self.video_title_tooltip(window) {
-                root = root.child(tip);
-            }
-        }
-
         if let Some(menu) = self.dropdown_overlay(cx) {
             root = root.child(menu);
         }
         if let Some(popover) = self.notice_overlay(cx) {
             root = root.child(popover);
-        }
-        if self.state.video_submit_open {
-            root = root.child(self.video_submit_overlay(cx));
         }
         if self.state.note_editor.is_some() {
             root = root.child(self.note_editor_overlay(window, cx));
@@ -11415,8 +11318,8 @@ mod tests {
     }
 
     #[test]
-    fn app_version_is_2_7_0() {
-        assert_eq!(APP_VERSION, "2.7.0");
+    fn app_version_is_2_8_0() {
+        assert_eq!(APP_VERSION, "2.8.0");
     }
 
     #[test]
@@ -11426,10 +11329,14 @@ mod tests {
         let online = online.split("#[cfg(test)]").next().unwrap_or(online);
         let silk = silk.split("#[cfg(test)]").next().unwrap_or(silk);
         // 两个在线页的行内与详情进度都必须走同一套共用组件，保证文字完整、表现一致。
-        assert!(online.matches("task_progress(").count() >= 2,
-            "空洞骑士行内与详情进度须用共用组件");
-        assert!(silk.matches("task_progress(").count() >= 2,
-            "丝之歌行内与详情进度须用共用组件");
+        assert!(
+            online.contains("status_download_pill(") && !online.contains("task_progress(&task)"),
+            "空洞骑士行内与详情进度都走带序号和名称的状态胶囊"
+        );
+        assert!(
+            silk.contains("status_download_pill(") && !silk.contains("task_progress(&task)"),
+            "丝之歌行内与详情进度都走带序号和名称的状态胶囊"
+        );
         assert!(!online.contains("w(px(168.))") && !silk.contains("w(px(168.))"),
             "不得再回退到挤掉文字的 168px 固定进度区");
         // 命中下载缓存时也要推满进度，否则更新时看不到进度条。
@@ -11445,20 +11352,16 @@ mod tests {
     fn local_update_button_stays_on_local_page() {
         let src = include_str!("pages/local.rs");
         let code = src.split("#[cfg(test)]").next().unwrap_or(src);
-        let start = code
-            .find("let update = if let Some(task) = self.state.online_task_for(&name)")
-            .expect("本地行应有更新/进度分支");
-        let end = code[start..]
-            .find("row_elements.push(")
-            .map(|offset| start + offset)
-            .unwrap_or(code.len());
-        let block = &code[start..end];
         assert!(
-            block.contains("this.update_local_mod("),
-            "本地列表（包括「有更新」筛选档位）更新须走原地入口"
+            !code.contains("btn-local-update") && !code.contains("更新到 v"),
+            "本地详情底部操作栏不再放更新按钮（更新只在模组列表页进行）"
         );
         assert!(
-            !block.contains("Page::Online") && !block.contains("this.state.page ="),
+            code.contains("this.update_local_mod("),
+            "本地列表行内更新仍走原地入口"
+        );
+        assert!(
+            !code.contains("Page::Online") && !code.contains("this.state.page ="),
             "本地更新不能再切到在线模组页"
         );
 
@@ -11671,9 +11574,9 @@ mod tests {
             "方案卡应展示名称 / 说明"
         );
         assert!(
-            card.contains("btn_profile_action(\"编辑\", \"edit\", Btn::Subtle)")
+            card.contains("btn_profile_action(\"编辑\", \"edit\", Btn::Install)")
                 && card.contains("btn_profile_action(\"删除\", \"trash\", Btn::Danger)")
-                && card.contains("btn_profile_action(\"应用\", \"play\", Btn::Primary)")
+                && card.contains("btn_profile_action(\"应用\", \"play\", Btn::Install)")
                 && card.contains("btn_profile_disabled(\"已应用\", \"check\")")
                 && !card.contains("btn(\"应用\"")
                 && !card.contains("btn(\"编辑\"")
@@ -11681,9 +11584,11 @@ mod tests {
             "选中卡片上的编辑 / 删除 / 应用应为带图标、有颜色的按钮"
         );
         assert!(
-            card.contains("row().w_full().gap(px(8.)).child(edit_btn).child(delete_btn)")
+            card.contains("row()")
+                && card.contains(".child(edit_btn)")
+                && card.contains(".child(delete_btn)")
                 && card.contains(".child(apply_btn)"),
-            "上面并排编辑 / 删除两个按钮，下面一个通栏应用按钮"
+            "编辑 / 删除 / 应用三个按钮统一放在同一行，风格与尺寸一致"
         );
         assert!(
             !code.contains("fn profile_action_bar(")
@@ -12128,8 +12033,8 @@ mod tests {
         let silk = include_str!("pages/silksong.rs");
         let silk = silk.split("#[cfg(test)]").next().unwrap_or(silk);
         assert!(
-            silk.matches("this.update_local_silk_mod(").count() >= 2,
-            "丝之歌列表行与本地详情更新都必须走原地更新入口"
+            silk.matches("this.update_local_silk_mod(").count() >= 1,
+            "丝之歌本地详情更新必须走原地更新入口"
         );
         let silk_local = &silk[..silk
             .find("pub(crate) fn silk_online_view(")
@@ -12192,15 +12097,35 @@ mod tests {
         let hk = include_str!("pages/local.rs");
         let hk = hk.split("#[cfg(test)]").next().unwrap_or(hk);
         assert!(hk.contains("state.online_task_for"), "本地行须按归一化名字查下载任务");
-        assert!(hk.contains("task_progress(task)"), "本地行须显示下载进度");
+        let hk_dl = hk
+            .find("let downloading = if row_downloading")
+            .expect("空洞骑士本地行应有行尾下载进度块");
+        let hk_block = &hk[hk_dl..hk_dl + 1600];
+        assert!(
+            hk_block.contains("status_download_pill(")
+                && hk_block.contains("mod-row-pause")
+                && hk_block.contains("mod-row-cancel"),
+            "本地行下载中须在行尾显示带序号的蓝色进度胶囊与暂停 / 取消按钮（与在线模组一致）"
+        );
+        assert!(!hk.contains("task_progress(&task)"), "本地详情不再单独摆进度条");
 
         let silk = include_str!("pages/silksong.rs");
         let silk = silk.split("#[cfg(test)]").next().unwrap_or(silk);
-        let start = silk
-            .find("let update = if let Some(task) = self.state.silk.tasks.get(&key)")
-            .expect("丝之歌本地行应按 key 查下载任务");
-        let block = &silk[start..start + 600];
-        assert!(block.contains("task_progress(task)"), "丝之歌本地行须显示下载进度");
+        assert!(
+            silk.contains("let row_task = self.state.silk.tasks.get(&key)"),
+            "丝之歌本地行应按 key 查下载任务"
+        );
+        let silk_dl = silk
+            .find("let downloading = if row_downloading")
+            .expect("丝之歌本地行应有行尾下载进度块");
+        let block = &silk[silk_dl..silk_dl + 1600];
+        assert!(
+            block.contains("status_download_pill(")
+                && block.contains("silk-local-row-pause")
+                && block.contains("silk-local-row-cancel"),
+            "丝之歌本地行须在行尾显示下载进度胶囊与暂停 / 取消按钮"
+        );
+        assert!(!silk.contains("task_progress(&task)"), "丝之歌本地详情不再单独摆进度条");
     }
 
     #[test]
@@ -12253,18 +12178,19 @@ mod tests {
         let share_at = header.find("\"btn-share\"").expect("应有分享按钮");
         let notice_at = header.find("\"btn-notice\"").expect("应有通知按钮");
         let update_at = header.find("\"btn-update\"").expect("应有更新按钮");
-        let guide_at = header.find("\"btn-guide\"").expect("应有教程按钮");
         assert!(
             notice_at < reward_at && reward_at < share_at,
             "分享按钮必须排在顶栏最后"
         );
-        for label in ["教程", "更新", "通知", "赞赏", "分享"] {
+        for label in ["更新", "通知", "赞赏", "分享"] {
             assert!(
                 header.contains(&format!("btn_header_link(\"{label}\"")),
                 "顶栏按钮标签应统一为两个字：{label}"
             );
         }
-        assert!(guide_at < update_at, "教程按钮在更新按钮之前");
+        assert!(!header.contains("\"btn-guide\""), "顶栏不再有教程按钮");
+        assert!(!header.contains("btn_header_link(\"教程\""), "顶栏教程按钮已移除");
+        assert!(update_at > 0);
         // 之前丝之歌分支的 Page::Local 写了 unreachable!()，从空洞骑士本地页切到丝之歌会直接闪退。
         assert!(!header.contains("unreachable!"),
             "header 覆盖所有页面，丝之歌本地模组页也不能 panic");
@@ -12501,13 +12427,13 @@ mod tests {
         );
         assert_eq!(
             app_code.matches("TextField::new(\"搜索").count(),
-            5,
-            "五个搜索框都要接入 X 清空按钮"
+            4,
+            "四个搜索框都要接入 X 清空按钮"
         );
         assert_eq!(
             app_code.matches(".with_right_padding(px(30.))").count(),
-            5,
-            "五个搜索框都要为框内圆形按钮预留空间"
+            4,
+            "四个搜索框都要为框内圆形按钮预留空间"
         );
         let clear_start = app_code
             .find("let clear_button = div()")
@@ -12602,15 +12528,15 @@ mod tests {
 
         let current = APP_VERSION;
         let fake = UpdateInfo {
-            version: "2.7.1".into(),
+            version: "2.8.1".into(),
             changelog: "修好了下载，界面也更好用了。".into(),
             link: "https://example.com/KnightModder.exe".into(),
             release_page: String::new(),
         };
         let (body, url) = AppRoot::startup_update_payload(&fake, current)
             .expect("发现新版本时应生成弹窗内容");
-        assert!(body.contains("v2.7.1"));
-        assert!(body.contains("v2.7.0"));
+        assert!(body.contains("v2.8.1"));
+        assert!(body.contains("v2.8.0"));
         assert!(body.contains("修好了下载"));
         assert!(url.as_ref().unwrap().contains("example.com"));
 
@@ -12619,7 +12545,7 @@ mod tests {
         state.show_update_available(body, url);
         let dialog = state.dialog.as_ref().expect("新版本应自动弹出更新窗口");
         assert_eq!(dialog.title, "发现新版本");
-        assert!(dialog.body.contains("v2.7.0"));
+        assert!(dialog.body.contains("v2.8.0"));
         assert!(matches!(
             dialog.action,
             crate::state::DialogAction::ShowQr(_)
@@ -13050,11 +12976,10 @@ mod tests {
 
         let online = include_str!("pages/online.rs");
         let online_code = online.split("#[cfg(test)]").next().unwrap_or(online);
-        assert!(online_code.contains("if self.state.game_path.is_empty()"));
-        assert!(online_code.contains("\"先选择游戏目录\""));
-        let path_at = online_code.find("if self.state.game_path.is_empty()").unwrap();
-        let mismatch_at = online_code.find("\"版本不符，无法更新\"").unwrap();
-        assert!(path_at < mismatch_at);
+        assert!(
+            !online_code.contains("版本不符，无法更新"),
+            "在线详情不再放安装/更新按钮，也不再需要版本不符提示"
+        );
     }
 
     #[test]
@@ -13147,84 +13072,157 @@ mod tests {
     }
 
     #[test]
-    fn local_mod_notes_are_available_for_both_games() {
+    fn local_mod_notes_live_in_the_detail_note_drawer() {
         let local = include_str!("pages/local.rs");
         let local_code = local.split("#[cfg(test)]").next().unwrap_or(local);
         let detail_at = local_code.find("pub(crate) fn hollow_local_detail").unwrap();
-        let note_at = local_code.find("btn-local-note").unwrap();
+        let note_at = local_code.find("self.note_entry_button(has_note, cx)").unwrap();
         assert!(note_at > detail_at, "笔记入口必须放在空洞骑士本地详情里");
-        assert!(local_code.contains("mods::read_note_data("));
+        assert!(local_code.contains("mods::has_note_data("));
         assert!(
-            !local_code.contains("Self::note_heading()"),
-            "详情笔记区不能再显示标题"
+            !local_code.contains("btn-local-note"),
+            "详情底栏不再保留笔记按钮，统一走右上角笔记抽屉"
         );
-        assert!(
-            local_code.contains("self.note_edit_button("),
-            "笔记入口必须走共用按钮"
-        );
-        assert!(
-            local_code.contains("self.note_detail_card(&note, \"note-detail-image\", cx)"),
-            "HK 详情必须走共用笔记卡片"
-        );
-        assert!(!local_code.contains("还没有笔记"));
-        assert!(!local_code.contains("点「编辑笔记」"));
+        assert!(!local_code.contains("note_detail_card("));
+        assert!(!local_code.contains("编辑笔记") && !local_code.contains("添加笔记"));
         let detail_end = local_code.find("fn apply_local_selection").unwrap_or(local_code.len());
         let detail = &local_code[detail_at..detail_end];
-        assert!(!detail.contains("\"我的笔记\""), "笔记卡片不要再写我的笔记");
+        assert!(!detail.contains("\"我的笔记\""), "笔记不再堆在详情正文最下方");
         assert!(!detail.contains("安装位置："), "笔记下方不要再显示安装位置小字");
-        assert!(!detail.contains("仓库："), "笔记下方不要再显示仓库小字");
-        assert!(!detail.contains("本地记录"), "笔记标题后不要再加多余小字");
+        assert!(!detail.contains("点「编辑笔记」"));
 
         let silk = include_str!("pages/silksong.rs");
         let silk_code = silk.split("#[cfg(test)]").next().unwrap_or(silk);
         let silk_detail_at = silk_code.find("pub(crate) fn silk_local_detail").unwrap();
-        let silk_note_at = silk_code.find("btn-silk-note").unwrap();
+        let silk_note_at = silk_code.find("self.note_entry_button(has_note, cx)").unwrap();
         assert!(silk_note_at > silk_detail_at, "笔记入口必须放在丝之歌本地详情里");
-        assert!(silk_code.contains("mods::read_note_data("));
+        assert!(silk_code.contains("mods::has_note_data("));
         assert!(
-            !silk_code.contains("Self::note_heading()"),
-            "丝之歌详情笔记区也不能再显示标题"
+            !silk_code.contains("btn-silk-note"),
+            "丝之歌详情底栏也不再保留笔记按钮"
         );
-        assert!(
-            silk_code.contains("self.note_edit_button("),
-            "丝之歌笔记入口必须走同一个共用按钮"
-        );
-        assert!(
-            silk_code.contains("self.note_detail_card(&note, \"silk-note-detail-image\", cx)"),
-            "丝之歌详情必须走同一个共用笔记卡片"
-        );
-        assert!(!silk_code.contains("\"我的笔记\""), "丝之歌笔记卡片也不要再写我的笔记");
+        assert!(!silk_code.contains("note_detail_card("));
+        assert!(!silk_code.contains("\"我的笔记\""));
 
-        let app = include_str!("app.rs");
-        let app_code = app.split("#[cfg(test)]").next().unwrap_or(app);
-        let card_at = app_code
-            .find("pub(crate) fn note_detail_card(")
-            .expect("笔记卡片必须只有一份共用实现");
-        let card_end = app_code[card_at..]
-            .find("\n    fn new_note_text_field(")
-            .map(|offset| card_at + offset)
-            .unwrap_or(app_code.len());
-        let card_impl = &app_code[card_at..card_end];
-        assert!(card_impl.contains("\"我的笔记\""), "笔记卡片前恢复“我的笔记”");
-        assert!(card_impl.contains("mods::split_note(note)"));
-        assert!(card_impl.contains("note_image_display_size(&url, 200., 160.)"));
-        assert!(card_impl.contains("note_image_asset(&url)"));
-        assert!(card_impl.contains(".cursor(CursorStyle::PointingHand)"));
-        assert!(card_impl.contains("open_note_image_viewer"));
-        assert!(!app_code.contains("fn note_heading("));
-        assert!(app_code.contains("pub(crate) fn note_edit_button("));
+        let online = include_str!("pages/online.rs");
+        let online_code = online.split("#[cfg(test)]").next().unwrap_or(online);
         assert!(
-            app_code.contains("btn_icon(\"为这个Mod编辑笔记\", \"book\", Btn::Primary)"),
-            "按钮文案必须是“为这个Mod编辑笔记”"
+            !online_code.contains("self.note_entry_button(has_note, cx)"),
+            "在线详情不要笔记入口，笔记只属于本地模组"
+        );
+
+        let silk_online_at = silk_code.find("pub(crate) fn silk_online_detail").unwrap();
+        let silk_online = &silk_code[silk_online_at..];
+        assert!(
+            !silk_online.contains("self.note_entry_button(has_note, cx)"),
+            "丝之歌在线详情不要笔记入口，笔记只属于本地模组"
         );
 
         let detail = include_str!("pages/detail.rs");
         let detail_code = detail.split("#[cfg(test)]").next().unwrap_or(detail);
+        assert!(detail_code.contains("pub(crate) fn note_entry_button("));
+        assert!(detail_code.contains("detail-note-trigger"));
+        assert!(detail_code.contains("\"笔记\""));
+        assert!(detail_code.contains("\"note-drawer-edit\""));
+        assert!(detail_code.contains("\"note-drawer-delete\""));
+        assert!(detail_code.contains("id(\"note-drawer-close\")"));
+        assert!(detail_code.contains("\"note-drawer-add\""));
+        assert!(detail_code.contains("id(\"note-drawer-backdrop\")"));
+        assert!(detail_code.contains("id(\"note-drawer-panel\")"));
+        assert!(detail_code.contains("this.state.note_editor = Some(crate::state::NoteEditorState {"));
+        assert!(detail_code.contains("mods::split_note(&note)"));
+        assert!(detail_code.contains("note_image_asset(&url)"));
+        assert!(detail_code.contains("open_note_image_viewer"));
+        assert!(detail_code.contains("DialogAction::DeleteNote {"));
+        assert!(detail_code.contains("DetailTarget::HollowLocal(_) | DetailTarget::SilkLocal(_)"));
         assert!(
-            !detail_code.contains("btn-local-note")
-                && !detail_code.contains("NoteEditorState"),
-            "共享详情抽屉不能被笔记功能污染"
+            !detail_code.contains("ST_VIOLET"),
+            "有笔记的笔记按钮不再使用紫色，改为与底栏图标同色"
         );
+        assert!(detail_code.contains("icon(\n                \"book\",\n                15.,\n                if has_note { RAIL_ICON }"));
+        assert!(detail_code.contains("\"还没有笔记\""));
+
+        let app = include_str!("app.rs");
+        let app_code = app.split("#[cfg(test)]").next().unwrap_or(app);
+        assert!(!app_code.contains("fn note_detail_card("), "旧详情笔记卡片应已移除");
+        assert!(!app_code.contains("fn note_heading("));
+        assert!(app_code.contains("pub note_drawer_open: bool"));
+        assert!(app_code.contains("DialogAction::DeleteNote { game_path, name }"));
+        assert!(app_code.contains("write_note_data(\n                    &game_path,\n                    &name,"));
+    }
+
+    #[test]
+    fn note_preview_and_image_viewer_do_not_leak_clicks_or_close_drawer() {
+        let detail = include_str!("pages/detail.rs");
+        let detail_code = detail.split("#[cfg(test)]").next().unwrap_or(detail);
+        assert!(
+            detail_code.contains("id(\"note-drawer-backdrop\")")
+                && detail_code.contains("id(\"note-drawer-panel\")"),
+            "笔记抽屉必须有独立遮罩与面板"
+        );
+        assert!(
+            detail_code.contains(".on_any_mouse_down(|_, _, cx| cx.stop_propagation())")
+                && detail_code.contains(".on_click(|_, _, cx| cx.stop_propagation())"),
+            "笔记抽屉面板内的点击必须拦截，不能误关抽屉或穿透到列表"
+        );
+        assert!(
+            detail_code.contains("this.note_drawer_open = false;")
+                && detail_code.contains("cx.stop_propagation();"),
+            "只有点面板外遮罩才关闭笔记抽屉"
+        );
+
+        let app = include_str!("app.rs");
+        let app_code = app.split("#[cfg(test)]").next().unwrap_or(app);
+        let viewer_at = app_code.find("fn note_image_viewer_overlay(").unwrap();
+        let viewer = &app_code[viewer_at..];
+        assert!(
+            viewer.contains("id(\"note-image-viewer-backdrop\")")
+                && viewer.contains("id(\"note-image-viewer-content\")"),
+            "原图查看器必须有独立遮罩与内容层"
+        );
+        assert!(
+            !viewer.contains("on_any_mouse_down(move |_, _, cx|"),
+            "不能在 mouse down 阶段关闭看图，否则 mouse up 会命中下层 Mod 行导致选中项漂移"
+        );
+        assert!(
+            viewer.contains("on_click(cx.listener(|this, _, _, cx|")
+                && viewer.contains("this.close_note_image_viewer(cx);")
+                && viewer.contains("cx.stop_propagation();"),
+            "看图只能在 click 阶段关闭并阻断事件传播"
+        );
+        assert!(
+            viewer.contains("on_click(|_, _, cx| cx.stop_propagation())"),
+            "点击图片与提示栏本身不关闭看图"
+        );
+        assert!(
+            !viewer.contains("note_drawer_open = false"),
+            "关闭看图必须保持笔记抽屉仍打开"
+        );
+    }
+
+    #[test]
+    fn note_pills_use_theme_accent_instead_of_violet() {
+        let widgets = include_str!("widgets.rs");
+        let widgets_code = widgets.split("#[cfg(test)]").next().unwrap_or(widgets);
+        let pill_at = widgets_code.find("pub fn status_note_pill(").unwrap();
+        let pill = &widgets_code[pill_at..pill_at + 900];
+        assert!(
+            pill.contains("Tone::Note.colors()") && !pill.contains("ST_VIOLET"),
+            "列表「笔记」胶囊改为与详情页笔记按钮同色，不再紫色"
+        );
+        assert!(
+            widgets_code.contains("Tone::Note => RAIL_ICON")
+                && widgets_code.contains("Tone::Note => rgb(RAIL_ICON)"),
+            "Tone::Note 的前景与圆点必须跟随主题强调色"
+        );
+
+        let local = include_str!("pages/local.rs");
+        let local_code = local.split("#[cfg(test)]").next().unwrap_or(local);
+        assert!(local_code.contains("(Filter::Noted, \"笔记\", noted, Some(Tone::Note))"));
+
+        let silk = include_str!("pages/silksong.rs");
+        let silk_code = silk.split("#[cfg(test)]").next().unwrap_or(silk);
+        assert!(silk_code.contains("(3, \"笔记\", noted, Some(Tone::Note))"));
     }
 
     #[test]
@@ -13325,10 +13323,10 @@ mod tests {
         );
         assert!(add_block.contains("note_image_sizes.insert"), "尺寸必须写进缓存");
 
-        let local = include_str!("pages/local.rs");
-        let silk = include_str!("pages/silksong.rs");
-        assert!(local.contains("self.note_detail_card(&note, \"note-detail-image\", cx)"));
-        assert!(silk.contains("self.note_detail_card(&note, \"silk-note-detail-image\", cx)"));
+        let detail = include_str!("pages/detail.rs");
+        let detail_code = detail.split("#[cfg(test)]").next().unwrap_or(detail);
+        assert!(detail_code.contains("note_image_display_size(&url, 260., 180.)"));
+        assert!(detail_code.contains("open_note_image_viewer"));
     }
 
     #[test]
@@ -13375,13 +13373,16 @@ mod tests {
         assert!(app_code.contains("note_text_field: Option<Entity<TextArea>>"));
         assert!(app_code.contains("note_image_urls: Vec<String>"));
 
-        // 两页的笔记入口都移到了详情底栏，且不再有设置目录按钮。
+        // 笔记统一走详情右上角入口 + 右侧抽屉，两页不再保留底栏笔记按钮与设置目录按钮。
         let local = include_str!("pages/local.rs");
         let local_code = local.split("#[cfg(test)]").next().unwrap_or(local);
         let silk = include_str!("pages/silksong.rs");
         let silk_code = silk.split("#[cfg(test)]").next().unwrap_or(silk);
-        assert!(local_code.contains("self.note_edit_button("));
-        assert!(silk_code.contains("self.note_edit_button("));
+        let detail = include_str!("pages/detail.rs");
+        let detail_code = detail.split("#[cfg(test)]").next().unwrap_or(detail);
+        assert!(detail_code.contains("this.state.note_editor = Some(crate::state::NoteEditorState {"));
+        assert!(local_code.contains("self.note_entry_button(has_note, cx)"));
+        assert!(silk_code.contains("self.note_entry_button(has_note, cx)"));
         assert!(!local_code.contains("btn-local-settings-dir"));
         assert!(!silk_code.contains("silk-local-settings-dir"));
         let common = include_str!("pages/local_common.rs");

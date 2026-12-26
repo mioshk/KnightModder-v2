@@ -441,7 +441,7 @@ impl AppRoot {
         let mut row_elements: Vec<AnyElement> = Vec::new();
         for (
             index,
-            (key, name, namespace, version, icon_url, framework, enabled, update_to, source),
+            (key, name, _namespace, version, icon_url, framework, enabled, update_to, source),
         ) in visible.into_iter().enumerate()
         {
             let active = self
@@ -452,33 +452,85 @@ impl AppRoot {
             let click_keys = local_keys.clone();
             let drag_keys = local_keys.clone();
             let key_for_right = key.clone();
-            let key_for_update = key.clone();
             let key_for_detail = key.clone();
-            let secondary = format!(
-                "{}{} · {}",
-                namespace,
-                if framework { " · 框架" } else { "" },
-                version_transition(&version, update_to.as_deref())
-            );
-            // 下载期间把「更新」按钮换成行内进度；两者都放在行最左侧，
-            // 不挤占右侧「一键安装 / 手动安装」来源徽章的位置。
-            let update = if let Some(task) = self.state.silk.tasks.get(&key) {
-                Some(
-                    div()
-                        .w(px(140.))
+            let row_task = self.state.silk.tasks.get(&key);
+            let row_downloading = row_task.is_some();
+            let row_paused = row_task.map(|task| task.paused).unwrap_or(false);
+            let row_percent = row_task.map(|task| task.percent()).unwrap_or(0);
+            // 两行结构：第一行仅名称，第二行徽章（来源 / 版本 / 框架）；笔记胶囊放行尾「已启用」之前。
+            let mut tags: Vec<AnyElement> = Vec::new();
+            tags.push(common::source_meta(source));
+            if !version.trim().is_empty() {
+                tags.push(meta_sep().into_any_element());
+                tags.push(meta_version(format!("v{version}")).into_any_element());
+            }
+            if framework {
+                tags.push(tag("前置框架").into_any_element());
+            }
+            let note_status = if mods::has_note_data(&self.state.silksong_game_path, &key) {
+                Some(status_note_pill("笔记").into_any_element())
+            } else {
+                None
+            };
+            // 有更新且不在下载中时，行尾显示「可更新」状态胶囊 + 行内「更新」按钮（与在线模组位置一致）。
+            let update_action = if !row_downloading {
+                update_to.clone().map(|update| {
+                    let text = version_transition(&version, Some(&update));
+                    let key_for_update = key.clone();
+                    row()
+                        .gap(px(8.))
                         .flex_shrink_0()
-                        .child(task_progress(task))
+                        .items_center()
+                        .child(status_dot_pill(format!("可更新 {text}"), Tone::Amber))
+                        .child(
+                            btn_row_icon("更新", "refresh", Btn::Warning)
+                                .id(("silk-local-row-update", id))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.update_local_silk_mod(key_for_update.clone(), cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element()
+                })
+            } else {
+                None
+            };
+            // 下载中：进度胶囊放行尾（与在线模组一致），后跟暂停 / 取消按钮。
+            let downloading = if row_downloading {
+                let (pos, total) = self.state.silk_task_position(&key);
+                let pause_key = key.clone();
+                let cancel_key = key.clone();
+                Some(
+                    row()
+                        .gap(px(6.))
+                        .flex_shrink_0()
+                        .items_center()
+                        .child(status_download_pill(
+                            name.clone(),
+                            pos,
+                            total,
+                            row_percent,
+                        ))
+                        .child(
+                            btn_row_icon_only(if row_paused { "play" } else { "pause" })
+                                .id(("silk-local-row-pause", id))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_silk_pause(pause_key.clone(), cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            btn_row_icon_only("close")
+                                .id(("silk-local-row-cancel", id))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cancel_silk(cancel_key.clone(), cx);
+                                    cx.notify();
+                                })),
+                        )
                         .into_any_element(),
                 )
             } else {
-                update_to.clone().map(|_| {
-                    let key_for_update = key_for_update.clone();
-                    common::row_update_button("silk-update", index)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.update_local_silk_mod(key_for_update.clone(), cx);
-                        }))
-                        .into_any_element()
-                })
+                None
             };
 
             row_elements.push(common::local_row(
@@ -487,11 +539,13 @@ impl AppRoot {
                     pick_id: ("silk-local-pick", id),
                     selected: active,
                     enabled,
-                    leading: Some(silk_image(self, cx, &icon_url, 40., 40., true)),
+                    leading: Some(silk_image(self, cx, &icon_url, 34., 34., true)),
                     primary: name,
-                    secondary,
-                    badges: vec![common::source_badge(source)],
-                    update,
+                    secondary: String::new(),
+                    tags,
+                    update_action,
+                    downloading,
+                    note_status,
                 },
                 common::LocalRowCallbacks {
                     left_down: Arc::new(
@@ -623,13 +677,12 @@ impl AppRoot {
                 cx,
             ));
         }
-        let list = card()
+        let list = col()
             .min_w(px(0.))
             .min_h(px(0.))
             .id("silk-local-list")
             .overflow_y_scroll()
             .track_scroll(&silk_local_scroll)
-            .p(px(6.))
             .flex_1()
             .child(common::local_rows(empty, row_elements));
         // 与空洞骑士一致：列表占满剩余宽度，详情卡按比例伸缩并封顶。
@@ -662,13 +715,13 @@ impl AppRoot {
         // 第一行：搜索 + 常用操作，与空洞骑士本地页完全对齐。
         let toolbar = row()
             .gap(px(8.))
-            .flex_wrap()
+            .flex_nowrap()
             .items_center()
             .flex_shrink_0()
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(180.))
+                    .min_w(px(0.))
                     .child(self.search_field_with_clear(
                         self.silk_local_search.clone(),
                         "silk-local-search-clear",
@@ -704,23 +757,24 @@ impl AppRoot {
             .iter()
             .filter(|r| self.state.silk_update_for(&r.key).is_some())
             .count();
-        let labels = common::filter_labels(
-            installed.len(),
-            installed.iter().filter(|r| r.enabled).count(),
-            outdated,
-            noted,
-        );
-        let mut chips = row().gap(px(2.)).flex_shrink_0();
+        let total_installed = installed.len();
+        let enabled_installed = installed.iter().filter(|r| r.enabled).count();
+        let mut chips = row().gap(px(6.)).flex_shrink_0();
         // 笔记仍用 3（与过滤链一致），新增「有更新」用 4，避免改动既有取值。
-        for (value, label) in [
-            (0u8, labels[0].clone()),
-            (1, labels[1].clone()),
-            (2, labels[2].clone()),
-            (4, labels[3].clone()),
-            (3, labels[4].clone()),
+        for (value, label, count, dot) in [
+            (0u8, "全部", total_installed, None),
+            (1, "已启用", enabled_installed, Some(Tone::Green)),
+            (
+                2,
+                "已停用",
+                total_installed.saturating_sub(enabled_installed),
+                Some(Tone::Neutral),
+            ),
+            (4, "有更新", outdated, Some(Tone::Amber)),
+            (3, "笔记", noted, Some(Tone::Note)),
         ] {
             chips = chips.child(
-                chip(label, kind == value)
+                filter_chip(label, count, kind == value, dot)
                     .id(("silk-local-kind", value as usize))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.silk.local_kind = value;
@@ -730,7 +784,7 @@ impl AppRoot {
         }
         let filters = row()
             .gap(px(8.))
-            .flex_wrap()
+            .flex_nowrap()
             .items_center()
             .flex_shrink_0()
             .child(
@@ -744,14 +798,17 @@ impl AppRoot {
                     cx.notify();
                 })),
             )
-            .child(chips)
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .flex_shrink()
+                    .overflow_hidden()
+                    .child(chips),
+            )
             .child(div().flex_1())
             .child(
-                common::sort_button(
-                    common::sort_label(self.state.silk.local_sort.label()),
-                    "silk-local-sort-btn",
-                )
-                .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                common::sort_button(self.state.silk.local_sort.label(), "silk-local-sort-btn")
+                    .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
                     let was_open = this.state.silk_local_sort_open;
                     this.state.close_dropdowns();
                     let pos = event.position();
@@ -762,117 +819,116 @@ impl AppRoot {
                 })),
             );
 
-        // 底栏在选中本地模组时出现：单选放单项操作，多选放批量操作。
+        // 选中后在列表底部出现操作栏：单选给这个 Mod 的启用 / 停用 / 删除，多选给批量操作；
+        // 详情抽屉底栏不再放启停与删除按钮。
         let selected = self.state.silk.local_selected.clone();
         let has_selection = bottom_bar_visible(selected.len());
-        let single_key = if selected.len() == 1 {
-            selected.first().cloned()
-        } else {
-            None
-        };
         let mut bottom_bar = common::bottom_bar(pad, compact);
-        if let Some(key) = single_key {
-            let enabled_now = self
-                .state
-                .silk
-                .installed
-                .iter()
-                .find(|r| r.key == key)
-                .map(|r| r.enabled)
-                .unwrap_or(false);
-            let key_for_toggle = key.clone();
-            let key_for_uninstall = key;
-            bottom_bar = bottom_bar
-                .child(
-                    common::toggle_button(enabled_now, "silk-local-toggle").on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            let path = this.state.silksong_game_path.clone();
-                            let enabled = this
-                                .state
-                                .silk
-                                .installed
-                                .iter()
-                                .find(|r| r.key == key_for_toggle)
-                                .map(|r| r.enabled)
-                                .unwrap_or(enabled_now);
-                            let target = !enabled;
-                            match thunderstore::set_mod_enabled(&path, &key_for_toggle, target) {
-                                Ok(()) => {
-                                    if enabled {
-                                        this.state.log_success(format!(
-                                            "已停用：{key_for_toggle}"
-                                        ));
-                                    } else {
-                                        this.state.log_success(format!(
-                                            "已启用：{key_for_toggle}"
-                                        ));
-                                    }
-                                    this.state.silk.mark_installed_enabled(
-                                        &[key_for_toggle.clone()],
-                                        target,
-                                    );
+        if has_selection {
+            if selected.len() == 1 {
+                let key = selected[0].clone();
+                let enabled_now = self
+                    .state
+                    .silk
+                    .installed
+                    .iter()
+                    .find(|r| r.key == key)
+                    .map(|r| r.enabled)
+                    .unwrap_or(true);
+                let for_toggle = key.clone();
+                let for_delete = key.clone();
+                let toggle_button = if enabled_now {
+                    common::single_disable_button("silk-local-disable")
+                } else {
+                    common::single_enable_button("silk-local-enable")
+                };
+                bottom_bar = bottom_bar
+                    .child(toggle_button.on_click(cx.listener(move |this, _, _, cx| {
+                        let path = this.state.silksong_game_path.clone();
+                        let target = !enabled_now;
+                        match thunderstore::set_mod_enabled(&path, &for_toggle, target) {
+                            Ok(()) => {
+                                if enabled_now {
+                                    this.state.log_success(format!("已停用：{for_toggle}"));
+                                } else {
+                                    this.state.log_success(format!("已启用：{for_toggle}"));
                                 }
-                                Err(e) => this.state.show_error("操作失败", e),
+                                this.state
+                                    .silk
+                                    .mark_installed_enabled(&[for_toggle.clone()], target);
                             }
-                            cx.notify();
-                        }),
-                    ),
-                )
-                .child(
-                    common::delete_button("silk-local-uninstall").on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.uninstall_silk(key_for_uninstall.clone(), cx);
-                        },
-                    )),
-                )
-                .child(div().w(px(1.)).h(px(20.)).bg(rgb(BORDER)))
-                .child(common::selected_count(1))
-                .child(common::right_click_hint());
-        } else {
-            let for_enable = selected.clone();
-            let for_disable = selected.clone();
-            let for_uninstall = selected.clone();
-            bottom_bar = bottom_bar
-                .child(
-                    common::batch_enable_button("silk-batch-enable").on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.state.batch_set_silk_enabled(&for_enable, true);
-                            cx.notify();
-                        }),
-                    ),
-                )
-                .child(
-                    common::batch_disable_button("silk-batch-disable").on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.state.batch_set_silk_enabled(&for_disable, false);
-                            cx.notify();
-                        }),
-                    ),
-                )
-                .child(
-                    common::batch_remove_button("silk-batch-uninstall").on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            let keys = for_uninstall.clone();
-                            let body = format!(
-                                "确定删除选中的 {} 个 Mod 吗？\n\n会从 BepInEx 中删除对应文件，无法撤销。",
-                                keys.len()
-                            );
-                            this.state.dialog = Some(Dialog {
-                                id: this.state.next_dialog_id(),
-                                title: "批量删除 Mod".to_string(),
-                                body,
-                                danger: true,
-                                confirm_label: Some("删除".to_string()),
-                                action: DialogAction::UninstallSilkMods(keys),
-                                choices: Vec::new(),
-                            });
-                            cx.notify();
-                        }),
-                    ),
-                )
-                .child(div().w(px(1.)).h(px(20.)).bg(rgb(BORDER)))
-                .child(common::selected_count(selected.len()))
-                .child(common::right_click_hint());
+                            Err(e) => this.state.show_error("操作失败", e),
+                        }
+                        cx.notify();
+                    })))
+                    .child(
+                        common::single_remove_button("silk-local-delete").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                let keys = vec![for_delete.clone()];
+                                let body = format!(
+                                    "确定删除「{for_delete}」吗？\n\n会从 BepInEx 中删除对应文件，无法撤销。"
+                                );
+                                this.state.dialog = Some(Dialog {
+                                    id: this.state.next_dialog_id(),
+                                    title: "删除 Mod".to_string(),
+                                    body,
+                                    danger: true,
+                                    confirm_label: Some("删除".to_string()),
+                                    action: DialogAction::UninstallSilkMods(keys),
+                                    choices: Vec::new(),
+                                });
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(div().w(px(1.)).h(px(20.)).bg(rgb(BORDER)))
+                    .child(common::right_click_hint());
+            } else {
+                let for_enable = selected.clone();
+                let for_disable = selected.clone();
+                let for_uninstall = selected.clone();
+                bottom_bar = bottom_bar
+                    .child(
+                        common::batch_enable_button("silk-batch-enable").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.state.batch_set_silk_enabled(&for_enable, true);
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        common::batch_disable_button("silk-batch-disable").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.state.batch_set_silk_enabled(&for_disable, false);
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        common::batch_remove_button("silk-batch-uninstall").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                let keys = for_uninstall.clone();
+                                let body = format!(
+                                    "确定删除选中的 {} 个 Mod 吗？\n\n会从 BepInEx 中删除对应文件，无法撤销。",
+                                    keys.len()
+                                );
+                                this.state.dialog = Some(Dialog {
+                                    id: this.state.next_dialog_id(),
+                                    title: "批量删除 Mod".to_string(),
+                                    body,
+                                    danger: true,
+                                    confirm_label: Some("删除".to_string()),
+                                    action: DialogAction::UninstallSilkMods(keys),
+                                    choices: Vec::new(),
+                                });
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(div().w(px(1.)).h(px(20.)).bg(rgb(BORDER)))
+                    .child(common::selected_count(selected.len()))
+                    .child(common::right_click_hint());
+            }
         }
         div()
             .id("silk-local-page")
@@ -880,9 +936,12 @@ impl AppRoot {
             .flex()
             .flex_col()
             .child(
+                // 底部不留边距：列表滚动区直接贴住日志坞顶部。
                 col()
                     .gap(px(12.))
-                    .p(pad)
+                    .pt(pad)
+                    .pl(pad)
+                    .pr(pad)
                     .flex_1()
                     .min_h(px(0.))
                     .child(toolbar)
@@ -909,7 +968,9 @@ impl AppRoot {
             return DetailSections {
                 body: common::empty_detail("插件已卸载", "它不在 BepInEx 插件目录里了。")
                     .into_any_element(),
-                actions: div().into_any_element(),
+                rail: div().into_any_element(),
+                translate: div().into_any_element(),
+                note_entry: div().into_any_element(),
             };
         };
 
@@ -920,9 +981,7 @@ impl AppRoot {
                 (info.icon_url.clone(), info.description.clone()),
             );
         }
-        let key_for_update = record.key.clone();
         let update_to = self.state.silk_update_for(&record.key);
-        let enabled = record.enabled;
         let key_lower = record.key.to_ascii_lowercase();
         let detail_icon = mod_info
             .get(&key_lower)
@@ -1020,11 +1079,8 @@ impl AppRoot {
             thunderstore::find_config_file(&self.state.silksong_game_path, &record)
         };
 
-        let note_key = record.key.clone();
-        let note_game_path = self.state.silksong_game_path.clone();
-        let note = mods::read_note_data(&note_game_path, &note_key);
-        let has_note = !note.is_empty();
-        let note_card = self.note_detail_card(&note, "silk-note-detail-image", cx);
+        let has_note = mods::has_note_data(&self.state.silksong_game_path, &record.key);
+        let note_entry = self.note_entry_button(has_note, cx);
 
         let body = col()
             .w_full()
@@ -1066,22 +1122,17 @@ impl AppRoot {
                 row()
                     .gap(px(5.))
                     .flex_wrap()
-                    .child(common::source_badge(self.state.silk_effective_source(&record)))
-                    .child(badge(
-                        version_transition(&record.version, update_to.as_deref()),
-                        if update_to.is_some() { WARNING } else { SUCCESS },
-                        if update_to.is_some() { WARNING_SOFT } else { SUCCESS_SOFT },
-                    ))
-                    .child(badge(
-                        if record.framework { "前置框架" } else { "插件" },
-                        TEXT_MUTED,
-                        RAISED,
-                    ))
-                    .child(badge(
-                        if enabled { "已启用" } else { "已停用" },
-                        if enabled { SUCCESS } else { TEXT_FAINT },
-                        if enabled { SUCCESS_SOFT } else { RAISED },
-                    )),
+                    .when(update_to.is_some(), |r| {
+                        r.child(soft_amber_tag(
+                            format!("可更新 v{}", update_to.clone().unwrap_or_default()),
+                            None,
+                        ))
+                    })
+                    .when(update_to.is_none(), |r| {
+                        r.child(tag_version(version_transition(&record.version, None)))
+                    })
+                    .when(record.framework, |r| r.child(tag("前置框架")))
+                    .child(common::source_badge(self.state.silk_effective_source(&record))),
             )
             .child(divider())
             .child(section_head("book", "说明（README）"))
@@ -1089,18 +1140,9 @@ impl AppRoot {
             .child(faint(format!(
                 "作者 / 团队：{} · 安装于 {}",
                 record.namespace, record.installed_at
-            )))
-            .when(has_note, |d| d.child(note_card));
+            )));
 
         let auto_translate = self.state.settings.silk_detail_auto_translate;
-        let translate_label = if readme_translating {
-            "翻译中…"
-        } else if showing_translated {
-            "显示原文"
-        } else {
-            "一键翻译"
-        }
-        .to_string();
         let translate_key = cache_key.clone();
         let translate_body = body_text.clone();
         let translate_target = DetailTarget::SilkLocal(record.key.clone());
@@ -1130,115 +1172,149 @@ impl AppRoot {
         } else {
             String::new()
         };
-        let actions = col()
-            .w_full()
-            .gap(px(6.))
-            .child(
-                row()
-                    .id("silk-local-auto-translate")
-                    .h(px(28.))
-                    .gap(px(8.))
-                    .items_center()
-                    .cursor_pointer()
-                    .px(px(2.))
-                    .rounded(px(R_SM))
-                    .hover(|s| s.bg(rgb(RAISED)))
-                    .child(filter_checkbox(auto_translate))
-                    .child(
-                        div()
-                            .text_size(px(FS_SM))
-                            .text_color(rgb(if auto_translate { SUCCESS } else { TEXT_MUTED }))
-                            .child("总是打开一键翻译"),
+        let task = self.state.silk.tasks.get(&record.key).cloned();
+        let hovered = self.detail_rail_hover;
+        let translate_hovered = self.detail_translate_open();
+        let mut rail = row().gap(px(6.)).items_center();
+        if let Some(task) = task {
+            let pause_key = record.key.clone();
+            let cancel_key = record.key.clone();
+            let paused = task.paused;
+            rail = rail
+                .child(
+                    common::detail_rail_button(
+                        cx,
+                        hovered,
+                        "silk-local-pause",
+                        if paused { "继续下载" } else { "暂停下载" },
+                        if paused { "play" } else { "pause" },
+                        RailKind::Normal,
+                        false,
+                        false,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_silk_detail_auto_translate(cx);
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_silk_pause(pause_key.clone(), cx);
                     })),
-            )
-            .child({
-                let target = folder.clone();
-                common::open_mod_folder_button("silk-local-open").on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.open_silk_folder(
-                            target.to_string_lossy().into_owned(),
-                            cx,
-                        );
-                    },
-                ))
-            })
-            .child(common::config_file_button(
-                config_file,
+                )
+                .child(
+                    common::detail_rail_button(
+                        cx,
+                        hovered,
+                        "silk-local-cancel",
+                        "取消下载",
+                        "close",
+                        RailKind::Danger,
+                        false,
+                        false,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.cancel_silk(cancel_key.clone(), cx);
+                    })),
+                );
+        } else {
+            let folder_target = folder.to_string_lossy().into_owned();
+            rail = rail.child(
+                common::detail_rail_button(
+                    cx,
+                    hovered,
+                    "silk-local-open",
+                    "打开",
+                    "folder",
+                    RailKind::Normal,
+                    false,
+                    true,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_silk_folder(folder_target.clone(), cx);
+                })),
+            );
+            rail = rail.child(common::detail_rail_config(
+                cx,
+                hovered,
                 "silk-local-config",
-                cx,
-            ))
-            .when_some(update_to.clone(), |col, update| {
-                col.child(
-                    common::update_button(
-                        format!("更新到 v{update}"),
-                        "silk-local-update",
-                        Btn::Primary,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.update_local_silk_mod(key_for_update.clone(), cx);
-                    })),
-                )
-            })
-            .when(!page_url.is_empty(), |actions| {
-                let url = page_url.clone();
-                actions.child(
-                    btn_icon("在 Thunderstore 打开", "external", Btn::Subtle)
-                        .h(px(34.))
-                        .rounded(px(7.))
-                        .w_full()
-                        .id("silk-local-thunderstore")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Err(e) = launch::open_url(&url) {
-                                this.state.log_error(e);
-                            }
-                            cx.notify();
-                        })),
-                )
-            })
-            .when(!website.is_empty(), |actions| {
-                let url = website.clone();
-                actions.child(
-                    btn_icon("在 GitHub 打开", "external", Btn::Subtle)
-                        .h(px(34.))
-                        .rounded(px(7.))
-                        .w_full()
-                        .id("silk-local-github")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Err(e) = launch::open_url_direct(&url) {
-                                this.state.log_error(e);
-                            }
-                            cx.notify();
-                        })),
-                )
-            })
-            .child(
-                btn_icon(translate_label, "sparkle", Btn::Subtle)
-                    .h(px(34.))
-                    .rounded(px(7.))
-                    .w_full()
-                    .id("silk-local-translate")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_local_detail_translate(
-                            translate_key.clone(),
-                            translate_body.clone(),
-                            translate_target.clone(),
-                            cx,
-                        );
-                    })),
-            )
-            .child(self.note_edit_button(
-                "btn-silk-note",
-                note_key.clone(),
-                note_game_path.clone(),
-                cx,
+                config_file,
+                true,
             ));
+            let link_btn = if !page_url.is_empty() {
+                let url = page_url.clone();
+                common::detail_rail_button(
+                    cx,
+                    hovered,
+                    "silk-local-thunderstore",
+                    "Thunderstore",
+                    "thunderstore",
+                    RailKind::Normal,
+                    true,
+                    true,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Err(e) = launch::open_url(&url) {
+                        this.state.log_error(e);
+                    }
+                    cx.notify();
+                }))
+            } else if !website.is_empty() {
+                let url = website.clone();
+                common::detail_rail_button(
+                    cx,
+                    hovered,
+                    "silk-local-github",
+                    "GitHub",
+                    "github",
+                    RailKind::Normal,
+                    true,
+                    true,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Err(e) = launch::open_url_direct(&url) {
+                        this.state.log_error(e);
+                    }
+                    cx.notify();
+                }))
+            } else {
+                common::detail_rail_button(
+                    cx,
+                    hovered,
+                    "silk-local-github",
+                    "GitHub",
+                    "github",
+                    RailKind::Normal,
+                    true,
+                    true,
+                )
+                .opacity(0.55)
+            };
+            rail = rail.child(link_btn);
+        }
+        let translate = common::detail_translate_rail(
+            cx,
+            common::TranslateRailState {
+                hovered: translate_hovered,
+                translating: readme_translating,
+                showing_translated,
+                auto: auto_translate,
+                pos: self.detail_translate_pos.unwrap_or_else(|| {
+                    common::default_translate_pos(self.detail_viewport_h)
+                }),
+            },
+            move |this, cx| {
+                this.toggle_local_detail_translate(
+                    translate_key.clone(),
+                    translate_body.clone(),
+                    translate_target.clone(),
+                    cx,
+                );
+            },
+            |this, cx| {
+                this.toggle_silk_detail_auto_translate(cx);
+            },
+        );
 
         DetailSections {
             body: body.into_any_element(),
-            actions: actions.into_any_element(),
+            rail: rail.into_any_element(),
+            translate,
+            note_entry,
         }
     }
 
@@ -1253,7 +1329,20 @@ impl AppRoot {
         let showing_translated = self.state.silk.listing_translated;
         let translated_names = self.state.silk.translated_names.clone();
         let translated_descriptions = self.state.silk.translated_descriptions.clone();
-        let rows: Vec<(String, String, String, String, String, u64, String, bool, Option<String>)> = self
+        let rows: Vec<(
+            String,
+            String,
+            String,
+            String,
+            String,
+            u64,
+            String,
+            bool,
+            Option<String>,
+            String,
+            Vec<String>,
+            String,
+        )> = self
             .state
             .silk_filtered()
             .into_iter()
@@ -1275,6 +1364,9 @@ impl AppRoot {
                     m.size_text(),
                     m.is_pinned,
                     installed,
+                    m.version.clone(),
+                    m.categories.clone(),
+                    m.author.clone(),
                 )
             })
             .collect();
@@ -1286,14 +1378,13 @@ impl AppRoot {
             + usize::from(self.state.silk.deprecated)
             + usize::from(self.state.silk.nsfw);
 
-        let mut list = card()
+        let mut list = col()
             .w_full()
             .min_w(px(0.))
             .min_h(px(0.))
             .id("silk-online-list")
             .overflow_y_scroll()
-            .track_scroll(&silk_scroll)
-            .p(px(6.));
+            .track_scroll(&silk_scroll);
         if rows.is_empty() {
             list = list.child(
                 col().gap(px(8.)).items_center().p(px(32.)).child(muted(if loading {
@@ -1309,15 +1400,16 @@ impl AppRoot {
         // 避免一帧里把 400+ 行全部建成元素并请求封面。
         // 不能用 top_item()/bottom_item()：它们数的是当前已构造的子元素（占位 + 几十行），
         // 不是原始 Mod 行号，滚到深处就会一直渲染顶部附近的行，表现为列表空白。
-        const ROW_HEIGHT: f32 = 54.0;
-        const LIST_PADDING: f32 = 6.0;
+        const ROW_HEIGHT: f32 = 60.0;
+        const ROW_STRIDE: f32 = 66.0;
+        const LIST_PADDING: f32 = 0.0;
         const OVERSCAN_ROWS: usize = 8;
         const MIN_RENDER_ROWS: usize = 24;
         // gpui 向下滚动时 offset.y 是负值，自定义滚动条也是按 -offset.y 算进度。
         let scroll_top = (-f32::from(silk_scroll.offset().y) - LIST_PADDING).max(0.0);
         let viewport_height = f32::from(silk_scroll.bounds().size.height).max(0.0);
-        let first_visible = (scroll_top / ROW_HEIGHT) as usize;
-        let visible_rows = (viewport_height / ROW_HEIGHT) as usize;
+        let first_visible = (scroll_top / ROW_STRIDE) as usize;
+        let visible_rows = (viewport_height / ROW_STRIDE) as usize;
         let first_visible = first_visible.saturating_sub(OVERSCAN_ROWS).min(rows.len());
         let last_visible = first_visible
             .saturating_add(visible_rows)
@@ -1327,11 +1419,14 @@ impl AppRoot {
         if first_visible > 0 {
             list = list.child(
                 div()
-                    .h(px(ROW_HEIGHT * first_visible as f32))
+                    .h(px(ROW_STRIDE * first_visible as f32))
                     .flex_shrink_0(),
             );
         }
-        for (index, (key, name, namespace, description, icon_url, downloads, size, pinned, installed)) in rows
+        for (
+            index,
+            (key, name, _namespace, _description, icon_url, _downloads, size, _pinned, installed, version, _categories, _author),
+        ) in rows
             .iter()
             .enumerate()
             .skip(first_visible)
@@ -1345,151 +1440,170 @@ impl AppRoot {
             let pick_key = key.clone();
             let install_key = key.clone();
             let update_to = self.state.silk_update_for(key);
-            // 收藏星标：下载态放进进度与暂停按钮之间，平时仍在安装按钮左边。
             let star_key = crate::state::AppState::silk_favorite_key(key);
             let is_fav = self.state.is_favorite(&star_key);
             let fav_raw = key.clone();
-            let make_star = move |cx: &mut Context<Self>| -> AnyElement {
-                let clicked_key = fav_raw.clone();
-                btn_row_star(is_fav)
-                    .id(("silk-online-star", index))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let key = crate::state::AppState::silk_favorite_key(&clicked_key);
-                        let label = if this.state.is_favorite(&key) { "已取消收藏" } else { "已收藏" };
-                        match this.state.toggle_favorite(key) {
-                            Ok(_) => this.state.log_info(label),
-                            Err(e) => this.state.log_error(format!("收藏失败：{e}")),
-                        }
-                        cx.notify();
-                    }))
-                    .flex_shrink_0()
-                    .into_any_element()
-            };
-            let has_task = task.is_some();
-            // 非下载态才在行尾放收藏星标；下载态星标收进操作区，不占额外间距。
-            let outer_star: AnyElement = make_star(cx);
-            // 按钮和选中区是兄弟节点：嵌套 click 在 gpui 下常只有一层收到事件。
-            let action: AnyElement = if let Some(task) = task {
+            let outer_star: AnyElement = btn_row_star(is_fav)
+                .id(("silk-online-star", index))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let key = crate::state::AppState::silk_favorite_key(&fav_raw);
+                    let label = if this.state.is_favorite(&key) {
+                        "已取消收藏"
+                    } else {
+                        "已收藏"
+                    };
+                    match this.state.toggle_favorite(key) {
+                        Ok(_) => this.state.log_info(label),
+                        Err(e) => this.state.log_error(format!("收藏失败：{e}")),
+                    }
+                    cx.notify();
+                }))
+                .into_any_element();
+            // 行尾：状态胶囊 + 操作按钮，按下载 / 可更新 / 已安装 / 未安装切换。
+            let action_id = ("silk-online-row-action", index);
+            let side: AnyElement = if let Some(task) = task {
                 let pause_key = key.clone();
                 let cancel_key = key.clone();
                 let paused = task.paused;
+                let (pos, total) = self.state.silk_task_position(&key);
                 row()
                     .gap(px(6.))
-                    // 抽屉打开后列表变窄：整组操作区可收缩，进度条让出宽度，
-                    // 保证最右「安装中」按钮始终完整可见。
-                    .flex_initial()
-                    .min_w(px(0.))
+                    .flex_shrink_0()
                     .items_center()
+                    .child(status_download_pill(
+                        name.clone(),
+                        pos,
+                        total,
+                        task.percent(),
+                    ))
                     .child(
-                        div()
-                            .w(px(140.))
-                            .min_w(px(0.))
-                            .flex_shrink()
-                            .child(task_progress(&task)),
+                        btn_row_icon_only(if paused { "play" } else { "pause" })
+                            .id(("silk-pause", index))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_silk_pause(pause_key.clone(), cx);
+                            })),
                     )
                     .child(
-                        btn_row_icon(
-                            if paused { "继续" } else { "暂停" },
-                            if paused { "play" } else { "pause" },
-                            Btn::Control,
-                        )
-                        .flex_shrink_0()
-                        .id(("silk-pause", index))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_silk_pause(pause_key.clone(), cx);
-                        })),
-                    )
-                    .child(
-                        btn_row_icon("取消", "close", Btn::Control)
-                            .flex_shrink_0()
+                        btn_row_icon_only("close")
                             .id(("silk-cancel", index))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.cancel_silk(cancel_key.clone(), cx);
                             })),
                     )
-                    .child(make_star(cx))
+                    .child(btn_row_disabled("安装中", "download", true).id(action_id))
+                    .into_any_element()
+            } else if let Some(update) = update_to.clone() {
+                let text = version_transition(
+                    installed.as_deref().unwrap_or(""),
+                    Some(&update),
+                );
+                row()
+                    .gap(px(8.))
+                    .flex_shrink_0()
+                    .items_center()
+                    .child(status_dot_pill(format!("可更新 {text}"), Tone::Amber))
                     .child(
-                        btn_row_disabled("安装中", "download", true)
-                            .flex_shrink_0()
-                            .id(("silk-online-row-action", index)),
+                        btn_row_icon("更新", "refresh", Btn::Warning)
+                            .id(action_id)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.install_silk(install_key.clone(), cx);
+                                cx.notify();
+                            })),
                     )
                     .into_any_element()
-            } else if update_to.is_some() {
-                btn_row_icon("更新", "refresh", Btn::Warning)
-                    .id(("silk-online-row-action", index))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.install_silk(install_key.clone(), cx);
-                        cx.notify();
-                    }))
-                    .into_any_element()
-            } else if installed.is_some() {
-                btn_row_icon("已安装", "check", Btn::Success)
-                    .id(("silk-online-row-action", index))
+            } else if let Some(installed_v) = installed.clone() {
+                row()
+                    .gap(px(8.))
+                    .flex_shrink_0()
+                    .items_center()
+                    .child(btn_row_icon("已安装", "check", Btn::Success).id(action_id))
                     .into_any_element()
             } else {
-                btn_row_icon("安装", "download", Btn::Install)
-                    .id(("silk-online-row-action", index))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.install_silk(install_key.clone(), cx);
-                        cx.notify();
-                    }))
+                row()
+                    .gap(px(8.))
+                    .flex_shrink_0()
+                    .items_center()
+                    .child(
+                        btn_row_icon("安装", "download", Btn::Install)
+                            .id(action_id)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.install_silk(install_key.clone(), cx);
+                                cx.notify();
+                            })),
+                    )
                     .into_any_element()
             };
+            // 行与行之间留 6px 间隙（行卡片高 60 + 间隙 6 = 66）的独立圆角行卡片。
             list = list.child(
-                row()
+                col()
+                    .w_full()
+                    .h(px(ROW_STRIDE))
+                    .flex_shrink_0()
+                    .pb(px(6.))
+                    .child(
+                        row()
                     .id(("silk-online-row", index))
+                    .relative()
                     .w_full()
                     .h(px(ROW_HEIGHT))
                     .flex_shrink_0()
                     .gap(px(10.))
                     .px(px(10.))
-                    .rounded(px(R_MD))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(PANEL))
                     .items_center()
-                    .when(active, |d| d.bg(rgb(ACCENT_SOFT)).border_1().border_color(rgb(ACCENT)))
-                    .when(!active, |d| d.hover(|s| s.bg(rgb(PANEL_HOVER))))
-                    .child(silk_image(self, cx, icon_url, 40., 40., load_icon))
+                    .when(active, |d| d.bg(rgb(ACCENT_SOFT)).border_color(rgb(ACCENT)))
+                    .when(!active, |d| {
+                        d.hover(|s| {
+                            s.bg(rgb(PANEL_HOVER)).border_color(rgb(BORDER_STRONG))
+                        })
+                    })
+                    .child(outer_star)
+                    .child(silk_image(self, cx, icon_url, 34., 34., load_icon))
                     .child(
                         row()
                             .id(("silk-online-pick", index))
                             .flex_1()
                             .min_w(px(0.))
+                            .h_full()
                             .gap(px(10.))
                             .overflow_hidden()
                             .items_center()
+                            .cursor_pointer()
                             .child(
                                 col()
                                     .flex_1()
                                     .min_w(px(0.))
-                                    .gap(px(3.))
+                                    .gap(px(4.))
                                     .child(
                                         row()
-                                            .gap(px(6.))
+                                            .gap(px(7.))
+                                            .min_w(px(0.))
+                                            .items_center()
                                             .child(
                                                 div()
-                                                    .text_size(px(FS_BASE))
-                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .min_w(px(0.))
+                                                    .text_size(px(13.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(rgb(TEXT))
                                                     .whitespace_nowrap()
                                                     .text_ellipsis()
                                                     .overflow_hidden()
                                                     .child(name.clone()),
-                                            )
-                                            .when(*pinned, |r| r.child(badge("置顶", SUCCESS, SUCCESS_SOFT)))
-                                            .when(installed.is_some(), |r| {
-                                                r.child(badge("已安装", INSTALLED_FG, INSTALLED_BG))
-                                            }),
+                                            ),
                                     )
-                                    .child(
-                                        div()
-                                            .text_size(px(FS_XS))
-                                            .text_color(rgb(TEXT_MUTED))
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .overflow_hidden()
-                                            .child(format!(
-                                                "{namespace} · {downloads} 下载 · {size} · {description}"
-                                            )),
-                                    ),
+                                    .child({
+                                        let mut badge_row =
+                                            row().gap(px(5.)).flex_nowrap().overflow_hidden();
+                                        if !version.trim().is_empty() {
+                                            badge_row = badge_row
+                                                .child(meta_version(format!("v{version}")))
+                                                .child(meta_sep());
+                                        }
+                                        badge_row.child(meta_size(size.clone()))
+                                    }),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.select_silk(pick_key.clone(), cx);
@@ -1500,14 +1614,14 @@ impl AppRoot {
                                 cx.notify();
                             })),
                     )
-                    .when(!has_task, |d| d.child(outer_star))
-                    .child(action),
+                    .child(side),
+                    ),
             );
         }
         if last_visible < rows.len() {
             list = list.child(
                 div()
-                    .h(px(ROW_HEIGHT * (rows.len() - last_visible) as f32))
+                    .h(px(ROW_STRIDE * (rows.len() - last_visible) as f32))
                     .flex_shrink_0(),
             );
         }
@@ -1542,41 +1656,43 @@ impl AppRoot {
                             .gap(px(8.))
                             .items_center()
                             .child(
-                                btn_toolbar_icon(format!("排序：{}  ▾", ordering.label()), "sliders")
+                                btn_sort_small(ordering.label())
                                     .id("silk-sort-btn")
-                                    .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                                    .on_click(cx.listener(
+                                        |this, event: &gpui::ClickEvent, _, cx| {
+                                            this.state.close_dropdowns();
+                                            let pos = event.position();
+                                            this.state.dropdown_origin = Some(gpui::point(
+                                                pos.x - px(96.),
+                                                pos.y + px(20.),
+                                            ));
+                                            this.state.silk_sort_open = true;
+                                            cx.notify();
+                                        },
+                                    )),
+                            )
+                            .child({
+                                let mut filter_btn =
+                                    btn_toolbar_icon("筛选", "box").id("silk-filter-btn");
+                                if active_filters > 0 {
+                                    filter_btn = filter_btn.child(
+                                        toolbar_count_pill(active_filters),
+                                    );
+                                }
+                                filter_btn.on_click(cx.listener(
+                                    |this, event: &gpui::ClickEvent, _, cx| {
                                         this.state.close_dropdowns();
                                         let pos = event.position();
                                         this.state.dropdown_origin = Some(gpui::point(
-                                            pos.x - px(96.),
-                                            pos.y + px(20.),
+                                            pos.x - px(120.),
+                                            // 菜单较高，往上贴住按钮展开，避免底部“清除全部筛选”被窗口裁掉。
+                                            pos.y - px(40.),
                                         ));
-                                        this.state.silk_sort_open = true;
+                                        this.state.silk_filter_open = true;
                                         cx.notify();
-                                    })),
-                            )
-                            .child(
-                                btn_toolbar_icon(
-                                    if active_filters == 0 {
-                                        "筛选  ▾".to_string()
-                                    } else {
-                                        format!("筛选 {}  ▾", active_filters)
                                     },
-                                    "box",
-                                )
-                                .id("silk-filter-btn")
-                                .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
-                                    this.state.close_dropdowns();
-                                    let pos = event.position();
-                                    this.state.dropdown_origin = Some(gpui::point(
-                                        pos.x - px(120.),
-                                        // 菜单较高，往上贴住按钮展开，避免底部“清除全部筛选”被窗口裁掉。
-                                        pos.y - px(40.),
-                                    ));
-                                    this.state.silk_filter_open = true;
-                                    cx.notify();
-                                })),
-                            )
+                                ))
+                            })
                             .child(
                                 btn_toolbar_icon(
                                     if list_translating {
@@ -1609,17 +1725,14 @@ impl AppRoot {
                                     .id("silk-online-refresh")
                                     .on_click(cx.listener(|this, _, _, cx| this.fetch_silk(cx))),
                             )
-                            .child(badge(
-                                if loading {
-                                    format!("{} · 拉取中", rows.len())
-                                } else if total > rows.len() {
-                                    format!("{} / {total}", rows.len())
-                                } else {
-                                    format!("{} 个", rows.len())
-                                },
-                                ACCENT,
-                                ACCENT_SOFT,
-                            )),
+                            .child(div().flex_1())
+                            .child(faint(if loading {
+                                format!("{} · 拉取中…", rows.len())
+                            } else if total > rows.len() {
+                                format!("{} / {total}", rows.len())
+                            } else {
+                                format!("共 {} 个", rows.len())
+                            })),
                     )
             )
             .when(!error.is_empty(), |c| c.child(faint(format!("部分数据拉取失败：{error}"))))
@@ -1634,23 +1747,35 @@ impl AppRoot {
                     .child(
                         row()
                             .gap(px(10.))
-                            .flex_wrap()
+                            .flex_nowrap()
                             .items_center()
                             .child(icon("box", 17., ACCENT))
                             .child(title("模组列表"))
                             // 与本地模组页一致：安装状态横排标签紧跟在标题右侧。
-                            .child({
+                            .child(div().min_w(px(0.)).flex_shrink().overflow_hidden().child({
                                 let labels = self.state.silk_install_labels();
+                                let counts = self.state.silk_install_counts();
                                 let current = self.state.silk_install_filter;
-                                let mut chips = row().gap(px(2.));
+                                let mut chips = row().gap(px(6.));
                                 for (index, (value, label)) in OnlineInstallFilter::ALL
                                     .iter()
                                     .zip(labels)
                                     .enumerate()
                                 {
                                     let value = *value;
+                                    let text = label
+                                        .split(' ')
+                                        .next()
+                                        .unwrap_or(label.as_str())
+                                        .to_string();
+                                    let dot = match value {
+                                        OnlineInstallFilter::All => None,
+                                        OnlineInstallFilter::Installed => Some(Tone::Green),
+                                        OnlineInstallFilter::NotInstalled => Some(Tone::Neutral),
+                                        OnlineInstallFilter::Outdated => Some(Tone::Amber),
+                                    };
                                     chips = chips.child(
-                                        chip(label, current == value)
+                                        filter_chip(&text, counts[index], current == value, dot)
                                             .id(("silk-install-chip", index))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.state.silk_install_filter = value;
@@ -1660,7 +1785,7 @@ impl AppRoot {
                                     );
                                 }
                                 chips
-                            }),
+                            })),
                     )
                     .child(
                         div()
@@ -1707,7 +1832,9 @@ impl AppRoot {
             return DetailSections {
                 body: common::empty_detail("找不到这个包", "它可能已从 Thunderstore 下架。")
                     .into_any_element(),
-                actions: div().into_any_element(),
+                rail: div().into_any_element(),
+                translate: div().into_any_element(),
+                note_entry: div().into_any_element(),
             };
         };
 
@@ -1739,40 +1866,51 @@ impl AppRoot {
         let detail_translating = self.state.silk.detail_translating;
         let website = item.website_url.clone();
         let mut header_links = row()
-            .gap(px(6.))
+            .gap(px(5.))
             .flex_wrap()
-            .child(badge(
-                if item.version.is_empty() {
-                    "版本加载中".to_string()
-                } else {
-                    format!("v{}", item.version)
-                },
-                SUCCESS,
-                SUCCESS_SOFT,
-            ))
-            .child(badge(item.namespace.clone(), ACCENT, ACCENT_SOFT));
-        if let Some(version) = &installed_version {
-            header_links = header_links.child(badge(
-                format!("已安装 · {}", version_transition(version, update_to.as_deref())),
-                if update_to.is_some() { WARNING } else { SUCCESS },
-                if update_to.is_some() { WARNING_SOFT } else { SUCCESS_SOFT },
-            ));
-        }
-        if !website.is_empty() {
-            let url = website.clone();
-            header_links = header_links.child(
-                badge("GitHub", CYAN, CYAN_SOFT)
-                    .id("silk-detail-github")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Err(e) = launch::open_url(&url) {
-                            this.state.log_error(e);
-                        }
-                        cx.notify();
-                    })),
-            );
+            .child(tag_version(if item.version.is_empty() {
+                "版本加载中".to_string()
+            } else {
+                format!("v{}", item.version)
+            }))
+            .child(tag_size(item.size_text()));
+        for category in &item.categories {
+            header_links =
+                header_links.child(category_tag(crate::app::silk_filter_label(category)));
         }
         if item.download_url.is_empty() && self.state.silk.detail_loading {
-            header_links = header_links.child(badge("补全中…", WARNING, WARNING_SOFT));
+            header_links = header_links.child(icon_tag("补全中…", "refresh", Tone::Amber));
+        }
+        let mut status_row = row().gap(px(5.)).flex_wrap();
+        if let Some(task) = detail_task.as_ref() {
+            let (pos, total) = self.state.silk_task_position(&key);
+            status_row = status_row.child(status_download_pill(
+                item.name.clone(),
+                pos,
+                total,
+                task.percent(),
+            ));
+        } else if let Some(update) = update_to.clone() {
+            let text = version_transition(
+                installed_version.as_deref().unwrap_or(""),
+                Some(&update),
+            );
+            status_row = status_row.child(status_dot_pill(format!("可更新 {text}"), Tone::Amber));
+            if let Some(version) = installed_version.clone() {
+                let label = if version.trim().is_empty() {
+                    "已安装".to_string()
+                } else {
+                    format!("已安装 v{version}")
+                };
+                status_row = status_row.child(status_check_pill(label));
+            }
+        } else if let Some(version) = installed_version.clone() {
+            let label = if version.trim().is_empty() {
+                "已安装".to_string()
+            } else {
+                format!("已安装 v{version}")
+            };
+            status_row = status_row.child(status_check_pill(label));
         }
 
         let mut body = col()
@@ -1810,21 +1948,16 @@ impl AppRoot {
                         ),
                 ),
             )
+            .child(divider())
+            .child(status_row)
+            .child(divider())
             .child(
                 row()
                     .gap(px(6.))
                     .flex_wrap()
                     .child(meta_chip(format!("作者 {}", item.author)))
-                    .child(meta_chip(format!("下载 {}", item.download_count)))
-                    .child(meta_chip(item.size_text())),
+                    .child(meta_chip(format!("下载 {}", item.download_count))),
             );
-        if !item.categories.is_empty() {
-            let mut tags = row().gap(px(5.)).flex_wrap();
-            for category in &item.categories {
-                tags = tags.child(tag(category.clone()));
-            }
-            body = body.child(tags);
-        }
         body = body
             .child(section_head("book", "说明（README）"))
             .child(readme_view(&display_body));
@@ -1855,136 +1988,110 @@ impl AppRoot {
                 .child(deps);
         }
 
-        let actions = col()
-            .w_full()
-            .gap(px(8.))
-            .child(
-                row()
-                    .id("silk-detail-auto-translate")
-                    .h(px(28.))
-                    .gap(px(8.))
-                    .items_center()
-                    .cursor_pointer()
-                    .px(px(2.))
-                    .rounded(px(R_SM))
-                    .hover(|s| s.bg(rgb(RAISED)))
-                    .child(filter_checkbox(auto_translate))
-                    .child(
-                        div()
-                            .text_size(px(FS_SM))
-                            .text_color(rgb(if auto_translate { SUCCESS } else { TEXT_MUTED }))
-                            .child("总是打开一键翻译"),
+        let hovered = self.detail_rail_hover;
+        let translate_hovered = self.detail_translate_open();
+        let mut rail = row().gap(px(6.)).items_center();
+        if let Some(task) = detail_task {
+            let pause_key = key.clone();
+            let cancel_key = key.clone();
+            let paused = task.paused;
+            rail = rail
+                .child(
+                    common::detail_rail_button(
+                        cx,
+                        hovered,
+                        "silk-detail-pause",
+                        if paused { "继续下载" } else { "暂停下载" },
+                        if paused { "play" } else { "pause" },
+                        RailKind::Normal,
+                        false,
+                        false,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_silk_detail_auto_translate(cx);
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_silk_pause(pause_key.clone(), cx);
                     })),
-            )
-            .child(if let Some(task) = detail_task {
-                let pause_key = key.clone();
-                let cancel_key = key.clone();
-                let paused = task.paused;
-                col()
-                    .gap(px(6.))
-                    .child(task_progress(&task))
-                    .child(
-                        row()
-                            .gap(px(6.))
-                            .items_center()
-                            .child(div().flex_1())
-                            .child(
-                                btn_icon(
-                                    if paused { "继续" } else { "暂停" },
-                                    if paused { "play" } else { "pause" },
-                                    Btn::Control,
-                                )
-                                .flex_1()
-                                .h(px(34.))
-                                .rounded(px(7.))
-                                .id("silk-detail-pause")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.toggle_silk_pause(pause_key.clone(), cx);
-                                })),
-                            )
-                            .child(
-                                btn_icon("取消", "close", Btn::Control)
-                                    .flex_1()
-                                    .h(px(34.))
-                                    .rounded(px(7.))
-                                    .id("silk-detail-cancel")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.cancel_silk(cancel_key.clone(), cx);
-                                    })),
-                            ),
+                )
+                .child(
+                    common::detail_rail_button(
+                        cx,
+                        hovered,
+                        "silk-detail-cancel",
+                        "取消下载",
+                        "close",
+                        RailKind::Danger,
+                        false,
+                        false,
                     )
-                    .into_any_element()
-            } else if let Some(update) = update_to.clone() {
-                let update_key = key.clone();
-                btn_icon(format!("更新到 v{update}"), "download", Btn::Warning)
-                    .h(px(34.))
-                    .rounded(px(7.))
-                    .w_full()
-                    .id("silk-online-install")
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.update_silk(update_key.clone(), cx);
-                    }))
-                    .into_any_element()
-            } else if installed_version.is_some() {
-                btn_icon("已安装", "check", Btn::Success)
-                    .h(px(34.))
-                    .rounded(px(7.))
-                    .w_full()
-                    .id("silk-online-install")
-                    .into_any_element()
-            } else {
-                let install_key = key.clone();
-                btn_icon("安装", "download", Btn::Install)
-                    .h(px(34.))
-                    .rounded(px(7.))
-                    .w_full()
-                    .id("silk-online-install")
+                        this.cancel_silk(cancel_key.clone(), cx);
+                    })),
+                );
+        } else {
+            let open_url = page_url.clone();
+            rail = rail.child(
+                common::detail_rail_button(
+                    cx,
+                    hovered,
+                    "silk-online-open",
+                    "Thunderstore",
+                    "thunderstore",
+                    RailKind::Normal,
+                    true,
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Err(e) = launch::open_url(&open_url) {
+                        this.state.log_error(e);
+                    }
+                    cx.notify();
+                })),
+            );
+            if !website.trim().is_empty() {
+                let url = website.clone();
+                rail = rail.child(
+                    common::detail_rail_button(
+                        cx,
+                        hovered,
+                        "silk-detail-github",
+                        "GitHub",
+                        "github",
+                        RailKind::Normal,
+                        true,
+                        false,
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.install_silk(install_key.clone(), cx);
-                        cx.notify();
-                    }))
-                    .into_any_element()
-            })
-            .child(
-                btn_icon("在 Thunderstore 打开", "external", Btn::Subtle)
-                    .h(px(34.))
-                    .rounded(px(7.))
-                    .w_full()
-                    .id("silk-online-open")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Err(e) = launch::open_url(&page_url) {
+                        if let Err(e) = launch::open_url_direct(&url) {
                             this.state.log_error(e);
                         }
                         cx.notify();
                     })),
-            )
-            .child(
-                btn_icon(
-                    if detail_translating {
-                        "翻译中…".to_string()
-                    } else if showing_detail_translated {
-                        "显示原文".to_string()
-                    } else {
-                        "一键翻译".to_string()
-                    },
-                    "sparkle",
-                    Btn::Subtle,
-                )
-                .h(px(34.))
-                .rounded(px(7.))
-                .w_full()
-                .id("silk-detail-translate")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle_silk_detail_translate(cx);
-                })),
-            );
+                );
+            }
+        }
+        let translate = common::detail_translate_rail(
+            cx,
+            common::TranslateRailState {
+                hovered: translate_hovered,
+                translating: detail_translating,
+                showing_translated: showing_detail_translated,
+                auto: auto_translate,
+                pos: self.detail_translate_pos.unwrap_or_else(|| {
+                    common::default_translate_pos(self.detail_viewport_h)
+                }),
+            },
+            |this, cx| {
+                this.toggle_silk_detail_translate(cx);
+            },
+            |this, cx| {
+                this.toggle_silk_detail_auto_translate(cx);
+            },
+        );
 
         DetailSections {
             body: body.into_any_element(),
-            actions: actions.into_any_element(),
+            rail: rail.into_any_element(),
+            translate,
+            note_entry: div().into_any_element(),
         }
     }
 
@@ -2248,31 +2355,34 @@ mod tests {
         let src = include_str!("silksong.rs");
         let code = src.split("#[cfg(test)]").next().unwrap_or(src);
         let start = code
-            .find("let action: AnyElement = if let Some(task) = task")
+            .find("let side: AnyElement = if let Some(task) = task")
             .expect("应有下载态操作区");
         let end = code[start..]
-            .find("} else if update_to.is_some()")
+            .find("} else if let Some(update) = update_to.clone()")
             .map(|offset| start + offset)
             .unwrap_or(code.len());
         let block = &code[start..end];
-        let progress = block.find("task_progress").expect("下载态应有进度");
+        let progress = block
+            .find("status_download_pill(")
+            .expect("下载态应有进度状态胶囊");
         let pause = block.find("if paused").expect("下载态应有暂停按钮");
         let cancel = block
-            .find("btn_row_icon(\"取消\", \"close\", Btn::Control)")
+            .find("btn_row_icon_only(\"close\")")
             .expect("下载态应有取消按钮");
-        let star = block
-            .find("make_star(cx)")
-            .expect("下载态收藏星标应在操作区内");
         let installing = block
             .find("btn_row_disabled(\"安装中\", \"download\", true)")
             .expect("最右按钮应改为安装中");
         assert!(
-            progress < pause && pause < cancel && cancel < star && star < installing,
-            "暂停/取消须在收藏左边，安装中按钮保持在最右，不影响右侧布局"
+            progress < pause && pause < cancel && cancel < installing,
+            "下载态应为 进度胶囊 → 暂停 → 取消 → 安装中"
         );
+        let row_at = code.find(".id((\"silk-online-row\", index))").unwrap();
+        let row = &code[row_at..row_at + 1400];
         assert!(
-            block.contains(".w(px(140.))"),
-            "进度区须留足宽度，阶段文字不能被截断"
+            row.contains(".child(outer_star)")
+                && row.find(".child(outer_star)").unwrap()
+                    < row.find(".child(side)").unwrap_or(row.len()),
+            "收藏星标固定在行首，行尾为状态 + 操作"
         );
     }
 
@@ -2345,10 +2455,10 @@ mod tests {
         assert!(
             code.contains("silk-install-chip")
                 && code.contains("silk_install_labels()")
-                && code.contains("chip(label, current == value)")
+                && code.contains("filter_chip(")
                 && !code.contains("btn-silk-install-filter")
                 && !code.contains("faint(format!(\"{} / {total}\", rows.len()))"),
-            "模组列表右侧应是和本地页同款的横排安装状态标签，不再是下拉或 x/total 文本"
+            "模组列表应是和本地页同款的筛选胶囊，不再是下拉或 x/total 文本"
         );
         let title_at = code
             .find("title(\"模组列表\")")
@@ -2396,15 +2506,16 @@ mod tests {
         let src = include_str!("silksong.rs");
         let code = src.split("#[cfg(test)]").next().unwrap_or(src);
         for needle in [
-            "const ROW_HEIGHT: f32 = 54.0;",
+            "const ROW_HEIGHT: f32 = 60.0;",
+            "const ROW_STRIDE: f32 = 66.0;",
             "const MIN_RENDER_ROWS: usize = 24;",
             "-f32::from(silk_scroll.offset().y)",
             "f32::from(silk_scroll.bounds().size.height)",
             ".skip(first_visible)",
             ".take(last_visible.saturating_sub(first_visible))",
-            "ROW_HEIGHT * first_visible as f32",
-            "ROW_HEIGHT * (rows.len() - last_visible) as f32",
-            "silk_image(self, cx, icon_url, 40., 40., load_icon)",
+            "ROW_STRIDE * first_visible as f32",
+            "ROW_STRIDE * (rows.len() - last_visible) as f32",
+            "silk_image(self, cx, icon_url, 34., 34., load_icon)",
         ] {
             assert!(code.contains(needle), "缺少可见行渲染约束: {needle}");
         }
@@ -2434,7 +2545,7 @@ mod tests {
     }
 
     #[test]
-    fn silk_detail_install_button_is_clickable_before_detail_loads() {
+    fn silk_detail_has_no_install_or_update_button() {
         let src = include_str!("silksong.rs");
         let code = src.split("#[cfg(test)]").next().unwrap_or(src);
         let start = code
@@ -2448,14 +2559,38 @@ mod tests {
             "详情未加载完不能再禁用安装按钮"
         );
         assert!(
-            detail.contains("btn_icon(\"安装\", \"download\", Btn::Install)")
-                && detail.contains("this.install_silk(install_key.clone(), cx)"),
-            "详情打开时就应显示可点击的安装按钮"
+            detail.contains("silk-online-open") && detail.contains("silk-detail-github"),
+            "在线详情底栏应保留 Thunderstore 与 GitHub 按钮"
         );
         assert!(
-            detail.contains("btn_icon(format!(\"更新到 v{update}\"), \"download\", Btn::Warning)"),
-            "详情更新按钮应使用醒目的橙色样式"
+            detail.contains("launch::open_url_direct(&url)"),
+            "GitHub 按钮必须打开 github.com 直链，不能走镜像"
         );
+        for banned in [
+            "silk-detail-folder",
+            "silk-detail-config",
+            "icon_tag(\"GitHub\"",
+            "launch::open_url(&url)",
+            "note_entry_button",
+        ] {
+            assert!(
+                !detail.contains(banned),
+                "在线详情不应有文件夹/配置/头部 GitHub 标签/镜像链接/笔记入口: {banned}"
+            );
+        }
+        for banned in [
+            "silk-online-install",
+            "RailKind::Blue",
+            "RailKind::Amber",
+            "this.install_silk(",
+            "this.update_silk(",
+            "更新到 v",
+        ] {
+            assert!(
+                !detail.contains(banned),
+                "详情底部操作栏不再放安装/更新按钮（只在模组列表页）: {banned}"
+            );
+        }
     }
 
     #[test]
@@ -2485,8 +2620,7 @@ mod tests {
     fn silk_detail_auto_translate_toggle_is_wired() {
         let src = include_str!("silksong.rs");
         let code = src.split("#[cfg(test)]").next().unwrap_or(src);
-        assert!(code.contains("id(\"silk-detail-auto-translate\")"));
-        assert!(code.contains("总是打开一键翻译"));
+        assert!(code.contains("common::detail_translate_rail("));
         assert!(code.contains("toggle_silk_detail_auto_translate(cx)"));
         assert!(code.contains("maybe_auto_translate_silk_detail"));
 
@@ -2511,26 +2645,24 @@ mod tests {
         for needle in [
             "self.ensure_hollow_local_readme(&name, cx)",
             "说明（README）",
-            "hollow-local-auto-translate",
-            "hollow-local-translate",
+            "common::detail_translate_rail(",
             "toggle_local_detail_translate(",
             "maybe_auto_translate_hollow_local",
             "hollow-local-github",
-            "在 GitHub 打开",
+            "\"github\"",
         ] {
             assert!(local.contains(needle), "空洞本地详情缺少: {needle}");
         }
         for needle in [
             "self.ensure_silk_local_readme_for(&record.key, cx)",
             "说明（README）",
-            "silk-local-auto-translate",
-            "silk-local-translate",
+            "common::detail_translate_rail(",
             "toggle_local_detail_translate(",
             "maybe_auto_translate_silk_local",
             "silk-local-thunderstore",
             "silk-local-github",
-            "在 Thunderstore 打开",
-            "在 GitHub 打开",
+            "\"thunderstore\"",
+            "\"github\"",
         ] {
             assert!(silk.contains(needle), "丝之歌本地详情缺少: {needle}");
         }
