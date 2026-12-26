@@ -497,7 +497,14 @@ impl AppRoot {
             };
             // 下载中：进度胶囊放行尾（与在线模组一致），后跟暂停 / 取消按钮。
             let downloading = if row_downloading {
-                let (pos, total) = self.state.silk_task_position(&key);
+                let (pos, total) = row_task
+                    .as_ref()
+                    .map(|task| task.pill_position(self.state.silk_task_position(&key)))
+                    .unwrap_or((1, 1));
+                let pill_name = row_task
+                    .as_ref()
+                    .map(|task| task.current_name())
+                    .unwrap_or_else(|| name.clone());
                 let pause_key = key.clone();
                 let cancel_key = key.clone();
                 Some(
@@ -506,7 +513,7 @@ impl AppRoot {
                         .flex_shrink_0()
                         .items_center()
                         .child(status_download_pill(
-                            name.clone(),
+                            pill_name,
                             pos,
                             total,
                             row_percent,
@@ -1465,13 +1472,13 @@ impl AppRoot {
                 let pause_key = key.clone();
                 let cancel_key = key.clone();
                 let paused = task.paused;
-                let (pos, total) = self.state.silk_task_position(&key);
+                let (pos, total) = task.pill_position(self.state.silk_task_position(&key));
                 row()
                     .gap(px(6.))
                     .flex_shrink_0()
                     .items_center()
                     .child(status_download_pill(
-                        name.clone(),
+                        task.current_name(),
                         pos,
                         total,
                         task.percent(),
@@ -1883,9 +1890,9 @@ impl AppRoot {
         }
         let mut status_row = row().gap(px(5.)).flex_wrap();
         if let Some(task) = detail_task.as_ref() {
-            let (pos, total) = self.state.silk_task_position(&key);
+            let (pos, total) = task.pill_position(self.state.silk_task_position(&key));
             status_row = status_row.child(status_download_pill(
-                item.name.clone(),
+                task.current_name(),
                 pos,
                 total,
                 task.percent(),

@@ -82,6 +82,7 @@ pub fn install(
     report: Reporter<'_>,
     progress: &mut dyn FnMut(u64, u64),
     control: &DownloadControl,
+    on_plan: &mut dyn FnMut(Vec<String>),
 ) -> Result<Installed, String> {
     if control.is_canceled() {
         return Err(net::CANCELLED.to_string());
@@ -107,11 +108,14 @@ pub fn install(
     }
 
     let tasks = plan(all, target, &installed_now, force);
+    // 安装计划（前置依赖在前、本体在后）交给界面，进度胶囊按它显示「第几个 / 共几个」。
+    // 下载进度统一用英文原名，和实测安装目录/包名一致，也和丝之歌保持同一口径。
+    on_plan(tasks.iter().map(|t| t.name.clone()).collect());
     report(Msg::info(format!(
         "安装计划：{}",
         tasks
             .iter()
-            .map(|t| t.display_name().to_string())
+            .map(|t| t.name.clone())
             .collect::<Vec<_>>()
             .join(" → ")
     )));
@@ -123,11 +127,11 @@ pub fn install(
             return Err(net::CANCELLED.to_string());
         }
         if index > 0 {
-            report(Msg::info(format!("接着安装依赖：{}", task.display_name())));
+            report(Msg::info(format!("接着安装依赖：{}", task.name)));
         }
         report(Msg::info(format!(
             "正在下载 {} v{}…",
-            task.display_name(),
+            task.name,
             task.version
         )));
         if migrate_legacy_install(game_path, task, &mods_dir) {
@@ -155,7 +159,7 @@ pub fn install(
         if !sha256_matches(task, &package_sha) {
             report(Msg::warning(format!(
                 "{} 的安装包 sha256 与目录里的记录不一致，仍继续安装；本地会标记为待更新",
-                task.display_name()
+                task.name
             )));
         }
 
@@ -235,7 +239,7 @@ fn download_package(
 ) -> Result<PathBuf, String> {
     let link = online.link.trim();
     if link.is_empty() {
-        return Err(format!("{} 没有配置下载链接", online.display_name()));
+        return Err(format!("{} 没有配置下载链接", online.name));
     }
     let name = download_file_name(link, online);
     let dir = config::download_dir();
@@ -249,7 +253,7 @@ fn download_package(
             let _ = std::fs::remove_file(&part);
             return Err(e);
         }
-        Err(e) => return Err(format!("下载 {} 失败：{e}", online.display_name())),
+        Err(e) => return Err(format!("下载 {} 失败：{e}", online.name)),
     };
     std::fs::write(&part, &bytes).map_err(|e| format!("写入下载文件失败：{e}"))?;
     std::fs::rename(&part, &dest).map_err(|e| format!("保存下载文件失败：{e}"))?;

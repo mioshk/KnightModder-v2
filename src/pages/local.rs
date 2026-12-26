@@ -180,7 +180,14 @@ impl AppRoot {
 
             // 下载中：进度胶囊放行尾（与在线模组一致），后跟暂停 / 取消按钮。
             let downloading = if row_downloading {
-                let (pos, total) = self.state.online_task_position(&name);
+                let (pos, total) = row_task
+                    .as_ref()
+                    .map(|task| task.pill_position(self.state.online_task_position(&name)))
+                    .unwrap_or((1, 1));
+                let pill_name = row_task
+                    .as_ref()
+                    .map(|task| task.current_name())
+                    .unwrap_or_else(|| name.clone());
                 let pause_name = name.clone();
                 let cancel_name = name.clone();
                 Some(
@@ -189,7 +196,7 @@ impl AppRoot {
                         .flex_shrink_0()
                         .items_center()
                         .child(status_download_pill(
-                            name.clone(),
+                            pill_name,
                             pos,
                             total,
                             row_percent,

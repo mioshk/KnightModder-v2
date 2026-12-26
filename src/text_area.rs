@@ -474,6 +474,11 @@ impl TextArea {
     }
 
     fn index_for_mouse_position(&self, position: Point<Pixels>) -> usize {
+        // 空内容时显示的是占位提示，点击位置不能换算成占位文字的字节偏移，
+        // 否则光标会落到一段并不存在的内容里，输入被写到错误位置。
+        if self.content.is_empty() {
+            return 0;
+        }
         if self.last_lines.is_empty()
             || self.line_ranges.is_empty()
             || self.last_lines.len() != self.line_ranges.len()
@@ -922,8 +927,14 @@ impl Element for TextAreaElement {
             }
         }
 
-        let cursor = if selected_range.is_empty() && !show_placeholder {
-            let offset_in_display = selected_range.start.min(display_text.len());
+        // 空内容（显示占位提示）时也要画光标，否则输入框看起来完全没有插入符；
+        // 占位提示不是真实内容，光标一律落在最前面。
+        let cursor = if selected_range.is_empty() {
+            let offset_in_display = if show_placeholder {
+                0
+            } else {
+                selected_range.start.min(display_text.len())
+            };
             let line_ix = line_index_for_offset(&line_ranges, offset_in_display);
             lines.get(line_ix).and_then(|shaped| {
                 let line_range = &line_ranges[line_ix];
@@ -1098,5 +1109,30 @@ mod tests {
         let column = column_for_offset(text, &lines[0], "中文".len());
         let target = offset_for_column(text, &lines[2], column);
         assert_eq!(&text[target..], "一行");
+    }
+
+    #[test]
+    fn caret_stays_visible_with_placeholder_only_content() {
+        let src = include_str!("text_area.rs");
+        // 仓库里这个文件是 CRLF 换行，比对前先统一成 LF。
+        let code = src
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or(src)
+            .replace("\r\n", "\n");
+        // 空内容时显示的是占位提示，但光标必须照常画出来，否则输入框看着完全没有插入符。
+        assert!(
+            !code.contains("selected_range.is_empty() && !show_placeholder"),
+            "占位提示状态下也必须画光标"
+        );
+        assert!(
+            code.contains("if show_placeholder {\n                0"),
+            "占位提示状态下光标一律落在最前面"
+        );
+        // 点击空输入框不能把光标换算成占位文字的字节偏移。
+        assert!(
+            code.contains("if self.content.is_empty() {\n            return 0;"),
+            "空内容时点击必须落到开头"
+        );
     }
 }

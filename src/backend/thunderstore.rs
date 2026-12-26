@@ -3088,6 +3088,7 @@ pub fn install_from_thunderstore<F>(
     report: &mut F,
     progress: &mut dyn FnMut(u64, u64),
     control: &DownloadControl,
+    on_plan: &mut dyn FnMut(Vec<String>),
 ) -> Result<InstalledRecord, String>
 where
     F: FnMut(Msg),
@@ -3161,6 +3162,9 @@ where
         0,
     )?;
     order.push(target.clone());
+
+    // 安装顺序（依赖在前、目标包在后）交给界面，进度胶囊按它显示「第几个 / 共几个」。
+    on_plan(order.iter().map(|m| m.name.clone()).collect());
 
     let mut installed_target = None;
     for mod_item in order {
@@ -4843,6 +4847,7 @@ mod tests {
             &mut |msg: Msg| lines.push(msg.text),
             &mut |_, _| {},
             &DownloadControl::default(),
+            &mut |_| {},
         );
         assert!(result.is_ok(), "索引命中应可直接安装：{:?}；日志={lines:?}", result.err());
         assert!(
@@ -4924,6 +4929,7 @@ mod tests {
             &mut |msg: Msg| lines.push(msg.text),
             &mut |_, _| {},
             &DownloadControl::default(),
+            &mut |_| {},
         );
         assert!(result.is_ok(), "缓存详情+缓存 zip 应可离线安装：{:?}", result.err());
         assert!(

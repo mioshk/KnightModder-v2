@@ -20,6 +20,10 @@ pub struct DownloadTask {
     pub stage: String,
     /// 当前正在下载的 Mod 名（本体或前置依赖），下载多个包时随安装计划切换。
     pub current: String,
+    /// 本次安装要下载的包顺序（前置依赖在前、本体在后），进度胶囊按它显示「第几个 / 共几个」。
+    pub plan: Vec<String>,
+    /// 当前正在下载的包在计划里的序号（0 起）；还没开始下载时是 0。
+    pub plan_index: usize,
     pub done: u64,
     pub total: u64,
     pub paused: bool,
@@ -63,6 +67,41 @@ impl DownloadTask {
             self.stage_text()
         }
     }
+
+    /// 进度胶囊里显示的包名：正在下依赖时显示依赖名，没信息时才退回任务自己的名字。
+    pub fn current_name(&self) -> String {
+        let current = self.current.trim();
+        if current.is_empty() {
+            self.label.clone()
+        } else {
+            current.to_string()
+        }
+    }
+
+    /// 记录「开始下载某个包」：更新当前包名，并把序号推进到它在安装计划里的位置。
+    pub fn note_package_start(&mut self, name: &str) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        self.current = name.to_string();
+        if let Some(index) = self
+            .plan
+            .iter()
+            .position(|item| name_key(item) == name_key(name))
+        {
+            self.plan_index = index;
+        }
+    }
+
+    /// 进度胶囊的序号：优先按安装计划算（前置依赖也算进去），计划还没送到时退回队列位置。
+    pub fn pill_position(&self, queue: (usize, usize)) -> (usize, usize) {
+        if self.plan.is_empty() {
+            return queue;
+        }
+        let total = self.plan.len().max(1);
+        (self.plan_index.min(total - 1) + 1, total)
+    }
 }
 
 /// 从安装日志里提取当前正在下载/准备的 Mod 名，进度条据此显示本体或前置依赖名。
@@ -74,16 +113,35 @@ pub fn download_item_name(text: &str) -> Option<String> {
         "正在准备 ",
         "正在安装 ",
     ] {
-        if let Some(rest) = text.strip_prefix(prefix) {
-            let rest = rest.trim_end_matches('…').trim();
-            let name = rest.rsplit_once(" v").map(|(name, _)| name).unwrap_or(rest);
-            let name = name.trim();
-            if !name.is_empty() {
-                return Some(name.to_string());
-            }
+        if let Some(name) = strip_package_prefix(text, prefix) {
+            return Some(name);
         }
     }
     None
+}
+
+/// 安装日志里表示「开始下载某个包」的行：只有这些行才推进安装计划的序号。
+/// 「正在准备」只是解析阶段，不算某个包开始下载。
+pub fn download_package_start(text: &str) -> Option<String> {
+    for prefix in ["开始下载 ", "正在下载 ", "接着安装依赖："] {
+        if let Some(name) = strip_package_prefix(text, prefix) {
+            return Some(name);
+        }
+    }
+    None
+}
+
+/// 去掉日志前缀与结尾的版本号，只留包名。
+fn strip_package_prefix(text: &str, prefix: &str) -> Option<String> {
+    let rest = text.strip_prefix(prefix)?;
+    let rest = rest.trim_end_matches('…').trim();
+    let name = rest.rsplit_once(" v").map(|(name, _)| name).unwrap_or(rest);
+    let name = name.trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
 }
 
 /// 统一的体积文案：上游没给大小时明确写“未知大小”，不要伪造 0 MB。
@@ -2391,10 +2449,10 @@ pub fn version_transition(local_version: &str, update: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        download_item_name, format_size, install_filter_labels, update_version_for, version_gt,
-        version_transition, AppState, DetailTarget, DialogAction, DownloadTask, Filter, Game,
-        LocalSort, Mode, OnlineInstallFilter, Page, SilkOrdering, SilkState, SilkTranslateField,
-        MODPACKS_SECTION_UUID,
+        download_item_name, download_package_start, format_size, install_filter_labels,
+        update_version_for, version_gt, version_transition, AppState, DetailTarget, DialogAction,
+        DownloadTask, Filter, Game, LocalSort, Mode, OnlineInstallFilter, Page, SilkOrdering,
+        SilkState, SilkTranslateField, MODPACKS_SECTION_UUID,
     };
     use crate::backend::mods::LocalMod;
     use crate::backend::profiles;
@@ -2585,11 +2643,55 @@ mod tests {
     }
 
     #[test]
+    fn download_pill_counts_dependencies_and_shows_dependency_name() {
+        let mut task = DownloadTask {
+            label: "Lost Artifacts".into(),
+            stage: "下载中".into(),
+            current: "Lost Artifacts".into(),
+            plan: vec!["Scrimble".into(), "Lost Artifacts".into()],
+            plan_index: 0,
+            done: 0,
+            total: 100,
+            paused: false,
+            control: Default::default(),
+        };
+        // 计划送到之前退回队列位置。
+        task.plan.clear();
+        assert_eq!(task.pill_position((2, 5)), (2, 5));
+        // 计划里有前置依赖时，总数把依赖一起算进去；还没开始下载时是第 1 个包。
+        task.plan = vec!["Scrimble".into(), "Lost Artifacts".into()];
+        assert_eq!(task.pill_position((1, 1)), (1, 2));
+        // 依赖开始下载：胶囊里显示依赖名，序号停在依赖上。
+        task.note_package_start("Scrimble");
+        assert_eq!(task.current_name(), "Scrimble");
+        assert_eq!(task.pill_position((1, 1)), (1, 2));
+        // 本体开始下载：序号走到最后一个。
+        task.note_package_start("Lost Artifacts");
+        assert_eq!(task.current_name(), "Lost Artifacts");
+        assert_eq!(task.pill_position((1, 1)), (2, 2));
+        // 没有包名时退回任务自己的名字。
+        task.current = String::new();
+        assert_eq!(task.current_name(), "Lost Artifacts");
+        // 「正在准备」只是解析阶段，不算某个包开始下载。
+        assert_eq!(download_package_start("正在准备 Lost Artifacts…"), None);
+        assert_eq!(
+            download_package_start("正在下载 Lost Artifacts v1.1.1…"),
+            Some("Lost Artifacts".into())
+        );
+        assert_eq!(
+            download_package_start("开始下载 BepInExPack v5.4.1900"),
+            Some("BepInExPack".into())
+        );
+    }
+
+    #[test]
     fn download_task_reports_own_progress_and_size_text() {
         let mut task = DownloadTask {
             label: "Alpha".into(),
             stage: "下载中".into(),
             current: "Alpha".into(),
+            plan: Vec::new(),
+            plan_index: 0,
             done: 50,
             total: 100,
             paused: false,
@@ -2700,6 +2802,8 @@ mod tests {
                 label: "Pale Court".into(),
                 stage: "下载中".into(),
                 current: "Pale Court".into(),
+                plan: Vec::new(),
+                plan_index: 0,
                 done: 1,
                 total: 2,
                 paused: false,

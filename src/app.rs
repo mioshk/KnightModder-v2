@@ -35,7 +35,7 @@ use crate::text_field::TextField;
 use crate::theme::*;
 use crate::widgets::*;
 
-pub const APP_VERSION: &str = "2.8.0";
+pub const APP_VERSION: &str = "2.9.0";
 
 /// 暂时隐藏所有夸克登录入口；以后需要恢复时改成 `true` 即可，登录实现保持原样。
 pub(crate) const QUARK_LOGIN_UI_ENABLED: bool = false;
@@ -358,6 +358,8 @@ static DEBUG_PRINTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 enum InstallEvent {
     Msg(String, Msg),
     Progress(String, u64, u64),
+    /// 安装计划：前置依赖在前、本体在后，进度胶囊按它显示序号。
+    Plan(String, Vec<String>),
     Done(String, Result<online_install::Installed, String>),
 }
 
@@ -372,6 +374,8 @@ enum ApiEvent {
 enum SilkEvent {
     Msg(String, Msg),
     Progress(String, u64, u64),
+    /// 安装计划：依赖在前、目标包在后，进度胶囊按它显示序号。
+    Plan(String, Vec<String>),
     Done(String, Result<thunderstore::InstalledRecord, String>),
 }
 
@@ -2545,6 +2549,8 @@ impl AppRoot {
             label: label.clone(),
             stage: "准备下载…".to_string(),
             current: item.name.clone(),
+            plan: Vec::new(),
+            plan_index: 0,
             done: 0,
             total: item.size,
             paused: false,
@@ -2562,6 +2568,7 @@ impl AppRoot {
         let (tx, rx) = mpsc::channel::<SilkEvent>();
         let report_tx = tx.clone();
         let progress_tx = tx.clone();
+        let plan_tx = tx.clone();
         let task_key = key.clone();
         let worker = cx.background_executor().spawn(async move {
             let msg_key = task_key.clone();
@@ -2569,6 +2576,7 @@ impl AppRoot {
                 let _ = report_tx.send(SilkEvent::Msg(msg_key.clone(), msg));
             };
             let progress_key = task_key.clone();
+            let plan_key = task_key.clone();
             let result = thunderstore::install_from_thunderstore(
                 &item,
                 &game_path,
@@ -2577,6 +2585,9 @@ impl AppRoot {
                     let _ = progress_tx.send(SilkEvent::Progress(progress_key.clone(), done, total));
                 },
                 &control,
+                &mut |names| {
+                    let _ = plan_tx.send(SilkEvent::Plan(plan_key.clone(), names));
+                },
             );
             let _ = tx.send(SilkEvent::Done(task_key, result));
         });
@@ -2620,12 +2631,24 @@ impl AppRoot {
                             if let Some(task) = this.state.silk.tasks.get_mut(&task_key) {
                                 if msg.level == crate::backend::MsgLevel::Info {
                                     task.stage = msg.text.clone();
-                                    if let Some(name) = crate::state::download_item_name(&msg.text) {
+                                    if let Some(name) =
+                                        crate::state::download_package_start(&msg.text)
+                                    {
+                                        // 某个包开始下载：包名与计划序号一起推进。
+                                        task.note_package_start(&name);
+                                    } else if let Some(name) =
+                                        crate::state::download_item_name(&msg.text)
+                                    {
                                         task.current = name;
                                     }
                                 }
                             }
                             this.state.push_msg(msg);
+                        }
+                        SilkEvent::Plan(task_key, names) => {
+                            if let Some(task) = this.state.silk.tasks.get_mut(&task_key) {
+                                task.plan = names;
+                            }
                         }
                         SilkEvent::Progress(task_key, done, total) => {
                             if let Some(task) = this.state.silk.tasks.get_mut(&task_key) {
@@ -3674,7 +3697,10 @@ impl AppRoot {
         let task = DownloadTask {
             label: label.clone(),
             stage: "准备中…".to_string(),
-            current: target.display_name().to_string(),
+            // 进度条默认显示英文原名，不显示中文译名。
+            current: target.name.clone(),
+            plan: Vec::new(),
+            plan_index: 0,
             done: 0,
             total: *self.state.online.sizes.get(&target.name).unwrap_or(&0),
             paused: false,
@@ -3692,6 +3718,7 @@ impl AppRoot {
         let (tx, rx) = mpsc::channel::<InstallEvent>();
         let report_tx = tx.clone();
         let progress_tx = tx.clone();
+        let plan_tx = tx.clone();
         let task_key = target.name.clone();
         let worker = cx.background_executor().spawn(async move {
             let msg_key = task_key.clone();
@@ -3699,6 +3726,7 @@ impl AppRoot {
                 let _ = report_tx.send(InstallEvent::Msg(msg_key.clone(), msg));
             };
             let progress_key = task_key.clone();
+            let plan_key = task_key.clone();
             let result = online_install::install(
                 &game,
                 &all,
@@ -3709,6 +3737,9 @@ impl AppRoot {
                     let _ = progress_tx.send(InstallEvent::Progress(progress_key.clone(), done, total));
                 },
                 &control,
+                &mut |names| {
+                    let _ = plan_tx.send(InstallEvent::Plan(plan_key.clone(), names));
+                },
             );
             let _ = tx.send(InstallEvent::Done(task_key, result));
         });
@@ -3724,7 +3755,14 @@ impl AppRoot {
                             if let Some(task) = this.state.online.tasks.get_mut(&task_key) {
                                 if msg.level == crate::backend::MsgLevel::Info {
                                     task.stage = msg.text.clone();
-                                    if let Some(name) = crate::state::download_item_name(&msg.text) {
+                                    if let Some(name) =
+                                        crate::state::download_package_start(&msg.text)
+                                    {
+                                        // 某个包开始下载：包名与计划序号一起推进。
+                                        task.note_package_start(&name);
+                                    } else if let Some(name) =
+                                        crate::state::download_item_name(&msg.text)
+                                    {
                                         task.current = name;
                                     }
                                 }
@@ -3737,6 +3775,11 @@ impl AppRoot {
                                 }
                             }
                             this.state.push_msg(msg);
+                        }
+                        InstallEvent::Plan(task_key, names) => {
+                            if let Some(task) = this.state.online.tasks.get_mut(&task_key) {
+                                task.plan = names;
+                            }
                         }
                         InstallEvent::Progress(task_key, done, total) => {
                             if let Some(task) = this.state.online.tasks.get_mut(&task_key) {
@@ -6635,6 +6678,14 @@ impl AppRoot {
             self.load_note_blocks(&initial, window, cx);
             self.note_loaded_key = Some(editor_key);
         }
+        // 编辑器打开期间始终保证文字输入框握着焦点：Windows 上普通按键和中文输入
+        // 都只发给焦点元素的输入处理器，焦点一丢就会变成「打不进字」。
+        if let Some(field) = &self.note_text_field {
+            let handle = field.read(cx).focus_handle().clone();
+            if !handle.is_focused(window) {
+                window.focus(&handle);
+            }
+        }
         let short_name = truncate_display_width(&editor.name, 26);
         let title = format!("编辑笔记 · {}", short_name);
         let this = cx.entity();
@@ -8758,6 +8809,7 @@ impl AppRoot {
                         &mut report,
                         &mut progress,
                         &control,
+                        &mut |_| {},
                     );
                     match result {
                         Ok(done) => {
@@ -8866,6 +8918,7 @@ impl AppRoot {
                         &mut report,
                         &mut progress,
                         &control,
+                        &mut |_| {},
                     );
                     match result {
                         Ok(record) => {
@@ -11318,8 +11371,8 @@ mod tests {
     }
 
     #[test]
-    fn app_version_is_2_8_0() {
-        assert_eq!(APP_VERSION, "2.8.0");
+    fn app_version_is_2_9_0() {
+        assert_eq!(APP_VERSION, "2.9.0");
     }
 
     #[test]
@@ -12093,6 +12146,65 @@ mod tests {
     }
 
     #[test]
+    fn download_pill_counts_dependency_packages_and_shows_dependency_name() {
+        let app = include_str!("app.rs");
+        let app_code = app.split("#[cfg(test)]").next().unwrap_or(app);
+        // 安装后端把「依赖 + 本体」的顺序交给界面。
+        assert!(
+            app_code.contains("enum InstallEvent") && app_code.contains("enum SilkEvent")
+                && app_code.matches("Plan(String, Vec<String>)").count() == 2,
+            "安装事件必须带安装计划（依赖在前、本体在后）"
+        );
+        let online_install = include_str!("backend/online_install.rs");
+        let online_install = online_install
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or(online_install);
+        assert!(
+            online_install.contains("on_plan(tasks.iter().map(|t| t.name.clone()).collect())"),
+            "空洞骑士安装要把计划里的英文原名交给界面"
+        );
+        assert!(
+            !online_install.contains("display_name()")
+                && app_code.contains("current: target.name.clone()"),
+            "空洞骑士下载进度条默认显示英文原名，不用中文译名"
+        );
+        let thunderstore = include_str!("backend/thunderstore.rs");
+        let thunderstore = thunderstore.split("#[cfg(test)]").next().unwrap_or(thunderstore);
+        assert!(
+            thunderstore.contains("on_plan(order.iter().map(|m| m.name.clone()).collect())"),
+            "丝之歌安装要把计划里的包名交给界面"
+        );
+
+        // 列表与详情里的进度胶囊按计划算序号，并显示当前正在下的包名（可能是依赖）。
+        let online = include_str!("pages/online.rs");
+        let local = include_str!("pages/local.rs");
+        let silk = include_str!("pages/silksong.rs");
+        for (file, code, needle) in [
+            (
+                "pages/online.rs",
+                online,
+                "task.pill_position(self.state.online_task_position(&name))",
+            ),
+            ("pages/online.rs", online, "task.current_name()"),
+            (
+                "pages/local.rs",
+                local,
+                "task.pill_position(self.state.online_task_position(&name))",
+            ),
+            (
+                "pages/silksong.rs",
+                silk,
+                "task.pill_position(self.state.silk_task_position(&key))",
+            ),
+            ("pages/silksong.rs", silk, "task.current_name()"),
+        ] {
+            let code = code.split("#[cfg(test)]").next().unwrap_or(code);
+            assert!(code.contains(needle), "{file} 须按安装计划显示进度序号与当前包名");
+        }
+    }
+
+    #[test]
     fn local_rows_show_progress_while_update_is_downloading() {
         let hk = include_str!("pages/local.rs");
         let hk = hk.split("#[cfg(test)]").next().unwrap_or(hk);
@@ -12528,15 +12640,15 @@ mod tests {
 
         let current = APP_VERSION;
         let fake = UpdateInfo {
-            version: "2.8.1".into(),
+            version: "2.9.1".into(),
             changelog: "修好了下载，界面也更好用了。".into(),
             link: "https://example.com/KnightModder.exe".into(),
             release_page: String::new(),
         };
         let (body, url) = AppRoot::startup_update_payload(&fake, current)
             .expect("发现新版本时应生成弹窗内容");
-        assert!(body.contains("v2.8.1"));
-        assert!(body.contains("v2.8.0"));
+        assert!(body.contains("v2.9.1"));
+        assert!(body.contains("v2.9.0"));
         assert!(body.contains("修好了下载"));
         assert!(url.as_ref().unwrap().contains("example.com"));
 
@@ -12545,7 +12657,7 @@ mod tests {
         state.show_update_available(body, url);
         let dialog = state.dialog.as_ref().expect("新版本应自动弹出更新窗口");
         assert_eq!(dialog.title, "发现新版本");
-        assert!(dialog.body.contains("v2.8.0"));
+        assert!(dialog.body.contains("v2.9.0"));
         assert!(matches!(
             dialog.action,
             crate::state::DialogAction::ShowQr(_)
@@ -13149,6 +13261,11 @@ mod tests {
         assert!(app_code.contains("pub note_drawer_open: bool"));
         assert!(app_code.contains("DialogAction::DeleteNote { game_path, name }"));
         assert!(app_code.contains("write_note_data(\n                    &game_path,\n                    &name,"));
+        // 笔记编辑器打开期间必须一直握着文字输入框的焦点，否则按键无处可去。
+        assert!(
+            app_code.contains("!handle.is_focused(window)") && app_code.contains("window.focus(&handle);"),
+            "笔记编辑器打开时要把焦点交回文字输入框，避免打不进字"
+        );
     }
 
     #[test]

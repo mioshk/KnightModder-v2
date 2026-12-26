@@ -132,13 +132,14 @@ impl AppRoot {
                                     let pause_key = name.clone();
                                     let cancel_key = name.clone();
                                     let paused = task.paused;
-                                    let (pos, total) = this.state.online_task_position(&name);
+                                    let (pos, total) =
+                                        task.pill_position(this.state.online_task_position(&name));
                                     row()
                                         .gap(px(6.))
                                         .flex_shrink_0()
                                         .items_center()
                                         .child(status_download_pill(
-                                            name.clone(),
+                                            task.current_name(),
                                             pos,
                                             total,
                                             task.percent(),
@@ -715,9 +716,9 @@ impl AppRoot {
 
         let mut status_row = row().gap(px(5.)).flex_wrap();
         if let Some(task) = task.as_ref() {
-            let (pos, total) = self.state.online_task_position(&name);
+            let (pos, total) = task.pill_position(self.state.online_task_position(&name));
             status_row = status_row.child(status_download_pill(
-                name.clone(),
+                task.current_name(),
                 pos,
                 total,
                 task.percent(),

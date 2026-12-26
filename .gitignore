@@ -54,9 +54,17 @@ translations.cache.json
 # WorkBuddy 本地项目数据（不随版本发布）
 /.workbuddy/
 
-# 内部规划与设计文档：不推送到 GitHub，不对最终用户公开
+# 内部规划、设计稿与预览网页：不推送到 GitHub，不对最终用户公开
 /docs/roadmap-backlog.md
-/docs/button-style-preview.html
+/docs/*.html
+/docs/*.png
+/docs/*.jpg
+/docs/*.jpeg
+/docs/*.webp
+/_debug/
+/_debug_images/
+/_debug_scripts/
+/*.png
 
 # IDE / 编辑器 / 系统文件
 /.vscode/
