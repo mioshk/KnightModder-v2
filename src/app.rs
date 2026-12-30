@@ -2876,6 +2876,100 @@ impl AppRoot {
         cx.notify();
     }
 
+    /// 一键复制方案：把方案自己的独立目录（连同里面的 Mod 文件）整份复制成新方案，
+    /// 名字自动加「(副本)」后缀；不自动应用，只选中新卡片方便继续微调。
+    pub fn duplicate_profile(&mut self, name: &str, cx: &mut Context<Self>) {
+        let is_silk = self.state.is_silksong();
+        let source = if is_silk {
+            self.state
+                .silk_profiles
+                .iter()
+                .find(|p| p.name == name)
+                .cloned()
+        } else {
+            self.state
+                .hollow_profiles
+                .iter()
+                .find(|p| p.name == name)
+                .cloned()
+        };
+        let Some(profile) = source else {
+            self.show_toast("没有找到要复制的方案", cx);
+            return;
+        };
+        let game_path = if is_silk {
+            self.state.silksong_game_path.trim().to_string()
+        } else {
+            self.state.game_path.trim().to_string()
+        };
+        if game_path.is_empty() {
+            let game = if is_silk { "丝之歌" } else { "空洞骑士" };
+            self.state.show_error(
+                "未选择游戏路径",
+                format!("请先选择《{game}》游戏目录，再复制方案。"),
+            );
+            cx.notify();
+            return;
+        }
+        let _watch = WatchPauseGuard::new();
+        let existing = if is_silk {
+            &self.state.silk_profiles
+        } else {
+            &self.state.hollow_profiles
+        };
+        let copy_name = profiles::unique_copy_name(existing, &profile.name);
+        let snapshot = if is_silk {
+            (
+                self.state.silk_profiles.clone(),
+                self.state.silk_current_profile.clone(),
+                self.state.silk_applied_profile.clone(),
+            )
+        } else {
+            (
+                self.state.hollow_profiles.clone(),
+                self.state.hollow_current_profile.clone(),
+                self.state.hollow_applied_profile.clone(),
+            )
+        };
+        let dir_result = if is_silk {
+            profile_store::duplicate_silk_profile_dir(&game_path, &profile.name, &copy_name)
+        } else {
+            profile_store::duplicate_profile_dir(&game_path, &profile.name, &copy_name)
+        };
+        if let Err(e) = dir_result {
+            self.state.show_error("复制方案失败", e);
+            cx.notify();
+            return;
+        }
+        let new_profile = profiles::Profile {
+            name: copy_name.clone(),
+            description: profile.description.clone(),
+            mods: profile.mods.clone(),
+        };
+        if is_silk {
+            self.state.silk_profiles.push(new_profile);
+        } else {
+            self.state.hollow_profiles.push(new_profile);
+        }
+        if let Err(e) = self.state.save_profiles() {
+            self.restore_import_snapshot(is_silk, snapshot);
+            self.remove_imported_profile_dir(is_silk, &game_path, &copy_name);
+            self.state.show_error("保存模组预设方案失败", e);
+            cx.notify();
+            return;
+        }
+        self.profile_selected.clear();
+        self.profile_selected.insert(copy_name.clone());
+        self.profile_hovered = None;
+        self.profile_hover_pos = None;
+        self.state.log_success(format!(
+            "已复制模组预设方案「{}」为「{}」",
+            profile.name, copy_name
+        ));
+        self.show_toast(format!("已复制方案「{copy_name}」"), cx);
+        cx.notify();
+    }
+
     /// 打开「新增方案」编辑器：新建出来的方案不带任何 Mod。
     pub fn begin_profile_new(&mut self, cx: &mut Context<Self>) {
         self.profile_editor = Some(ProfileEditor {
@@ -7756,13 +7850,19 @@ impl AppRoot {
             .filter(|desc| !desc.is_empty());
         let hovered_pos = self.profile_hover_pos;
 
+        // 底部独立操作栏只在选中方案后出现；同时只选中一张卡片，未选中时整条栏隐藏。
+        let can_delete = profiles.len() > 1;
+        let action_bar = selected
+            .first()
+            .cloned()
+            .map(|name| self.profile_action_bar(&name, can_delete, &applied, cx));
+
         // 三列网格按行排列：卡片固定 288×148，任何状态都不改变行高与卡片位置。
         let mut cards = Vec::with_capacity(profiles.len());
-        let can_delete = profiles.len() > 1;
         for (index, profile) in profiles.into_iter().enumerate() {
             let is_selected = selected.contains(&profile.name);
             cards.push(
-                self.profile_card(profile, index, is_selected, &applied, can_delete, cx)
+                self.profile_card(profile, index, is_selected, &applied, cx)
                     .into_any_element(),
             );
         }
@@ -7922,18 +8022,6 @@ impl AppRoot {
                                     })),
                             )
                             .child(
-                                btn_icon("导出分享码", "share", Btn::Subtle)
-                                    .id("btn-profile-export-share")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        let selected = this.profile_selected.iter().next().cloned();
-                                        match selected {
-                                            Some(name) => this.open_profile_share_export(&name, cx),
-                                            None => this.show_toast("先点选要导出的方案卡片", cx),
-                                        }
-                                    })),
-                            )
-                            .child(
                                 icon_button("close", TEXT_MUTED)
                                     .id("btn-profile-close")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -7958,7 +8046,8 @@ impl AppRoot {
                                     .child(grid),
                             )
                             .child(Scrollbar::new(scroll, drag)),
-                    ),
+                    )
+                    .when_some(action_bar, |panel, bar| panel.child(bar)),
             );
         if let Some(tip) = tooltip {
             overlay = overlay.child(tip);
@@ -8005,92 +8094,24 @@ impl AppRoot {
     /// （#171a21 底、#2a2f3a 细边、16px 圆角、16px 内边距；丝之歌主题映射为
     /// #211216 / #341b21 等莓果红棕令牌），标题放大到 18px。
     /// 使用中 = 右上角渐变「使用中」斜带（按主题切换配色）；选中 = 基础 1px 描边转为主色，
-    /// 同时卡片底部显示与通用对话框同款的 编辑 / 删除 / 应用 按钮。
+    /// 具体操作（编辑 / 复制 / 导出分享码 / 删除 / 应用）统一放在弹窗底部的独立操作栏。
     fn profile_card(
         &mut self,
         profile: profiles::Profile,
         index: usize,
         selected: bool,
         applied: &str,
-        can_delete: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let is_applied = !applied.is_empty() && profile.name == applied;
-        let already_applied = is_applied;
         let name = profile.name.clone();
         let desc = profile.description.trim().to_string();
         let mods_total = self.profile_mod_total(&profile.name);
         let select_name = name.clone();
         let hover_name = name.clone();
         let leave_name = name.clone();
-        let edit_name = name.clone();
-        let apply_name = name.clone();
-        let delete_names = vec![name.clone()];
-        // 卡片高度固定：选中只把说明/统计区换成操作按钮，不改变卡片与网格尺寸。
+        // 卡片高度固定：选中只改变描边高亮，不改变卡片与网格尺寸。
         let card_height = PROFILE_CARD_HEIGHT;
-
-        // 选中卡片底部：上面两个按钮（编辑 / 删除），下面一个通栏按钮（应用）。
-        // 统一 34 高、圆角 9、12.5px / 500，颜色按资料卡操作区规范。
-        let bottom: AnyElement = if selected {
-            let edit_btn = btn_profile_action("编辑", "edit", Btn::Install)
-                .id("btn-profile-edit")
-                .flex_1()
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.begin_profile_edit(&edit_name, cx);
-                    let handle = this.profile_name_field.read(cx).focus_handle().clone();
-                    window.focus(&handle);
-                }));
-            // 只剩一个方案时禁用删除：至少保留一套方案，不再回到普通模式。
-            let delete_btn: AnyElement = if can_delete {
-                btn_profile_action("删除", "trash", Btn::Danger)
-                    .id("btn-profile-delete")
-                    .flex_1()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.confirm_delete_profiles(delete_names.clone(), cx);
-                    }))
-                    .into_any_element()
-            } else {
-                btn_profile_disabled("删除", "trash")
-                    .id("btn-profile-delete")
-                    .flex_1()
-                    .cursor(CursorStyle::Arrow)
-                    .into_any_element()
-            };
-            let apply_btn: AnyElement = if already_applied {
-                btn_profile_disabled("已应用", "check")
-                    .id("btn-profile-apply")
-                    .flex_1()
-                    .cursor(CursorStyle::Arrow)
-                    .into_any_element()
-            } else {
-                btn_profile_action("应用", "play", Btn::Install)
-                    .id("btn-profile-apply")
-                    .flex_1()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.apply_hollow_profile(&apply_name, cx);
-                    }))
-                    .into_any_element()
-            };
-            col()
-                // 操作区固定在卡片底部（由上方弹性占位撑开），不再紧贴标题居中悬浮。
-                .w_full()
-                .gap(px(8.))
-                .flex_shrink_0()
-                .child(
-                    row()
-                        .w_full()
-                        .gap(px(8.))
-                        .child(edit_btn)
-                        .child(delete_btn)
-                        .child(apply_btn),
-                )
-                .into_any_element()
-        } else {
-            Self::profile_stat_row(mods_total).into_any_element()
-        };
 
         div()
             .id(("profile-card", index))
@@ -8167,9 +8188,9 @@ impl AppRoot {
                         desc
                     }),
             )
-            // 弹性占位：把底部统计行 / 操作按钮压到卡片最下方。
+            // 弹性占位：把底部统计行压到卡片最下方。
             .child(div().flex_1().min_h(px(0.)))
-            .child(bottom)
+            .child(Self::profile_stat_row(mods_total))
             .when(is_applied, |d| {
                 d.child(
                     img(if current_theme_is_silk() {
@@ -8361,6 +8382,101 @@ impl AppRoot {
                 let handle = this.profile_name_field.read(cx).focus_handle().clone();
                 window.focus(&handle);
             }))
+    }
+
+    /// 弹窗底部的独立操作栏：只有选中方案时才渲染。
+    /// 从左到右：当前方案名 + 编辑 / 复制 / 导出分享码，右侧删除 / 应用。
+    fn profile_action_bar(
+        &mut self,
+        name: &str,
+        can_delete: bool,
+        applied: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let already_applied = !applied.is_empty() && applied == name;
+        let edit_name = name.to_string();
+        let copy_name = name.to_string();
+        let export_name = name.to_string();
+        let delete_names = vec![name.to_string()];
+        let apply_name = name.to_string();
+
+        let edit_btn = btn_icon("编辑", "edit", Btn::Subtle)
+            .id("btn-profile-edit")
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.begin_profile_edit(&edit_name, cx);
+                let handle = this.profile_name_field.read(cx).focus_handle().clone();
+                window.focus(&handle);
+            }));
+        let copy_btn = btn_icon("复制", "copy", Btn::Subtle)
+            .id("btn-profile-copy")
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.duplicate_profile(&copy_name, cx);
+            }));
+        let export_btn = btn_icon("导出分享码", "share", Btn::Subtle)
+            .id("btn-profile-export-share")
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.open_profile_share_export(&export_name, cx);
+            }));
+        // 只剩一个方案时禁用删除：至少保留一套方案，不再回到普通模式。
+        let delete_btn: AnyElement = if can_delete {
+            btn_profile_action("删除", "trash", Btn::Danger)
+                .id("btn-profile-delete")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.confirm_delete_profiles(delete_names.clone(), cx);
+                }))
+                .into_any_element()
+        } else {
+            btn_profile_disabled("删除", "trash")
+                .id("btn-profile-delete")
+                .cursor(CursorStyle::Arrow)
+                .into_any_element()
+        };
+        let apply_btn: AnyElement = if already_applied {
+            btn_profile_apply_disabled("已应用", "check")
+                .id("btn-profile-apply")
+                .into_any_element()
+        } else {
+            btn_profile_apply("应用", "play")
+                .id("btn-profile-apply")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.apply_hollow_profile(&apply_name, cx);
+                }))
+                .into_any_element()
+        };
+
+        row()
+            .id("profile-action-bar")
+            .w_full()
+            .h(px(56.))
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(10.))
+            .px(px(14.))
+            .rounded(px(12.))
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_size(px(FS_SM))
+                    .text_color(rgb(TEXT_MUTED))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(format!("已选方案：{name}")),
+            )
+            .child(edit_btn)
+            .child(copy_btn)
+            .child(export_btn)
+            .child(delete_btn)
+            .child(apply_btn)
     }
 
     fn close_profile_modal(&mut self, cx: &mut Context<Self>) {
@@ -11444,6 +11560,7 @@ mod tests {
             "pub fn begin_profile_new(",
             "pub fn begin_profile_edit(",
             "pub fn commit_profile_edit(",
+            "pub fn duplicate_profile(",
             "pub fn delete_hollow_profiles(",
             "DialogAction::DeleteProfiles(names)",
             "fn confirm_delete_profiles(",
@@ -11575,6 +11692,7 @@ mod tests {
             "this.apply_hollow_profile(&apply_name, cx)",
             "DialogAction::DeleteProfiles(",
             "id(\"btn-profile-edit\")",
+            "id(\"btn-profile-copy\")",
             "id(\"btn-profile-delete\")",
             "id(\"btn-profile-apply\")",
         ] {
@@ -11599,7 +11717,7 @@ mod tests {
         );
         // 已应用按钮应为灰色不可点样式，并带图标。
         assert!(
-            code.contains("btn_profile_disabled(\"已应用\", \"check\")")
+            code.contains("btn_profile_apply_disabled(\"已应用\", \"check\")")
                 && !code.contains("btn(\"已应用\", Btn::Success)"),
             "「已应用」按钮应为灰色带图标按钮而不是绿色"
         );
@@ -11618,7 +11736,7 @@ mod tests {
             "Esc 应先退出编辑弹窗，再关弹窗"
         );
 
-        // 卡片只展示与选中高亮；操作按钮只在选中的卡片上以带图标按钮显示，不再有底部操作栏。
+        // 卡片只展示名称 / 说明 / 统计与选中高亮，不再内嵌操作按钮。
         let card_start = code.find("fn profile_card(").expect("应有方案卡");
         let card_end = code.find("fn profile_edit_modal(").unwrap_or(code.len());
         let card = &code[card_start..card_end];
@@ -11627,26 +11745,43 @@ mod tests {
             "方案卡应展示名称 / 说明"
         );
         assert!(
-            card.contains("btn_profile_action(\"编辑\", \"edit\", Btn::Install)")
-                && card.contains("btn_profile_action(\"删除\", \"trash\", Btn::Danger)")
-                && card.contains("btn_profile_action(\"应用\", \"play\", Btn::Install)")
-                && card.contains("btn_profile_disabled(\"已应用\", \"check\")")
-                && !card.contains("btn(\"应用\"")
-                && !card.contains("btn(\"编辑\"")
-                && !card.contains("btn(\"删除\""),
-            "选中卡片上的编辑 / 删除 / 应用应为带图标、有颜色的按钮"
+            !card.contains("btn-profile-edit")
+                && !card.contains("btn-profile-copy")
+                && !card.contains("btn-profile-delete")
+                && !card.contains("btn-profile-apply")
+                && !card.contains("btn-profile-export-share")
+                && !card.contains("btn_profile_action("),
+            "卡片内不应再放操作按钮，按钮统一移到底部操作栏"
+        );
+        // 底部独立操作栏：选中方案后才出现，未选中隐藏。
+        let bar_start = code.find("fn profile_action_bar(").expect("应有底部操作栏");
+        let bar_end = code.find("fn close_profile_modal(").unwrap_or(code.len());
+        let bar = &code[bar_start..bar_end];
+        assert!(
+            bar.contains("btn_icon(\"编辑\", \"edit\", Btn::Subtle)")
+                && bar.contains("btn_icon(\"复制\", \"copy\", Btn::Subtle)")
+                && bar.contains("btn_icon(\"导出分享码\", \"share\", Btn::Subtle)")
+                && code.contains("btn_icon(\"导入分享码\", \"download\", Btn::Subtle)")
+                && bar.contains("btn_profile_action(\"删除\", \"trash\", Btn::Danger)")
+                && bar.contains("btn_profile_apply(\"应用\", \"play\")")
+                && bar.contains("btn_profile_apply_disabled(\"已应用\", \"check\")")
+                && !bar.contains("btn(\"应用\"")
+                && !bar.contains("btn(\"编辑\"")
+                && !bar.contains("btn(\"删除\""),
+            "编辑 / 复制 / 导出分享码 / 导入分享码统一样式，应用为更大更醒目的主按钮"
         );
         assert!(
-            card.contains("row()")
-                && card.contains(".child(edit_btn)")
-                && card.contains(".child(delete_btn)")
-                && card.contains(".child(apply_btn)"),
-            "编辑 / 删除 / 应用三个按钮统一放在同一行，风格与尺寸一致"
+            bar.contains("row()")
+                && bar.contains(".child(edit_btn)")
+                && bar.contains(".child(copy_btn)")
+                && bar.contains(".child(export_btn)")
+                && bar.contains(".child(delete_btn)")
+                && bar.contains(".child(apply_btn)"),
+            "操作栏里编辑 / 复制 / 导出分享码 / 删除 / 应用统一排在同一行"
         );
         assert!(
-            !code.contains("fn profile_action_bar(")
-                && !code.contains("when_some(action_bar"),
-            "弹窗底部固定操作栏应已移除"
+            code.contains("when_some(action_bar") && code.contains("let action_bar = selected"),
+            "底部操作栏只在选中方案时出现，未选中不渲染"
         );
         assert!(
             !card.contains("let editing_this")
@@ -11681,26 +11816,34 @@ mod tests {
                 && !card.contains(".h(px(54.))"),
             "标题应放大到 18px，说明行距加宽到 22px、2 行"
         );
-        // 选中卡片的操作按钮：单选后编辑 / 删除 / 应用都作用于选中的这张卡；顺序 编辑 → 删除 → 应用。
+        // 操作栏按钮都作用于选中的这张卡：顺序 编辑 → 复制 → 导出分享码 → 删除 → 应用。
         for needle in [
             "id(\"btn-profile-edit\")",
+            "id(\"btn-profile-copy\")",
+            "id(\"btn-profile-export-share\")",
             "id(\"btn-profile-delete\")",
             "id(\"btn-profile-apply\")",
             "this.begin_profile_edit(&edit_name, cx)",
+            "this.duplicate_profile(&copy_name, cx)",
+            "this.open_profile_share_export(&export_name, cx)",
             "this.apply_hollow_profile(&apply_name, cx)",
             "this.confirm_delete_profiles(delete_names.clone(), cx)",
-            "btn_profile_disabled(\"已应用\", \"check\")",
+            "btn_profile_apply_disabled(\"已应用\", \"check\")",
         ] {
-            assert!(card.contains(needle), "选中卡片操作按钮缺少: {needle}");
+            assert!(bar.contains(needle), "底部操作栏按钮缺少: {needle}");
         }
-        let card_edit_at = card.find("id(\"btn-profile-edit\")").unwrap_or(usize::MAX);
-        let card_delete_at = card.find("id(\"btn-profile-delete\")").unwrap_or(0);
-        let card_apply_at = card.find("id(\"btn-profile-apply\")").unwrap_or(usize::MAX);
+        let bar_edit_at = bar.find("id(\"btn-profile-edit\")").unwrap_or(usize::MAX);
+        let bar_copy_at = bar.find("id(\"btn-profile-copy\")").unwrap_or(usize::MAX);
+        let bar_export_at = bar.find("id(\"btn-profile-export-share\")").unwrap_or(usize::MAX);
+        let bar_delete_at = bar.find("id(\"btn-profile-delete\")").unwrap_or(0);
+        let bar_apply_at = bar.find("id(\"btn-profile-apply\")").unwrap_or(usize::MAX);
         assert!(
-            card_edit_at < card_delete_at && card_delete_at < card_apply_at,
-            "卡片按钮顺序应为：编辑 → 删除 → 应用"
+            bar_edit_at < bar_copy_at
+                && bar_copy_at < bar_export_at
+                && bar_export_at < bar_delete_at
+                && bar_delete_at < bar_apply_at,
+            "底部操作栏按钮顺序应为：编辑 → 复制 → 导出分享码 → 删除 → 应用"
         );
-        // 按钮只在选中的卡片上出现（不再有底部操作栏）。
         let overlay_start = code
             .find("fn profile_overlay(")
             .expect("应有方案弹窗");
@@ -11710,8 +11853,8 @@ mod tests {
             .unwrap_or(code.len());
         let overlay = &code[overlay_start..overlay_end];
         assert!(
-            !overlay.contains("profile_action_bar") && !overlay.contains("action_bar"),
-            "方案弹窗不应再有底部固定操作栏"
+            overlay.contains("when_some(action_bar") && overlay.contains("profile_action_bar("),
+            "方案弹窗底部应在选中方案后渲染独立操作栏"
         );
         assert!(
             !overlay.contains("row_heights")

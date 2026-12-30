@@ -53,6 +53,7 @@ translations.cache.json
 
 # WorkBuddy 本地项目数据（不随版本发布）
 /.workbuddy/
+/Agent.md
 
 # 内部规划、设计稿与预览网页：不推送到 GitHub，不对最终用户公开
 /docs/roadmap-backlog.md

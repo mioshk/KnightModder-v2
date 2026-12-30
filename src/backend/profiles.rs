@@ -140,6 +140,31 @@ fn valid_name_or_first(list: &[Profile], current: &str) -> String {
     list.first().map(|p| p.name.clone()).unwrap_or_default()
 }
 
+/// 一键复制方案时给副本挑一个不重名的名字：在原名字后加「 (副本)」「 (副本 2)」等后缀，
+/// 并保证总长度仍不超过 24 个字符。
+pub fn unique_copy_name(existing: &[Profile], original: &str) -> String {
+    let base: String = original.trim().chars().take(24).collect();
+    let base = if base.trim().is_empty() {
+        "方案".to_string()
+    } else {
+        base
+    };
+    for index in 1..=999usize {
+        let suffix = if index == 1 {
+            " (副本)".to_string()
+        } else {
+            format!(" (副本 {index})")
+        };
+        let keep = 24usize.saturating_sub(suffix.chars().count());
+        let stem: String = base.chars().take(keep).collect();
+        let candidate = format!("{}{}", stem.trim_end(), suffix);
+        if !existing.iter().any(|p| p.name == candidate) {
+            return candidate;
+        }
+    }
+    base
+}
+
 /// 导入分享码时给新方案挑一个不重名的名字：原名字没被占用就照用；
 /// 重名时自动加「(导入)」「(导入 2)」等后缀，并保证总长度仍不超过 24 个字符。
 pub fn unique_profile_name(existing: &[Profile], wanted: &str) -> String {
@@ -488,5 +513,17 @@ mod tests {
         assert!(picked.chars().count() <= 24, "导入方案名不能超过 24 字: {picked}");
         assert!(picked.ends_with(" (导入)"));
         assert_eq!(unique_profile_name(&[], "   "), "导入的方案");
+    }
+
+    #[test]
+    fn unique_copy_name_appends_suffix_and_keeps_limit() {
+        let existing = vec![Profile::new("通关档", ""), Profile::new("通关档 (副本)", "")];
+        assert_eq!(unique_copy_name(&[], "通关档"), "通关档 (副本)");
+        assert_eq!(unique_copy_name(&existing, "通关档"), "通关档 (副本 2)");
+        assert_eq!(unique_copy_name(&[], "   "), "方案 (副本)");
+        let long = "一二三四五六七八九十一二三四五六七八九十一二三四五";
+        let picked = unique_copy_name(&[], long);
+        assert!(picked.chars().count() <= 24, "副本方案名不能超过 24 字: {picked}");
+        assert!(picked.ends_with(" (副本)"));
     }
 }

@@ -679,6 +679,28 @@ pub fn create_profile_dir(game: &str, name: &str) -> Result<(), String> {
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建方案目录失败：{e}"))
 }
 
+/// 复制方案时把源方案的整个独立目录（含其中所有 Mod 文件）复制成新方案目录。
+/// 源目录不存在（比如记录有但文件夹被删了）时创建一个空目录，保证副本仍可用。
+pub fn duplicate_profile_dir(game: &str, from: &str, to: &str) -> Result<(), String> {
+    if game.trim().is_empty() {
+        return Ok(());
+    }
+    let root = Path::new(game);
+    let src = paths::profile_dir(root, from);
+    let dst = paths::profile_dir(root, to);
+    if dst.exists() {
+        return Err(format!("方案目录已存在：{}", dst.display()));
+    }
+    if !src.exists() {
+        return std::fs::create_dir_all(&dst).map_err(|e| format!("创建方案目录失败：{e}"));
+    }
+    if let Err(e) = fsutil::copy_recursive(&src, &dst) {
+        let _ = std::fs::remove_dir_all(&dst);
+        return Err(format!("复制方案目录失败：{e}"));
+    }
+    Ok(())
+}
+
 /// 方案改名时同步改目录名；若联接正指向它，先把联接挪到新目录。
 pub fn rename_profile_dir(game: &str, old: &str, new: &str) -> Result<(), String> {
     if game.trim().is_empty() {
@@ -949,6 +971,28 @@ pub fn create_silk_profile_dir(game: &str, name: &str) -> Result<(), String> {
     }
     let dir = paths::silk_profile_dir(Path::new(game), name);
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建方案目录失败：{e}"))
+}
+
+/// 复制丝之歌方案：把源方案整套 `KMProfiles/<方案名>`（含 BepInEx、插件和加载器文件）
+/// 整份复制成新方案目录；源目录不存在时创建空目录。
+pub fn duplicate_silk_profile_dir(game: &str, from: &str, to: &str) -> Result<(), String> {
+    if game.trim().is_empty() {
+        return Ok(());
+    }
+    let root = Path::new(game);
+    let src = paths::silk_profile_dir(root, from);
+    let dst = paths::silk_profile_dir(root, to);
+    if dst.exists() {
+        return Err(format!("方案目录已存在：{}", dst.display()));
+    }
+    if !src.exists() {
+        return std::fs::create_dir_all(&dst).map_err(|e| format!("创建方案目录失败：{e}"));
+    }
+    if let Err(e) = fsutil::copy_recursive(&src, &dst) {
+        let _ = std::fs::remove_dir_all(&dst);
+        return Err(format!("复制方案目录失败：{e}"));
+    }
+    Ok(())
 }
 
 /// 丝之歌方案改名时同步改目录名；若联接正指向它，先把联接挪到新目录并重新同步加载器文件。

@@ -1855,6 +1855,64 @@ pub fn btn_profile_action(
     btn_icon(text, icon_name, kind)
 }
 
+/// 方案弹窗底部操作栏的主按钮「应用」：比普通按钮更大、亮绿色实色渐变，
+/// 是弹窗里最显眼的唯一主操作。
+pub fn btn_profile_apply(
+    text: impl Into<gpui::SharedString>,
+    icon_name: &'static str,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(7.))
+        .h(px(42.))
+        .w(px(128.))
+        .px(px(0.))
+        .rounded(px(11.))
+        .border_1()
+        .border_color(gpui::rgba(BTN_GREEN_BORDER))
+        .text_size(px(15.))
+        .font_weight(FontWeight::BOLD)
+        .text_color(raw_rgb(0xFFFFFF))
+        .bg(vgrad(BTN_GREEN_TOP, BTN_GREEN_BOTTOM))
+        .shadow(button_shadow(0x45C98C59, 14.))
+        .cursor_pointer()
+        .hover(|s| {
+            s.bg(vgrad(BTN_GREEN_HOVER_TOP, BTN_GREEN_HOVER_BOTTOM))
+                .shadow(button_shadow(0x45C98C73, 18.))
+                .text_color(raw_rgb(0xFFFFFF))
+        })
+        .child(icon(icon_name, 18., 0xFFFFFF))
+        .child(text.into())
+}
+
+/// 方案已应用后的禁用主按钮：与「应用」保持完全相同的 42px 尺寸与字号，
+/// 换成暗绿色禁用配色：底色 / 描边 / 文字都压暗，表示当前已应用且不可再点。
+pub fn btn_profile_apply_disabled(
+    text: impl Into<gpui::SharedString>,
+    icon_name: &'static str,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(7.))
+        .h(px(42.))
+        .w(px(128.))
+        .px(px(0.))
+        .rounded(px(11.))
+        .border_1()
+        .border_color(rgb(0x244A39))
+        .text_size(px(15.))
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(0x5E8C78))
+        .bg(rgb(0x143326))
+        .cursor(gpui::CursorStyle::Arrow)
+        .child(icon(icon_name, 18., 0x5E8C78))
+        .child(text.into())
+}
+
 /// 方案卡「已应用」禁用按钮：与通用禁用按钮一致（RAISED 底 + BORDER 边 + TEXT_FAINT）。
 pub fn btn_profile_disabled(
     text: impl Into<gpui::SharedString>,
