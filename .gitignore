@@ -67,8 +67,8 @@ translations.cache.json
 /_debug_scripts/
 /*.png
 
-# 付费插件源码（仅本地维护，经夸克分发，不随宿主仓库公开）
-/plugins/save-editor/
+# 插件源码（本地独立维护，经夸克分发，不随宿主仓库公开）
+/plugins/
 
 # IDE / 编辑器 / 系统文件
 /.vscode/

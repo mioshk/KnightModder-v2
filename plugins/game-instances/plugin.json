@@ -1,9 +1,0 @@
-{
-  "id": "game-instances",
-  "name": "游戏多版本管理器",
-  "version": "1.0.12",
-  "game": "both",
-  "description": "通过 Steam 下载空洞骑士 / 丝之歌的不同版本，每个版本独立保存、随时启动，不影响原版游戏。",
-  "dll": "plugin.dll",
-  "ui": ""
-}

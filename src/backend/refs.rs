@@ -35,10 +35,6 @@ const DEFAULT_API_RELEASES: &str =
 const DEFAULT_API_DOWNLOAD_BASE: &str =
     "https://github.com/hk-modding/api/releases/latest/download";
 const DEFAULT_API_RELEASE_PAGE: &str = "https://github.com/hk-modding/api/releases";
-/// 顶栏「联系我」弹窗的默认内容（云端 refs.json 的 contact 字段优先，可在线修改）。
-const DEFAULT_CONTACT_URL: &str =
-    "https://github.com/mioshk/KnightModder-v2/blob/main/contact.md";
-const DEFAULT_CONTACT_BUTTON: &str = "打开联系页面";
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct ApiRefs {
@@ -120,18 +116,6 @@ pub struct ShareRefs {
     pub text: String,
 }
 
-/// 顶栏「联系我」弹窗内容与链接。
-/// 放在云端 refs.json 的 contact 字段里，改文案或换链接不需要重新发版；缺失时用内置默认值。
-#[derive(Clone, Debug, Deserialize)]
-pub struct ContactRefs {
-    #[serde(default = "default_contact_text")]
-    pub text: String,
-    #[serde(default = "default_contact_url")]
-    pub url: String,
-    #[serde(default = "default_contact_button")]
-    pub button: String,
-}
-
 /// 云端引用清单。`schema` 不同或字段缺失时按默认值兜底。
 #[derive(Clone, Debug, Deserialize)]
 pub struct Refs {
@@ -149,8 +133,6 @@ pub struct Refs {
     pub plugins: PluginRefs,
     #[serde(default)]
     pub share: ShareRefs,
-    #[serde(default)]
-    pub contact: ContactRefs,
 }
 
 fn default_schema() -> u32 {
@@ -200,15 +182,6 @@ fn default_plugin_path() -> String {
 }
 fn default_share_text() -> String {
     "我正在用 KnightModder 管理《空洞骑士》/《丝之歌》Mod，装 Mod、换皮肤都很方便。使用教程：https://www.yuque.com/u56387201/gpl4og/xtet0rs0rpg41tru".to_string()
-}
-fn default_contact_text() -> String {
-    "遇到问题欢迎点击下面的按钮联系我".to_string()
-}
-fn default_contact_url() -> String {
-    DEFAULT_CONTACT_URL.to_string()
-}
-fn default_contact_button() -> String {
-    DEFAULT_CONTACT_BUTTON.to_string()
 }
 fn default_usage_doc() -> DocRef {
     DocRef {
@@ -294,16 +267,6 @@ impl Default for ShareRefs {
     }
 }
 
-impl Default for ContactRefs {
-    fn default() -> Self {
-        Self {
-            text: default_contact_text(),
-            url: default_contact_url(),
-            button: default_contact_button(),
-        }
-    }
-}
-
 impl Default for Refs {
     fn default() -> Self {
         Self {
@@ -314,7 +277,6 @@ impl Default for Refs {
             update: UpdateRefs::default(),
             plugins: PluginRefs::default(),
             share: ShareRefs::default(),
-            contact: ContactRefs::default(),
         }
     }
 }
@@ -446,36 +408,6 @@ impl Refs {
             text.to_string()
         }
     }
-
-    /// 联系我弹窗正文：云端 refs.json 的 contact.text 优先；留空或缺失时用内置默认文案。
-    pub fn contact_text(&self) -> String {
-        let text = self.contact.text.trim();
-        if text.is_empty() {
-            default_contact_text()
-        } else {
-            text.to_string()
-        }
-    }
-
-    /// 联系我弹窗打开的链接：云端 refs.json 的 contact.url 优先；留空或缺失时用内置默认链接。
-    pub fn contact_url(&self) -> String {
-        let url = self.contact.url.trim();
-        if url.is_empty() {
-            default_contact_url()
-        } else {
-            url.to_string()
-        }
-    }
-
-    /// 联系我弹窗确认按钮文案：云端 refs.json 的 contact.button 优先；留空或缺失时用内置默认文案。
-    pub fn contact_button(&self) -> String {
-        let label = self.contact.button.trim();
-        if label.is_empty() {
-            default_contact_button()
-        } else {
-            label.to_string()
-        }
-    }
 }
 
 pub(crate) fn parse_owner_repo(repo: &str) -> Option<(String, String)> {
@@ -590,40 +522,4 @@ mod tests {
         assert_eq!(parsed.share_text(), "自定义分享语");
     }
 
-    #[test]
-    fn contact_content_comes_from_cloud_refs_with_fallback() {
-        let refs = Refs::default();
-        assert_eq!(
-            refs.contact_url(),
-            "https://github.com/mioshk/KnightModder-v2/blob/main/contact.md"
-        );
-        assert_eq!(refs.contact_text(), "遇到问题欢迎点击下面的按钮联系我");
-        assert_eq!(refs.contact_button(), "打开联系页面");
-
-        // 旧缓存没有 contact 字段时仍有效，并用内置默认内容。
-        let legacy: Refs = serde_json::from_str(r#"{"schema": 3}"#).unwrap();
-        assert!(legacy.is_valid());
-        assert_eq!(legacy.contact_url(), refs.contact_url());
-        assert_eq!(legacy.contact_text(), refs.contact_text());
-        assert_eq!(legacy.contact_button(), refs.contact_button());
-
-        // 云端 contact 字段可在线覆盖文案、链接和按钮文字。
-        let custom: Refs = serde_json::from_str(
-            r#"{"schema": 3, "contact": {"text": "  新联系文案  ", "url": "https://example.com/contact", "button": "去看看"}}"#,
-        )
-        .unwrap();
-        assert!(custom.is_valid());
-        assert_eq!(custom.contact_text(), "新联系文案");
-        assert_eq!(custom.contact_url(), "https://example.com/contact");
-        assert_eq!(custom.contact_button(), "去看看");
-
-        // 留空字段回退内置默认值。
-        let blank: Refs = serde_json::from_str(
-            r#"{"schema": 3, "contact": {"text": "   ", "url": "", "button": " "}}"#,
-        )
-        .unwrap();
-        assert_eq!(blank.contact_text(), default_contact_text());
-        assert_eq!(blank.contact_url(), default_contact_url());
-        assert_eq!(blank.contact_button(), default_contact_button());
-    }
 }

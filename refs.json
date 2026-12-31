@@ -39,10 +39,5 @@
     "repo": "https://github.com/mioshk/KnightModder-v2",
     "version_path": "version.json",
     "version_url": "https://raw.githubusercontent.com/mioshk/KnightModder-v2/main/version.json"
-  },
-  "contact": {
-    "text": "遇到问题欢迎点击下面的按钮联系我",
-    "url": "https://github.com/mioshk/KnightModder-v2/blob/main/contact.md",
-    "button": "打开联系页面"
   }
 }

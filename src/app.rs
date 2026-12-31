@@ -35,7 +35,11 @@ use crate::text_field::TextField;
 use crate::theme::*;
 use crate::widgets::*;
 
-pub const APP_VERSION: &str = "2.10.0";
+pub const APP_VERSION: &str = "2.10.1";
+const CONTACT_TEXT: &str = "遇到问题欢迎点击下面的按钮联系我";
+const CONTACT_URL: &str =
+    "https://docs.qq.com/aio/DU2VHWGF0R2NtUWRI?opennew=1&client=qqclient_online&p=B77SDWn0hqsB6vHpfBIsx0";
+const CONTACT_BUTTON: &str = "打开联系页面";
 
 /// 暂时隐藏所有夸克登录入口；以后需要恢复时改成 `true` 即可，登录实现保持原样。
 pub(crate) const QUARK_LOGIN_UI_ENABLED: bool = false;
@@ -5248,7 +5252,7 @@ impl AppRoot {
                 Game::Silksong => self.state.set_silksong_game_path(&path),
             },
             DialogAction::OpenUrl(url) => {
-                if let Err(e) = launch::open_url(&url) {
+                if let Err(e) = launch::open_url_direct(&url) {
                     self.state.log_error(format!("打开链接失败：{e}"));
                     self.show_toast(format!("打开链接失败：{e}"), cx);
                 }
@@ -6143,7 +6147,7 @@ impl AppRoot {
                                 cx.notify();
                             })),
                     )
-                    // 「联系我」在分享之前，内容与链接来自云端 refs.json 的 contact 字段。
+                    // 「联系我」在分享之前，文案与 QQ 文档链接直接内置在软件里。
                     .child(
                         btn_header_link("联系我", "link", self.header_hover == Some("contact"))
                             .id("btn-contact")
@@ -6161,16 +6165,14 @@ impl AppRoot {
                                 }
                             }))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                let refs = refs::load();
-                                let url = refs.contact_url();
                                 let id = this.state.next_dialog_id();
                                 this.state.dialog = Some(Dialog {
                                     id,
                                     title: "联系我".to_string(),
-                                    body: refs.contact_text(),
+                                    body: CONTACT_TEXT.to_string(),
                                     danger: false,
-                                    confirm_label: Some(refs.contact_button()),
-                                    action: DialogAction::OpenUrl(url),
+                                    confirm_label: Some(CONTACT_BUTTON.to_string()),
+                                    action: DialogAction::OpenUrl(CONTACT_URL.to_string()),
                                     choices: Vec::new(),
                                 });
                                 cx.notify();
@@ -11534,8 +11536,8 @@ mod tests {
     }
 
     #[test]
-    fn app_version_is_2_10_0() {
-        assert_eq!(APP_VERSION, "2.10.0");
+    fn app_version_is_2_10_1() {
+        assert_eq!(APP_VERSION, "2.10.1");
     }
 
     #[test]
@@ -12486,12 +12488,16 @@ mod tests {
             "联系我按钮应排在赞赏之后、分享之前，分享固定顶栏最后"
         );
         assert!(
-            header.contains("let refs = refs::load();")
-                && header.contains("refs.contact_url()")
-                && header.contains("refs.contact_text()")
-                && header.contains("refs.contact_button()")
-                && header.contains("DialogAction::OpenUrl(url)"),
-            "联系我按钮须读取云端 refs.json 的 contact 内容，点确认打开链接"
+            header.contains("body: CONTACT_TEXT.to_string()")
+                && header.contains("confirm_label: Some(CONTACT_BUTTON.to_string())")
+                && header.contains("DialogAction::OpenUrl(CONTACT_URL.to_string())"),
+            "联系我弹窗文案与 QQ 文档链接须直接内置在软件里"
+        );
+        assert!(
+            code.contains("const CONTACT_URL: &str =")
+                && code.contains("https://docs.qq.com/aio/DU2VHWGF0R2NtUWRI?opennew=1")
+                && !code.contains("launch::open_url(&url)"),
+            "联系我按钮打开 QQ 文档原始链接，不走代理/镜像"
         );
         for label in ["更新", "通知", "赞赏", "联系我", "分享"] {
             assert!(
@@ -12839,15 +12845,15 @@ mod tests {
 
         let current = APP_VERSION;
         let fake = UpdateInfo {
-            version: "2.10.1".into(),
+            version: "2.10.2".into(),
             changelog: "修好了下载，界面也更好用了。".into(),
             link: "https://example.com/KnightModder.exe".into(),
             release_page: String::new(),
         };
         let (body, url) = AppRoot::startup_update_payload(&fake, current)
             .expect("发现新版本时应生成弹窗内容");
+        assert!(body.contains("v2.10.2"));
         assert!(body.contains("v2.10.1"));
-        assert!(body.contains("v2.10.0"));
         assert!(body.contains("修好了下载"));
         assert!(url.as_ref().unwrap().contains("example.com"));
 
@@ -12856,7 +12862,7 @@ mod tests {
         state.show_update_available(body, url);
         let dialog = state.dialog.as_ref().expect("新版本应自动弹出更新窗口");
         assert_eq!(dialog.title, "发现新版本");
-        assert!(dialog.body.contains("v2.10.0"));
+        assert!(dialog.body.contains("v2.10.1"));
         assert!(matches!(
             dialog.action,
             crate::state::DialogAction::ShowQr(_)
