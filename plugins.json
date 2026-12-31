@@ -32,9 +32,9 @@
   {
     "id": "save-editor",
     "name": "存档编辑器",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "game": "both",
-    "description": "管理《空洞骑士》与《丝之歌》的存档槽位：备份、恢复与钢魂碎档修复免费；编辑存档为付费功能（¥10 永久解锁）。",
+    "description": "管理《空洞骑士》与《丝之歌》的存档槽位。",
     "quarkUrl": "https://pan.quark.cn/s/536eefe7f870",
     "category": "存档工具",
     "tags": ["存档", "备份", "编辑", "HK / SS"]
