@@ -56,7 +56,7 @@ translations.cache.json
 /Agent.md
 
 # 内部规划、设计稿与预览网页：不推送到 GitHub，不对最终用户公开
-/docs/roadmap-backlog.md
+/docs/
 /docs/*.html
 /docs/*.png
 /docs/*.jpg
@@ -66,6 +66,9 @@ translations.cache.json
 /_debug_images/
 /_debug_scripts/
 /*.png
+
+# 付费插件源码（仅本地维护，经夸克分发，不随宿主仓库公开）
+/plugins/save-editor/
 
 # IDE / 编辑器 / 系统文件
 /.vscode/

@@ -798,6 +798,8 @@ pub enum DialogAction {
     UseDetectedDir { game: Game, path: String },
     /// 删除某条 Mod 笔记（笔记抽屉顶部「删除」确认后触发）。
     DeleteNote { game_path: String, name: String },
+    /// 顶栏「联系我」弹窗：点确认后打开外部链接。
+    OpenUrl(String),
 }
 
 pub struct Dialog {

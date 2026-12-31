@@ -35,7 +35,7 @@ use crate::text_field::TextField;
 use crate::theme::*;
 use crate::widgets::*;
 
-pub const APP_VERSION: &str = "2.9.0";
+pub const APP_VERSION: &str = "2.10.0";
 
 /// 暂时隐藏所有夸克登录入口；以后需要恢复时改成 `true` 即可，登录实现保持原样。
 pub(crate) const QUARK_LOGIN_UI_ENABLED: bool = false;
@@ -5247,6 +5247,12 @@ impl AppRoot {
                 Game::Hollow => self.state.set_game_path(&path),
                 Game::Silksong => self.state.set_silksong_game_path(&path),
             },
+            DialogAction::OpenUrl(url) => {
+                if let Err(e) = launch::open_url(&url) {
+                    self.state.log_error(format!("打开链接失败：{e}"));
+                    self.show_toast(format!("打开链接失败：{e}"), cx);
+                }
+            }
             DialogAction::DeleteNote { game_path, name } => {
                 match crate::backend::mods::write_note_data(
                     &game_path,
@@ -6134,6 +6140,39 @@ impl AppRoot {
                             }))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_reward_image(cx);
+                                cx.notify();
+                            })),
+                    )
+                    // 「联系我」在分享之前，内容与链接来自云端 refs.json 的 contact 字段。
+                    .child(
+                        btn_header_link("联系我", "link", self.header_hover == Some("contact"))
+                            .id("btn-contact")
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                let next = if *hovered {
+                                    Some("contact")
+                                } else if this.header_hover == Some("contact") {
+                                    None
+                                } else {
+                                    this.header_hover
+                                };
+                                if this.header_hover != next {
+                                    this.header_hover = next;
+                                    cx.notify();
+                                }
+                            }))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let refs = refs::load();
+                                let url = refs.contact_url();
+                                let id = this.state.next_dialog_id();
+                                this.state.dialog = Some(Dialog {
+                                    id,
+                                    title: "联系我".to_string(),
+                                    body: refs.contact_text(),
+                                    danger: false,
+                                    confirm_label: Some(refs.contact_button()),
+                                    action: DialogAction::OpenUrl(url),
+                                    choices: Vec::new(),
+                                });
                                 cx.notify();
                             })),
                     )
@@ -9809,6 +9848,8 @@ impl AppRoot {
         let choices = dialog.choices.clone();
         let has_choices = !choices.is_empty();
         let loading = matches!(&dialog.action, DialogAction::CheckUpdate);
+        // 「联系我」弹窗的「打开联系页面」用常规颜色，不用强调色。
+        let plain_confirm = matches!(&dialog.action, DialogAction::OpenUrl(_));
         // 「发现新版本」通知框不设底部取消按钮，改为标题行右上角红色圆形 X。
         let close_in_title = title == "发现新版本";
         // 更新弹窗的下载二维码与夸克登录无关：QUARK_LOGIN_UI_ENABLED 只隐藏登录入口，
@@ -9874,7 +9915,13 @@ impl AppRoot {
                 btn_icon(
                     label,
                     if danger { "alert" } else { "check" },
-                    if danger { Btn::Danger } else { Btn::Primary },
+                    if danger {
+                        Btn::Danger
+                    } else if plain_confirm {
+                        Btn::Subtle
+                    } else {
+                        Btn::Primary
+                    },
                 )
                     .id("dlg-ok")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -11487,8 +11534,8 @@ mod tests {
     }
 
     #[test]
-    fn app_version_is_2_9_0() {
-        assert_eq!(APP_VERSION, "2.9.0");
+    fn app_version_is_2_10_0() {
+        assert_eq!(APP_VERSION, "2.10.0");
     }
 
     #[test]
@@ -12430,17 +12477,26 @@ mod tests {
         assert!(!share_click.contains("show_toast("),
             "分享提示走弹窗，不要在日志坞显示绿色 toast 文字");
         let reward_at = header.find("\"btn-reward\"").expect("应有赞赏按钮");
+        let contact_at = header.find("\"btn-contact\"").expect("应有联系我按钮");
         let share_at = header.find("\"btn-share\"").expect("应有分享按钮");
         let notice_at = header.find("\"btn-notice\"").expect("应有通知按钮");
         let update_at = header.find("\"btn-update\"").expect("应有更新按钮");
         assert!(
-            notice_at < reward_at && reward_at < share_at,
-            "分享按钮必须排在顶栏最后"
+            notice_at < reward_at && reward_at < contact_at && contact_at < share_at,
+            "联系我按钮应排在赞赏之后、分享之前，分享固定顶栏最后"
         );
-        for label in ["更新", "通知", "赞赏", "分享"] {
+        assert!(
+            header.contains("let refs = refs::load();")
+                && header.contains("refs.contact_url()")
+                && header.contains("refs.contact_text()")
+                && header.contains("refs.contact_button()")
+                && header.contains("DialogAction::OpenUrl(url)"),
+            "联系我按钮须读取云端 refs.json 的 contact 内容，点确认打开链接"
+        );
+        for label in ["更新", "通知", "赞赏", "联系我", "分享"] {
             assert!(
                 header.contains(&format!("btn_header_link(\"{label}\"")),
-                "顶栏按钮标签应统一为两个字：{label}"
+                "顶栏存在按钮：{label}"
             );
         }
         assert!(!header.contains("\"btn-guide\""), "顶栏不再有教程按钮");
@@ -12783,15 +12839,15 @@ mod tests {
 
         let current = APP_VERSION;
         let fake = UpdateInfo {
-            version: "2.9.1".into(),
+            version: "2.10.1".into(),
             changelog: "修好了下载，界面也更好用了。".into(),
             link: "https://example.com/KnightModder.exe".into(),
             release_page: String::new(),
         };
         let (body, url) = AppRoot::startup_update_payload(&fake, current)
             .expect("发现新版本时应生成弹窗内容");
-        assert!(body.contains("v2.9.1"));
-        assert!(body.contains("v2.9.0"));
+        assert!(body.contains("v2.10.1"));
+        assert!(body.contains("v2.10.0"));
         assert!(body.contains("修好了下载"));
         assert!(url.as_ref().unwrap().contains("example.com"));
 
@@ -12800,7 +12856,7 @@ mod tests {
         state.show_update_available(body, url);
         let dialog = state.dialog.as_ref().expect("新版本应自动弹出更新窗口");
         assert_eq!(dialog.title, "发现新版本");
-        assert!(dialog.body.contains("v2.9.0"));
+        assert!(dialog.body.contains("v2.10.0"));
         assert!(matches!(
             dialog.action,
             crate::state::DialogAction::ShowQr(_)
